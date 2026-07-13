@@ -1,0 +1,110 @@
+# --- OS ---
+Thumbs.db
+Desktop.ini
+.DS_Store
+ehthumbs.db
+
+# --- Editors / IDEs ---
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.cursor/
+.claude/
+# Keep committed project rules if we add them under .github/ later
+# (rule-install-status is machine-local)
+docs/rule-install-status.yaml
+
+# --- Python ---
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+dist/
+build/
+.venv/
+venv/
+env/
+.env
+.env.*
+!.env.example
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# --- Node (if tooling added later) ---
+node_modules/
+npm-debug.log*
+yarn-error.log*
+
+# --- Local secrets / machine paths ---
+*.pem
+*.key
+secrets/
+credentials/
+
+# --- ComfyUI / ML weights (never commit) ---
+# Models often live outside the repo; ignore common dump locations if used here
+models/
+checkpoints/
+diffusion_models/
+loras/
+vae/
+clip/
+unet/
+*.safetensors
+*.ckpt
+*.pt
+*.pth
+*.bin
+*.onnx
+
+# --- Pipeline runtime dumps ---
+outputs/
+output/
+raw/
+temp/
+tmp/
+.cache/
+runs/
+jobs/
+*.blend1
+*.blend2
+
+# Generated meshes / maps (commit golden examples under references/ only when intentional)
+exports/
+!references/examples/
+# Allow small docs assets
+!docs/**/assets/
+
+# Large binary dumps (uncomment or extend as needed)
+# *.glb
+# *.fbx
+# *.obj
+# *.usd
+# *.usdc
+# By default allow intentional sample assets; ignore bulk gen folders above
+
+# --- Blender ---
+*.blend@
+__pycache__/
+
+# --- Unreal / Unity (if nested later) ---
+Binaries/
+DerivedDataCache/
+Intermediate/
+Saved/
+*.uasset.bak
+Library/
+Logs/
+Temp/
+Obj/
+
+# --- Logs & OS junk ---
+*.log
+*.tmp
+*.bak
