@@ -1,5 +1,5 @@
 """
-ChessMatch3 (Chess Cascade) — fal.ai Paid 3D Model Comparison & Generation Runner
+GameAssetPipeline — fal.ai Paid 3D Model Comparison & Generation Runner
 
 Runs verified fal.ai Image-to-3D endpoints using `fal-client` with queue submission,
 request ID persistence (never re-submitting ambiguous jobs), local GLB + thumbnail download,
@@ -356,7 +356,7 @@ def run_single_model(
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Run fal.ai Image-to-3D / Multiview-to-3D generations for ChessMatch3.")
+    parser = argparse.ArgumentParser(description="Run fal.ai Image-to-3D / Multiview-to-3D generations.")
     parser.add_argument("--image", help="Path to single local reference image (JPG/PNG/WEBP).")
     parser.add_argument(
         "--images",

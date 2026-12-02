@@ -33,16 +33,16 @@ Never commit `.env` (already in `.gitignore`). Scripts look for keys in this ord
 ## Using These Skills in Any Project
 
 ### Option A — Global Install (Recommended: Available in Every Project Automatically)
-Copy or symlink the skills into `C:\Users\Brian\.agents\skills\`:
+Copy or symlink the skills into `$HOME\.agents\skills\` (or `~/.agents/skills/`):
 ```powershell
-Copy-Item -Recurse "c:\Users\Brian\Projects\GameAssetPipeline\skills\*" "C:\Users\Brian\.agents\skills\" -Force
+Copy-Item -Recurse ".\skills\*" "$HOME\.agents\skills\" -Force
 ```
 
 ### Option B — Per-Project Install
 Copy into `<YourGame>\.agents\skills\` and `<YourGame>\.agents\rules\`:
 ```powershell
-Copy-Item -Recurse "c:\Users\Brian\Projects\GameAssetPipeline\skills\*" "<YourGame>\.agents\skills\" -Force
-Copy-Item "c:\Users\Brian\Projects\GameAssetPipeline\rules\*" "<YourGame>\.agents\rules\" -Force
+Copy-Item -Recurse ".\skills\*" "<YourGame>\.agents\skills\" -Force
+Copy-Item ".\rules\*" "<YourGame>\.agents\rules\" -Force
 ```
 
 ## Quick Reference — Verified fal.ai 3D Costs
@@ -59,5 +59,5 @@ Copy-Item "c:\Users\Brian\Projects\GameAssetPipeline\rules\*" "<YourGame>\.agent
 
 ```powershell
 # Dry-run cost check (zero spend):
-python c:\Users\Brian\Projects\GameAssetPipeline\scripts\run_fal_3d.py --image front.jpg --left left.jpg --back back.jpg --slug hero_prop --models tripo_mv --dry-run
+python scripts\run_fal_3d.py --image front.jpg --left left.jpg --back back.jpg --slug hero_prop --models tripo_mv --dry-run
 ```

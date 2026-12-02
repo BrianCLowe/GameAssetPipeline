@@ -1,5 +1,5 @@
 """
-ChessMatch3 (Chess Cascade) — Audio Acoustic QA & Role-Based Mastering Tool
+GameAssetPipeline — Audio Acoustic QA & Role-Based Mastering Tool
 
 Analyzes and masters game SFX WAV files so every theme pack has:
   - Snappy, zero-lag onset (< 10 ms to transient) with click-free micro-fade
@@ -10,7 +10,7 @@ Analyzes and masters game SFX WAV files so every theme pack has:
   - Clean 44.1 kHz 16-bit PCM WAV output ready for Unreal Engine 5.8/5.9
 
 Usage:
-  python sfx_qa_master.py --audit Content/ChessMatch3/Audio/SFX
+  python sfx_qa_master.py --audit Content/Audio/SFX
   python sfx_qa_master.py --master raw.wav out.wav --role ui
 """
 
@@ -306,7 +306,7 @@ def master_audio(
     deharsh: bool = True,
 ) -> tuple[np.ndarray, int, list[str]]:
     """
-    Master a raw SFX clip for ChessMatch3:
+    Master a raw game SFX clip:
       1. Resample to 44.1 kHz if needed
       2. DC removal + gentle 30 Hz sub-sonic high-pass
       3. Snappy onset trim (< 5 ms pre-roll) + tail silence trim
@@ -454,7 +454,7 @@ def audit_directory(directory: str | Path) -> list[AudioMetrics]:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="ChessMatch3 SFX Acoustic QA & Mastering")
+    parser = argparse.ArgumentParser(description="Game SFX Acoustic QA & Role-Based Mastering")
     parser.add_argument("--audit", type=str, help="Audit all .wav files in a directory")
     parser.add_argument("--master", nargs=2, metavar=("IN_WAV", "OUT_WAV"), help="Master a single WAV file")
     parser.add_argument("--role", type=str, default="ui", choices=list(ROLE_TARGETS.keys()))
