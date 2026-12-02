@@ -1,0 +1,64 @@
+---
+name: ue-3d-asset-pipeline
+description: >-
+  End-to-end 3D game asset generation, PBR de-muddying, Blender 5.3 OptiX polish,
+  turntable QA, and Unreal Engine 5.9 headless import pipeline. Supports fal.ai hero
+  models (Tripo H3.1 MV, Hunyuan 3D v3.6 MV) and local RTX 4090 ComfyUI Native 3D
+  (Pixal3D bf16). Use when generating hero props, characters, creatures, or stylized
+  3D game assets and preparing them for Unreal Engine.
+---
+
+# UE 3D Game Asset Pipeline
+
+Reusable 3D asset production pipeline tuned for **RTX 4090 (24 GB)**, **ComfyUI (`C:\ComfyUI`)**, **Blender 5.3**, **fal.ai**, and **Unreal Engine 5.9**.
+
+## 1. Concept Art & 3D-Friendly Reference Rules (Before Any 3D Gen!)
+
+1. **Generate 12 Variations at a Time:** When designing a hero prop or character, generate **12 distinct variations** and present a labeled **4×3 contact sheet** + zoomed **2×2 detail quads** (`#01–#04`, `#05–#08`, `#09–#12`).
+2. **Neutral Softbox Studio Lighting:** Avoid hot colored directional key lights or blown-out specular glare — colored bounce light bakes into albedo and confuses material separation and delighting.
+3. **Clean Silhouette & Zero Hidden Overhangs:** Keep major forms readable from gameplay camera angles and avoid deep overhanging flaps that bake dark shadow pockets into image-to-3D projections.
+4. **Mandatory 5-Pose Turnaround + Upscale for Non-Symmetrical / Figurative Models:**
+   - **NEVER** send a non-symmetrical or figurative asset (creatures, busts, characters, hats, hair, weapons with distinct sides) to Tripo or Hunyuan from a single front image alone.
+   - Generate a **single-sheet 5-pose turnaround (`0° Front → 45° → 90° Left → 135° → 180° Back`)** in one shared canvas so proportions, heights, and details stay 100% continuous.
+   - Slice out `Front`, `Left`, and `Back` with pixel-preserving crops (never brightness-threshold dark bases).
+   - **NEVER submit raw small Lanczos-stretched crops directly to 3D!** Always run a true upscale pass first — **prefer local GPU upscaling on RTX 4090** (`4x-UltraSharp` / `RealESRGAN_x4plus` in ComfyUI) to save paid/native image-gen quota; fall back to faithful super-res only if extra micro-sculpt recovery is needed.
+   - Verify pixel-locked baseline & height alignment across all views on a horizontal-guide QA strip before 3D submission.
+5. **Original Fictional Likenesses Only:** Never include real actor/celebrity names or copyrighted character names in prompts — describe original period/genre archetypes and inspect outputs at full resolution.
+
+## 2. 3D Mesh Generation (Cloud Hero vs. Local RTX 4090)
+
+### Cloud Hero Models via `scripts/run_fal_3d.py` (Always Quote Cost First!)
+| Model Flag | Endpoint | Est. Cost | Best For |
+| :--- | :--- | :---: | :--- |
+| `tripo` | `tripo3d/h3.1/image-to-3d` | `$0.60` | Symmetric props, turned ornaments, fast hero quality |
+| `tripo_mv` | `tripo3d/h3.1/multiview-to-3d` | `$0.60` | **Default hero pick** for figurative/non-symmetrical assets (`front,left,back`) |
+| `hunyuan` | `fal-ai/hunyuan-3d/v3.1/pro/image-to-3d` | `$0.525` | Fast single-view PBR comparison |
+| `hunyuan36` | `hunyuan-3d/v3.6/image-to-3d` | `$1.40` | High-detail single-view 4K PBR |
+| `hunyuan36_mv` | `hunyuan-3d/v3.6/image-to-3d` | `$2.00` | High-detail multiview 4K PBR (quote `$2.00` before running!) |
+| `rodin` | `fal-ai/hyper3d/rodin/v2.5` | `$0.40` | Budget delighted PBR |
+| `meshy` | `fal-ai/meshy/v7.1/image-to-3d` | `$1.20` | 4K geometry comparison |
+
+```powershell
+# Always dry-run or confirm exact USD cost before running paid jobs!
+python scripts\run_fal_3d.py --image front.jpg --left left.jpg --back back.jpg --slug hero_prop --models tripo_mv
+```
+
+### Local Zero-Cost Fallback — ComfyUI Pixal3D bf16 (`1536³`)
+- **Diffusion Model:** `pixal3d_bf16.safetensors` (beats `int8_convrot` on fine relief).
+- **O-Voxel Resolution:** `1536` (do NOT use `2048` — out of training distribution).
+- **RemeshMesh:** `resolution=1280`, `band=1.0`, `fill=40`, `smooth_iters=3`, `qef=False`, `project_back=0.0`.
+- **Textures:** Bake `4096²` PBR + Normal from the raw `1536³` decode before decimation.
+
+## 3. Blender 5.3 OptiX Polish & Turntable QA
+
+- Launch via `scripts/run_blender.ps1` (routes `OPTIX_CACHE_PATH` out of repo roots).
+- **Standard UE Prep:** Auto-level upright, snap sole cleanly to `Z = 0`, verify metric scale (`1.0 m = 100 UU`), verify yaw orientation (`+X` or `+Y` forward per game convention), remove stray floating islands, decimate cleanly to `~40k–65k` tris for LOD0, validate glTF 2.0 export (strict 3-texture PBR: BaseColor, ORM, Normal).
+- **Mandatory Visual QA:** Render a 4-angle studio turntable (`Front / Left / Back / Gameplay Angle`) in Cycles OptiX and inspect directly before importing into Unreal Engine.
+
+## 4. Unreal Engine 5.9 Headless Import & Alt Variants
+
+- **Guard:** Always verify `UnrealEditor*` is closed before running `UnrealEditor-Cmd.exe` headless scripts.
+- **Nanite Rule for Stylized / Hero Small Props:** Set `Nanite = False` when importing detailed `40k–65k` tri stylized props so thin horns, plumes, chains, and fine filigree never collapse in Nanite cluster simplification.
+- **Material Shader Compilation in Headless Python:** Use `-AllowCommandletRendering` (not `-NullRHI`) when building/saving `UMaterial` or `UMaterialInstanceConstant` assets.
+- **Color/Faction Alt Variants:** Prefer clean `UMaterialInstanceConstant` variants (e.g., Aged Pewter / Frosted Silver / Obsidian) authored from the real 4K PBR textures over crude flat tint multiplies.
+- **Packaging:** Add any new `/Game/<Project>/Art/...` or `/Game/<Project>/VFX/...` folders to `Config/DefaultGame.ini` `DirectoriesToAlwaysCook`.

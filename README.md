@@ -1,31 +1,63 @@
-# Game Asset Pipeline (Local 3D Forge)
+# GameAssetPipeline
 
-**Local, open-source, agent-driven 3D mesh + texture pipeline** — the 3D analogue of [Agent Sprite Forge](https://github.com/0x0funky/agent-sprite-forge). ComfyUI + open models + Blender cleanup → GLB/FBX + QA metadata. No paid per-asset cloud meter for the core path.
+Reusable 3D art, PBR polish, game SFX mastering, and Unreal Engine 5.9 production skills & scripts — forged in production on **Chess Cascade** and structured to drop into any game project.
 
-| | |
-|--|--|
-| **Status** | Design + modular docs (implementation not started) |
-| **Hardware** | RTX 4090, ComfyUI |
-| **First content milestone** | Chess board + piece set for a chess/match-3 game (better than Fab stock) |
+## Contents
 
-## Documentation (start here)
+```text
+GameAssetPipeline/
+├── README.md
+├── .env.example                          # API key template (FAL_KEY, ELEVENLABS_API_KEY)
+├── skills/
+│   ├── ue-3d-asset-pipeline/SKILL.md     # Multi-view turnarounds, fal.ai/ComfyUI 3D, Blender 5.3, UE 5.9 import
+│   └── game-sfx-pipeline/SKILL.md        # ElevenLabs v3 PCM, atomic prompts, RMS mastering & listening QA
+├── scripts/
+│   ├── run_fal_3d.py                     # Paid fal.ai 3D runner (Tripo H3.1 MV, Hunyuan 3.6 MV, Rodin, Meshy)
+│   ├── sfx_qa_master.py                  # Role-based active-RMS mastering, onset trim & de-harshing
+│   └── run_blender.ps1                   # Blender 5.3 OptiX launcher (keeps optix7cache.db out of repo root)
+└── rules/
+    └── ultrawide-hud-centering.md        # 32:9 Dual-4K centered 16:9 HUD/UI safe-zone rule
+```
 
-| Doc | Purpose |
-|-----|---------|
-| **[docs/Master_Index.md](docs/Master_Index.md)** | Project map, features, shared foundation |
-| [docs/Tooling.md](docs/Tooling.md) | Machine tools (Comfy, Blender, GPU) |
-| [docs/features/ChessStarterPack-Understanding.md](docs/features/ChessStarterPack-Understanding.md) | First milestone intent (**review me**) |
-| [docs/reference/LegacyDesignNotes.md](docs/reference/LegacyDesignNotes.md) | Original monolithic design note |
+## API Keys & `.env` Setup (Zero Duplication Across Projects)
 
-Modular docs use [Agentic Doc Templates](https://github.com/BrianCLowe/Agentic-Doc-Templates) under `docs/templates/`.
+Never commit `.env` (already in `.gitignore`). Scripts look for keys in this order:
+1. **Windows User Environment Variables** *(Recommended — set once, works in every project automatically!)*:
+   ```powershell
+   [Environment]::SetEnvironmentVariable("FAL_KEY", "<your_fal_key>", "User")
+   [Environment]::SetEnvironmentVariable("ELEVENLABS_API_KEY", "<your_elevenlabs_key>", "User")
+   ```
+2. **Current project's `.env` / `.env.local`** *(per-project override)*
+3. **`GameAssetPipeline/.env`** *(central fallback if you prefer a single gitignored file here)*
 
-## Ambition (short)
+## Using These Skills in Any Project
 
-1. **Level 1** — One local image→mesh→texture path + Blender post  
-2. **Level 2** — Agent skill loop (`generate3dasset`) + meta  
-3. **Level 3** — Budgets, batch, QA reject/retry, UE folders  
-4. **Level 4** — Character/rig hybrid (not in chess milestone)
+### Option A — Global Install (Recommended: Available in Every Project Automatically)
+Copy or symlink the skills into `C:\Users\Brian\.agents\skills\`:
+```powershell
+Copy-Item -Recurse "c:\Users\Brian\Projects\GameAssetPipeline\skills\*" "C:\Users\Brian\.agents\skills\" -Force
+```
 
-## License / attribution
+### Option B — Per-Project Install
+Copy into `<YourGame>\.agents\skills\` and `<YourGame>\.agents\rules\`:
+```powershell
+Copy-Item -Recurse "c:\Users\Brian\Projects\GameAssetPipeline\skills\*" "<YourGame>\.agents\skills\" -Force
+Copy-Item "c:\Users\Brian\Projects\GameAssetPipeline\rules\*" "<YourGame>\.agents\rules\" -Force
+```
 
-Project docs structure based on [Agentic Doc Templates](https://github.com/BrianCLowe/Agentic-Doc-Templates) by Brian Lowe (CC BY 4.0).
+## Quick Reference — Verified fal.ai 3D Costs
+
+| Flag | Model | Est. Cost | Notes |
+| :--- | :--- | :---: | :--- |
+| `tripo` | Tripo H3.1 (single view) | `$0.60` | Great for symmetric props & ornaments |
+| `tripo_mv` | Tripo H3.1 Multiview | `$0.60` | **Default hero pick** for creatures/characters (`front,left,back`) |
+| `hunyuan` | Hunyuan 3D v3.1 Pro | `$0.525` | Fast single-view PBR |
+| `hunyuan36` | Hunyuan 3D v3.6 | `$1.40` | High-detail 4K PBR single-view |
+| `hunyuan36_mv` | Hunyuan 3D v3.6 Multiview | `$2.00` | High-detail 4K PBR multiview |
+| `rodin` | Hyper3D Rodin v2.5 | `$0.40` | Budget delighted PBR |
+| `meshy` | Meshy 7.1 | `$1.20` | 4K geometry comparison |
+
+```powershell
+# Dry-run cost check (zero spend):
+python c:\Users\Brian\Projects\GameAssetPipeline\scripts\run_fal_3d.py --image front.jpg --left left.jpg --back back.jpg --slug hero_prop --models tripo_mv --dry-run
+```
