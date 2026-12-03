@@ -62,3 +62,11 @@ python scripts\run_fal_3d.py --image front.jpg --left left.jpg --back back.jpg -
 - **Material Shader Compilation in Headless Python:** Use `-AllowCommandletRendering` (not `-NullRHI`) when building/saving `UMaterial` or `UMaterialInstanceConstant` assets.
 - **Color/Faction Alt Variants:** Prefer clean `UMaterialInstanceConstant` variants (e.g., Aged Pewter / Frosted Silver / Obsidian) authored from the real 4K PBR textures over crude flat tint multiplies.
 - **Packaging:** Add any new `/Game/<Project>/Art/...` or `/Game/<Project>/VFX/...` folders to `Config/DefaultGame.ini` `DirectoriesToAlwaysCook`.
+
+## 5. ArtCraft Suite Companion Tools (Headless CLI & Stdio MCP)
+
+When the open-source Rust **ArtCraft** apps are installed, they complement the 3D/UE pipeline directly via headless CLIs or stdio MCP servers:
+- **TextureCraft (`texturecraft-cli`):** Substance Painter-class 3D mesh map baker (`bake` AO/Curvature/Normal) and smart-material painter (`export` clean PBR/ORM textures, path-traced `render` previews) for `.glb`/`.fbx` meshes.
+- **MaterialCraft (`materialcraft-cli`):** Substance Designer-class `.sbs` procedural tileable PBR surface generator (`cook`, `render`) for environments, floors, and board textures.
+- **VectorCraft (`vectorcraft-cli`):** Resolution-independent SVG/PNG UI icons, map pins, HUD frames, and achievement badges (`mcp --headless`, `run`, `convert`).
+- **PhotoCraft (`photocraft-cli`):** Non-destructive layered `.pcraft`/`.psd` compositing for Steam Store capsules, key art, and editable map backdrops (`mcp --gpu`, `run`, `batch`).

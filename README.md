@@ -61,3 +61,7 @@ Copy-Item ".\rules\*" "<YourGame>\.agents\rules\" -Force
 # Dry-run cost check (zero spend):
 python scripts\run_fal_3d.py --image front.jpg --left left.jpg --back back.jpg --slug hero_prop --models tripo_mv --dry-run
 ```
+
+## Optional Companion MCP Suite (ArtCraft)
+
+If you use the open-source **ArtCraft** desktop suite (`VectorCraft`, `MaterialCraft`, `TextureCraft`, `PhotoCraft`), each app ships a headless `*-cli` binary with a built-in `mcp` stdio server for 3D mesh map baking/smart materials (`TextureCraft`), procedural tileable PBR (`MaterialCraft`), crisp 4K UI/vector icons (`VectorCraft`), and layered Store/key art compositing (`PhotoCraft`).
