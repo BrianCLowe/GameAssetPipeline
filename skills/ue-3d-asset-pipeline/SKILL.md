@@ -24,6 +24,7 @@ Reusable 3D asset production pipeline tuned for **RTX 4090 (24 GB)**, **ComfyUI 
    - **NEVER submit raw small Lanczos-stretched crops directly to 3D!** Always run a true upscale pass first — **prefer local GPU upscaling on RTX 4090** (`4x-UltraSharp` / `RealESRGAN_x4plus` in ComfyUI) to save paid/native image-gen quota; fall back to faithful super-res only if extra micro-sculpt recovery is needed.
    - Verify pixel-locked baseline & height alignment across all views on a horizontal-guide QA strip before 3D submission.
 5. **Original Fictional Likenesses Only:** Never include real actor/celebrity names or copyrighted character names in prompts — describe original period/genre archetypes and inspect outputs at full resolution.
+6. **Mandatory Symmetrical A-Pose for Rigged Characters:** Always generate biped character concepts and 5-pose turnarounds in a clean, symmetrical **A-pose** (arms ~35–45° down from shoulders, palms slightly inward/down, legs slightly apart, clean coat/robe hem — never action-posed or tight T-pose) so auto-rigging and UE 5.9 retargeting stay artifact-free.
 
 ## 2. 3D Mesh Generation (Cloud Hero vs. Local RTX 4090)
 
@@ -54,6 +55,18 @@ python scripts\run_fal_3d.py --image front.jpg --left left.jpg --back back.jpg -
 - Launch via `scripts/run_blender.ps1` (routes `OPTIX_CACHE_PATH` out of repo roots).
 - **Standard UE Prep:** Auto-level upright, snap sole cleanly to `Z = 0`, verify metric scale (`1.0 m = 100 UU`), verify yaw orientation (`+X` or `+Y` forward per game convention), remove stray floating islands, decimate cleanly to `~40k–65k` tris for LOD0, validate glTF 2.0 export (strict 3-texture PBR: BaseColor, ORM, Normal).
 - **Mandatory Visual QA:** Render a 4-angle studio turntable (`Front / Left / Back / Gameplay Angle`) in Cycles OptiX and inspect directly before importing into Unreal Engine.
+
+## 3.5 Auto-Rigging, UE 5.9 `IKRig` Retargeting & `AnimToTexture` VAT Crowds
+
+- **Auto-Rigging Split:**
+  - **Hero Humanoids & Elites — AccuRIG (Reallusion, free):** Produces clean finger, shoulder, and robe weights and exports directly onto the **UE5 Manny/Quinn skeleton** (ideal for hero avatars and officers/bosses).
+  - **Batch Swarms, Villagers & Non-Humanoids — UniRig (local RTX 4090, headless):** Open-source skeleton + skin-weight predictor scriptable directly after `run_fal_3d.py` or local Pixal3D.
+- **One Shared UE 5.9 Motion Library (`IKRig` + `IKRetargeter`):**
+  - Target the **UE5 Mannequin** via a single project `IKRig` / `IKRetargeter` so every imported archetype immediately inherits shared clips from **UE5 Game Animation Sample (Fab)**, **Mixamo**, and bespoke clips (local RTX 4090 text-to-motion e.g. `HY-Motion`, video-to-mocap, or Blender 5.3 / Cascadeur polish).
+- **Tiered Runtime Animation Strategy:**
+  - **Hero Avatar:** Full `SkeletalMesh` + **UE 5.9 `ControlRig`** procedural layers (e.g., floating/gliding lean, look-at, deterministic modular segment hover/orbit/pull-back without Chaos physics).
+  - **Elites & Officers (~5–20 on screen):** Full `SkeletalMesh` with retargeted combat AnimBP + `FullBodyIK` terrain foot placement.
+  - **Swarms & Crowds (100–500+ on screen):** Keep each archetype to **6–8 core clips** (`Idle`, `Walk/Shamble`, `Charge`, `Attack`, `Interact/Chew`, `Yield`, `Death`), bake once via UE 5.9 **`AnimToTexture`** into Vertex Animation Textures (`Position` + `Normal`), and render as GPU-instanced static meshes with per-instance random phase offsets so crowds never step in lockstep.
 
 ## 4. Unreal Engine 5.9 Headless Import & Alt Variants
 
