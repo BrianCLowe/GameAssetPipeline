@@ -58,15 +58,18 @@ python scripts\run_fal_3d.py --image front.jpg --left left.jpg --back back.jpg -
 
 ## 3.5 Auto-Rigging, UE 5.9 `IKRig` Retargeting & `AnimToTexture` VAT Crowds
 
+- **Pre-Rig Blender 5.3 Prep (CRITICAL before any auto-rigger):**
+  - Unparent imported glTF meshes (`parent_clear(type='CLEAR_KEEP_TRANSFORM')`), switch `obj.rotation_mode = 'XYZ'` before Z-yaw fixes (glTF imports default to `QUATERNION`), and **assert `size_X > size_Y * 1.4`** + visually confirm the character faces `-Y` in Blender (`+Z` in glTF) — a 90° sideways mesh causes auto-riggers to map limbs front-to-back.
+  - Decimate to `~16k–18k` tris for crowd archetypes (or `~35k–50k` for heroes) and weld seams (`remove_doubles`, `0.0008 m`) so skinning is watertight.
 - **Auto-Rigging Split:**
-  - **Hero Humanoids & Elites — AccuRIG (Reallusion, free):** Produces clean finger, shoulder, and robe weights and exports directly onto the **UE5 Manny/Quinn skeleton** (ideal for hero avatars and officers/bosses).
-  - **Batch Swarms, Villagers & Non-Humanoids — UniRig (local RTX 4090, headless):** Open-source skeleton + skin-weight predictor scriptable directly after `run_fal_3d.py` or local Pixal3D.
+  - **Fastest End-to-End Automated — `fal-ai/meshy/rigging/multi-animation` (`$0.20` base + `$0.12`/clip):** Accepts *any* clean A-pose GLB (Tripo H3.1 MV, Hunyuan, Pixal3D), auto-rigs directly onto `"skeleton_template": "ue5_mannequin"` (`66` bones, `include_fingers: true`), and returns rigged FBX/GLB + up to 10 in-place clips (prefer `_inplace` IDs for VAT crowds!).
+  - **Zero-Cost Local Hero / Batch Options:** **AccuRIG** (free Windows GUI exporting to UE5 Manny/Quinn) for hero avatars, or local **Blender 5.3 `ARMATURE_AUTO`** / **UniRig** (RTX 4090) on welded A-pose meshes.
 - **One Shared UE 5.9 Motion Library (`IKRig` + `IKRetargeter`):**
-  - Target the **UE5 Mannequin** via a single project `IKRig` / `IKRetargeter` so every imported archetype immediately inherits shared clips from **UE5 Game Animation Sample (Fab)**, **Mixamo**, and bespoke clips (local RTX 4090 text-to-motion e.g. `HY-Motion`, video-to-mocap, or Blender 5.3 / Cascadeur polish).
+  - Target the **UE5 Mannequin** via a single project `IKRig` / `IKRetargeter` so every imported archetype immediately inherits shared clips from **UE5 Game Animation Sample (Fab)**, **Mixamo**, Meshy catalog, and bespoke clips (local RTX 4090 text-to-motion e.g. `HY-Motion`, video-to-mocap, or Blender 5.3 / Cascadeur polish).
 - **Tiered Runtime Animation Strategy:**
   - **Hero Avatar:** Full `SkeletalMesh` + **UE 5.9 `ControlRig`** procedural layers (e.g., floating/gliding lean, look-at, deterministic modular segment hover/orbit/pull-back without Chaos physics).
   - **Elites & Officers (~5–20 on screen):** Full `SkeletalMesh` with retargeted combat AnimBP + `FullBodyIK` terrain foot placement.
-  - **Swarms & Crowds (100–500+ on screen):** Keep each archetype to **6–8 core clips** (`Idle`, `Walk/Shamble`, `Charge`, `Attack`, `Interact/Chew`, `Yield`, `Death`), bake once via UE 5.9 **`AnimToTexture`** into Vertex Animation Textures (`Position` + `Normal`), and render as GPU-instanced static meshes with per-instance random phase offsets so crowds never step in lockstep.
+  - **Swarms & Crowds (100–500+ on screen):** Keep each archetype to **6–8 core `_inplace` clips** (`Idle`, `Walk/Shamble`, `Charge`, `Attack`, `Yield`, `Death`), bake once via UE 5.9 **`AnimToTexture`** (`EAnimToTextureMode::Bone`, `16-bit`, `4 influences`, `UVChannel = 1`, `LightmapIndex = 2` — ~500 KB total VRAM for 600 frames × 67 bones!), wire `MakeMaterialAttributes` → `/AnimToTexture/Materials/MaterialFunctions/MF_BoneAnimation` → `MP_MATERIAL_ATTRIBUTES` (`use_material_attributes = True`, `used_with_instanced_static_meshes = True`), and drive `UInstancedStaticMeshComponent` via `UAnimToTextureInstancePlaybackLibrary::BatchUpdateInstancesAutoPlayData` with per-instance random phase offsets.
 
 ## 4. Unreal Engine 5.9 Headless Import & Alt Variants
 
