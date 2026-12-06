@@ -70,7 +70,7 @@ def build_flux3_prompt_graph(
     unet_name: str,
     clip_name: str,
     vae_name: str,
-    ref_image_name: str | None,
+    ref_image_names: list[str] | None,
     filename_prefix: str,
 ) -> dict[str, Any]:
     shift = math.log(max(alpha, 1.0001))
@@ -114,20 +114,23 @@ def build_flux3_prompt_graph(
     pos_ref: list[Any] = ["5", 0]
     neg_ref: list[Any] = ["6", 0]
 
-    if ref_image_name:
-        graph["8"] = {
-            "class_type": "LoadImage",
-            "inputs": {"image": ref_image_name},
+    if ref_image_names:
+        rml_in: dict[str, Any] = {
+            "positive": ["5", 0],
+            "negative": ["6", 0],
+            "vae": ["3", 0],
+            "resolution": "keep resolution",
         }
+        for idx, rname in enumerate(ref_image_names):
+            lid = str(20 + idx)
+            graph[lid] = {
+                "class_type": "LoadImage",
+                "inputs": {"image": rname},
+            }
+            rml_in[f"images.image{idx}"] = [lid, 0]
         graph["9"] = {
             "class_type": "ReferenceMultiLatent",
-            "inputs": {
-                "positive": ["5", 0],
-                "negative": ["6", 0],
-                "vae": ["3", 0],
-                "resolution": "keep resolution",
-                "images.image0": ["8", 0],
-            },
+            "inputs": rml_in,
         }
         pos_ref = ["9", 0]
         neg_ref = ["9", 1]
@@ -202,7 +205,7 @@ def main() -> None:
     ap = argparse.ArgumentParser(description="FLUX.3 Image Klein T2I & Reference Edit runner for ComfyUI")
     ap.add_argument("--url", default=COMFY_URL_DEFAULT)
     ap.add_argument("--prompt", required=True)
-    ap.add_argument("--ref", default=None, help="Optional reference image path for I2I edit")
+    ap.add_argument("--ref", action="append", default=None, help="Reference image path(s) for I2I/MI2I edit (repeat --ref for multiple)")
     ap.add_argument("--out", required=True, help="Output PNG path")
     ap.add_argument("--width", type=int, default=1536)
     ap.add_argument("--height", type=int, default=864)
@@ -223,16 +226,17 @@ def main() -> None:
     )
     vae = pick_installed_model("vae", ["flux2-vae.safetensors"])
 
-    ref_name = None
+    ref_names: list[str] = []
     if args.ref:
-        src = Path(args.ref)
         COMFY_INPUT.mkdir(parents=True, exist_ok=True)
-        dest_in = COMFY_INPUT / src.name
-        shutil.copy2(src, dest_in)
-        ref_name = src.name
+        for rp in args.ref:
+            src = Path(rp)
+            dest_in = COMFY_INPUT / src.name
+            shutil.copy2(src, dest_in)
+            ref_names.append(src.name)
 
     seed = args.seed if args.seed is not None else random.randint(1, 2**31 - 1)
-    print(f"Running FLUX.3 Klein ({unet} + {clip}) {args.width}x{args.height} steps={args.steps} seed={seed} ref={ref_name}")
+    print(f"Running FLUX.3 Klein ({unet} + {clip}) {args.width}x{args.height} steps={args.steps} seed={seed} refs={ref_names}")
     graph = build_flux3_prompt_graph(
         base_url=args.url,
         prompt_text=args.prompt,
@@ -244,7 +248,7 @@ def main() -> None:
         unet_name=unet,
         clip_name=clip,
         vae_name=vae,
-        ref_image_name=ref_name,
+        ref_image_names=ref_names or None,
         filename_prefix=args.prefix,
     )
     queue_and_wait(args.url, graph, Path(args.out))
