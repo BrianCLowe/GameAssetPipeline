@@ -62,10 +62,12 @@ def build_flux3_prompt_graph(
     *,
     base_url: str,
     prompt_text: str,
+    negative_text: str,
     width: int,
     height: int,
     seed: int,
     steps: int,
+    cfg: float,
     alpha: float,
     unet_name: str,
     clip_name: str,
@@ -103,7 +105,7 @@ def build_flux3_prompt_graph(
         },
         "6": {
             "class_type": "CLIPTextEncode",
-            "inputs": {"clip": ["2", 0], "text": ""},
+            "inputs": {"clip": ["2", 0], "text": negative_text},
         },
         "7": {
             "class_type": "EmptyFlux2LatentImage",
@@ -144,7 +146,7 @@ def build_flux3_prompt_graph(
             "latent_image": ["7", 0],
             "seed": seed,
             "steps": steps,
-            "cfg": 1.0,
+            "cfg": cfg,
             "sampler_name": "euler",
             "scheduler": "simple",
             "denoise": 1.0,
@@ -205,21 +207,30 @@ def main() -> None:
     ap = argparse.ArgumentParser(description="FLUX.3 Image Klein T2I & Reference Edit runner for ComfyUI")
     ap.add_argument("--url", default=COMFY_URL_DEFAULT)
     ap.add_argument("--prompt", required=True)
+    ap.add_argument("--negative", default="", help="Negative prompt (used when cfg > 1.0, e.g. --variant base)")
+    ap.add_argument("--variant", choices=["distilled", "base"], default="distilled", help="Klein checkpoint variant")
     ap.add_argument("--ref", action="append", default=None, help="Reference image path(s) for I2I/MI2I edit (repeat --ref for multiple)")
     ap.add_argument("--out", required=True, help="Output PNG path")
     ap.add_argument("--width", type=int, default=1536)
     ap.add_argument("--height", type=int, default=864)
-    ap.add_argument("--steps", type=int, default=16)
+    ap.add_argument("--steps", type=int, default=None, help="Defaults to 16 for distilled, 50 for base")
+    ap.add_argument("--cfg", type=float, default=None, help="Defaults to 1.0 for distilled, 4.0 for base")
     ap.add_argument("--alpha", type=float, default=16.0)
     ap.add_argument("--seed", type=int, default=None)
     ap.add_argument("--prefix", default="flux3_blight")
     args = ap.parse_args()
 
     wait_for_comfy(args.url)
-    unet = pick_installed_model(
-        "diffusion_models",
-        ["flux3-image-klein-bf16.safetensors", "flux3-image-klein-int8-convrot.safetensors"],
-    )
+    if args.variant == "base":
+        unet_candidates = ["flux3-image-klein-base-bf16.safetensors", "flux3-image-klein-base-int8-convrot.safetensors"]
+        steps = args.steps if args.steps is not None else 50
+        cfg = args.cfg if args.cfg is not None else 4.0
+    else:
+        unet_candidates = ["flux3-image-klein-bf16.safetensors", "flux3-image-klein-int8-convrot.safetensors"]
+        steps = args.steps if args.steps is not None else 16
+        cfg = args.cfg if args.cfg is not None else 1.0
+
+    unet = pick_installed_model("diffusion_models", unet_candidates)
     clip = pick_installed_model(
         "text_encoders",
         ["qwen3vl_4b_int8_convrot.safetensors", "qwen3vl_4b_bf16.safetensors"],
@@ -236,14 +247,16 @@ def main() -> None:
             ref_names.append(src.name)
 
     seed = args.seed if args.seed is not None else random.randint(1, 2**31 - 1)
-    print(f"Running FLUX.3 Klein ({unet} + {clip}) {args.width}x{args.height} steps={args.steps} seed={seed} refs={ref_names}")
+    print(f"Running FLUX.3 Klein [{args.variant}] ({unet} + {clip}) {args.width}x{args.height} steps={steps} cfg={cfg} seed={seed} refs={ref_names}")
     graph = build_flux3_prompt_graph(
         base_url=args.url,
         prompt_text=args.prompt,
+        negative_text=args.negative,
         width=args.width,
         height=args.height,
         seed=seed,
-        steps=args.steps,
+        steps=steps,
+        cfg=cfg,
         alpha=args.alpha,
         unet_name=unet,
         clip_name=clip,
