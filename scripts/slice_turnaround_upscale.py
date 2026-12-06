@@ -1,0 +1,411 @@
+"""
+GameAssetPipeline — Stage 3 Turnaround Slicer & GPU Upscaler (4x-UltraSharp via ComfyUI)
+
+3-Stage Character Multiview Workflow:
+  Stage 1: High-res single Front concept (`1024x1536`) — lock face, eyes, attire first.
+  Stage 2: Edit Stage 1 into a 1-page multi-view turnaround sheet (`1920x1024` 3-view or `2048x1024` 4-view)
+           so all angles share one self-attention pass for rock-solid geometric & anatomical consistency.
+  Stage 3 (this script):
+           1. Estimates the per-row studio cyclorama gradient (`row_bg[y]`) so vertical floor/wall lighting
+              gradients never confuse foreground segmentation.
+           2. Cleanly detects and slices each figure column with zero neighbor-limb bleed.
+           3. Upscales each derived angle via ComfyUI `UpscaleModelLoader` + `ImageUpscaleWithModel`
+              (default `4x-UltraSharp.pth`, ~3-4s/angle on RTX 4090, zero hallucination).
+           4. Re-frames every upscaled angle onto a seamless `1024x1536` cyclorama backdrop whose
+              head-top and boot-sole match the Stage 1 Front master to the pixel.
+           5. Outputs `01_front.png`, `02_left.png`, `03_back.png` (+ optional `04_right.png`) and
+              an alignment QA strip (`qa_3stage_strip.png`) with horizontal guide lines.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import shutil
+import time
+from pathlib import Path
+from typing import Any
+
+import httpx
+import numpy as np
+from PIL import Image, ImageDraw
+
+COMFY_URL_DEFAULT = "http://127.0.0.1:8188"
+COMFY_ROOT = Path(r"C:\ComfyUI\ComfyUI")
+COMFY_INPUT = COMFY_ROOT / "input"
+
+
+def estimate_row_bg(arr: np.ndarray, margin_frac: float = 0.025) -> np.ndarray:
+    """
+    Estimate per-row studio cyclorama RGB (shape H x 3) from outer left & right strips.
+    Handles vertical wall-to-floor lighting gradients cleanly.
+    """
+    h, w, _ = arr.shape
+    m = max(6, int(w * margin_frac))
+    strips = np.concatenate([arr[:, :m, :], arr[:, w - m :, :]], axis=1)  # H x (2m) x 3
+    row_bg = np.median(strips, axis=1).astype(np.float32)  # H x 3
+    # Smooth vertically with a tiny box filter so noise doesn't jitter row_bg
+    k = 11
+    pad = k // 2
+    padded = np.pad(row_bg, ((pad, pad), (0, 0)), mode="edge")
+    csum = np.cumsum(np.vstack([np.zeros((1, 3), dtype=np.float32), padded]), axis=0)
+    return (csum[k:] - csum[:-k]) / float(k)
+
+
+def foreground_mask_rowbg(arr: np.ndarray, row_bg: np.ndarray, thresh: float = 22.0) -> np.ndarray:
+    """Foreground boolean mask comparing each pixel against its row's studio backdrop RGB."""
+    diff = np.linalg.norm(arr.astype(np.float32) - row_bg[:, None, :], axis=2)
+    return diff > thresh
+
+
+def tight_bbox(mask: np.ndarray, min_pixels: int = 8) -> tuple[int, int, int, int]:
+    """Return (x0, y0, x1, y1) inclusive-exclusive bounding box of foreground."""
+    col_counts = mask.sum(axis=0)
+    row_counts = mask.sum(axis=1)
+    xs = np.where(col_counts >= min_pixels)[0]
+    ys = np.where(row_counts >= min_pixels)[0]
+    if len(xs) == 0 or len(ys) == 0:
+        h, w = mask.shape
+        return (0, 0, w, h)
+    return (int(xs[0]), int(ys[0]), int(xs[-1]) + 1, int(ys[-1]) + 1)
+
+
+def find_figure_boxes(sheet_img: Image.Image, expected_views: int = 3) -> list[tuple[int, int, int, int]]:
+    """
+    Locate `expected_views` full-body figures left-to-right on a turnaround sheet.
+    Returns tight (x0, y0, x1, y1) bounding boxes with zero bleed from neighboring poses.
+    """
+    arr = np.asarray(sheet_img.convert("RGB"))
+    h, w, _ = arr.shape
+    row_bg = estimate_row_bg(arr)
+    mask = foreground_mask_rowbg(arr, row_bg, thresh=22.0)
+
+    # Ignore soft floor shadow right at the very bottom 1% when finding horizontal figure gaps
+    col_energy = mask[: int(h * 0.99), :].sum(axis=0)
+    active = col_energy > max(6, int(h * 0.012))
+
+    spans: list[tuple[int, int]] = []
+    in_span = False
+    start = 0
+    for x in range(w):
+        if active[x] and not in_span:
+            start = x
+            in_span = True
+        elif not active[x] and in_span:
+            spans.append((start, x))
+            in_span = False
+    if in_span:
+        spans.append((start, w))
+
+    # Merge tiny horizontal gaps (< 1.5% sheet width) inside one figure (e.g. between fingers & hip)
+    min_gap = max(8, int(w * 0.015))
+    merged: list[tuple[int, int]] = []
+    for s, e in spans:
+        if merged and (s - merged[-1][1]) < min_gap:
+            merged[-1] = (merged[-1][0], e)
+        else:
+            merged.append((s, e))
+
+    merged = [(s, e) for s, e in merged if (e - s) >= int(w * 0.04)]
+
+    if len(merged) == expected_views:
+        x_ranges = merged
+    else:
+        # Valley search around equal partitions
+        cuts = [0]
+        for k in range(1, expected_views):
+            approx = int(round(w * k / expected_views))
+            lo = max(1, approx - int(w * 0.10))
+            hi = min(w - 1, approx + int(w * 0.10))
+            valley = lo + int(np.argmin(col_energy[lo:hi]))
+            cuts.append(valley)
+        cuts.append(w)
+        x_ranges = [(cuts[i], cuts[i + 1]) for i in range(expected_views)]
+
+    boxes: list[tuple[int, int, int, int]] = []
+    for x0, x1 in x_ranges:
+        sub_mask = mask[:, x0:x1]
+        bx0, by0, bx1, by1 = tight_bbox(sub_mask, min_pixels=6)
+        boxes.append((x0 + bx0, by0, x0 + bx1, by1))
+    return boxes
+
+
+def comfy_upscale_image(
+    base_url: str,
+    src_path: Path,
+    out_path: Path,
+    model_name: str = "4x-UltraSharp.pth",
+    timeout_s: float = 120.0,
+) -> Path:
+    """Upscale a single image through ComfyUI UpscaleModelLoader + ImageUpscaleWithModel."""
+    COMFY_INPUT.mkdir(parents=True, exist_ok=True)
+    in_name = f"up_{int(time.time() * 1000)}_{src_path.name}"
+    shutil.copy2(src_path, COMFY_INPUT / in_name)
+
+    graph: dict[str, Any] = {
+        "1": {"class_type": "UpscaleModelLoader", "inputs": {"model_name": model_name}},
+        "2": {"class_type": "LoadImage", "inputs": {"image": in_name}},
+        "3": {
+            "class_type": "ImageUpscaleWithModel",
+            "inputs": {"upscale_model": ["1", 0], "image": ["2", 0]},
+        },
+        "4": {
+            "class_type": "SaveImage",
+            "inputs": {"images": ["3", 0], "filename_prefix": f"upscaled_{src_path.stem}"},
+        },
+    }
+
+    r = httpx.post(f"{base_url}/prompt", json={"prompt": graph}, timeout=30.0)
+    if r.status_code != 200:
+        raise RuntimeError(f"ComfyUI upscale /prompt error {r.status_code}: {r.text}")
+    pid = r.json()["prompt_id"]
+
+    t0 = time.time()
+    while True:
+        hr = httpx.get(f"{base_url}/history/{pid}", timeout=15.0)
+        hr.raise_for_status()
+        hist = hr.json()
+        if pid in hist:
+            entry = hist[pid]
+            status = entry.get("status", {})
+            if status.get("status_str") == "error":
+                raise RuntimeError(f"ComfyUI upscale error: {json.dumps(status, indent=2)}")
+            for node_out in entry.get("outputs", {}).values():
+                imgs = node_out.get("images") or []
+                if imgs:
+                    info = imgs[0]
+                    vr = httpx.get(
+                        f"{base_url}/view",
+                        params={
+                            "filename": info["filename"],
+                            "subfolder": info.get("subfolder", ""),
+                            "type": info.get("type", "output"),
+                        },
+                        timeout=30.0,
+                    )
+                    vr.raise_for_status()
+                    out_path.parent.mkdir(parents=True, exist_ok=True)
+                    out_path.write_bytes(vr.content)
+                    return out_path
+        if time.time() - t0 > timeout_s:
+            raise TimeoutError(f"Timed out waiting for upscale prompt {pid}")
+        time.sleep(0.35)
+
+
+def normalize_to_front_baseline(
+    upscaled_crop: Image.Image,
+    target_size: tuple[int, int],
+    front_y0: int,
+    front_y1: int,
+    front_row_bg: np.ndarray,
+) -> Image.Image:
+    """
+    Re-frame an upscaled figure crop onto a seamless `target_size` studio cyclorama canvas
+    matching Stage 1 Front's vertical lighting gradient, head-top (`front_y0`), and foot-sole (`front_y1`).
+    Never shrinks figure height relative to Front — caller widens canvas_w if an A-pose is wider than 1024.
+    """
+    arr = np.asarray(upscaled_crop.convert("RGB"))
+    crop_row_bg = estimate_row_bg(arr, margin_frac=0.04)
+    mask = foreground_mask_rowbg(arr, crop_row_bg, thresh=22.0)
+    bx0, by0, bx1, by1 = tight_bbox(mask, min_pixels=12)
+
+    h, w, _ = arr.shape
+    fig_h = max(1, by1 - by0)
+
+    target_w, target_h = target_size
+    desired_fig_h = max(1, front_y1 - front_y0)
+    scale = desired_fig_h / float(fig_h)
+
+    new_w = max(1, int(round(w * scale)))
+    new_h = max(1, int(round(h * scale)))
+    resized = upscaled_crop.convert("RGB").resize((new_w, new_h), Image.Resampling.LANCZOS)
+    r_arr = np.asarray(resized, dtype=np.float32)
+
+    s_bx0 = int(round(bx0 * scale))
+    s_bx1 = int(round(bx1 * scale))
+    s_by1 = int(round(by1 * scale))
+
+    fig_cx = (s_bx0 + s_bx1) // 2
+    paste_x = (target_w // 2) - fig_cx
+    paste_y = front_y1 - s_by1
+
+    # Build destination canvas with exact vertical cyclorama gradient from Stage 1 Front
+    canvas_arr = np.repeat(front_row_bg[:, None, :], target_w, axis=1).copy()
+
+    dx0 = max(0, paste_x)
+    dy0 = max(0, paste_y)
+    dx1 = min(target_w, paste_x + new_w)
+    dy1 = min(target_h, paste_y + new_h)
+    sx0 = dx0 - paste_x
+    sy0 = dy0 - paste_y
+    sx1 = sx0 + (dx1 - dx0)
+    sy1 = sy0 + (dy1 - dy0)
+
+    if dx1 > dx0 and dy1 > dy0:
+        src_patch = r_arr[sy0:sy1, sx0:sx1, :]
+        dst_bg_patch = canvas_arr[dy0:dy1, dx0:dx1, :]
+
+        r_row_bg = estimate_row_bg(r_arr.astype(np.uint8), margin_frac=0.04)
+        src_bg_patch = r_row_bg[sy0:sy1, None, :]
+
+        dist = np.linalg.norm(src_patch - src_bg_patch, axis=2)
+        fg_alpha = np.clip((dist - 7.0) / 14.0, 0.0, 1.0)
+
+        ph, pw = fg_alpha.shape
+        feather = 20
+        wy = np.ones(ph, dtype=np.float32)
+        wx = np.ones(pw, dtype=np.float32)
+        if ph > 2 * feather:
+            wy[:feather] = np.linspace(0.0, 1.0, feather)
+            wy[-feather:] = np.linspace(1.0, 0.0, feather)
+        if pw > 2 * feather:
+            wx[:feather] = np.linspace(0.0, 1.0, feather)
+            wx[-feather:] = np.linspace(1.0, 0.0, feather)
+        edge_w = wy[:, None] * wx[None, :]
+
+        blend = fg_alpha * np.clip(edge_w * 2.0, 0.0, 1.0)
+        blend = np.where(fg_alpha > 0.5, np.maximum(blend, fg_alpha), blend)
+
+        comp = dst_bg_patch * (1.0 - blend[..., None]) + src_patch * blend[..., None]
+        canvas_arr[dy0:dy1, dx0:dx1, :] = comp
+
+    return Image.fromarray(np.clip(canvas_arr, 0, 255).astype(np.uint8))
+
+
+def pad_front_canvas_width(front_img: Image.Image, target_w: int, front_row_bg: np.ndarray) -> Image.Image:
+    """Pad Stage 1 Front horizontally with its exact cyclorama gradient without resampling a single pixel."""
+    w, h = front_img.size
+    if target_w <= w:
+        return front_img
+    canvas_arr = np.repeat(front_row_bg[:, None, :], target_w, axis=1)
+    canvas = Image.fromarray(np.clip(canvas_arr, 0, 255).astype(np.uint8))
+    canvas.paste(front_img, ((target_w - w) // 2, 0))
+    return canvas
+
+
+def build_qa_strip(
+    views: list[tuple[str, Image.Image]],
+    out_path: Path,
+    front_y0: int,
+    front_y1: int,
+) -> None:
+    """Create horizontal alignment strip with cyan guide lines at crown/shoulder/waist/hem/sole."""
+    tw, th = views[0][1].size
+    header_h = 44
+    strip = Image.new("RGB", (tw * len(views), th + header_h), (24, 26, 30))
+    draw = ImageDraw.Draw(strip)
+    for i, (label, img) in enumerate(views):
+        x0 = i * tw
+        strip.paste(img.resize((tw, th), Image.Resampling.LANCZOS), (x0, header_h))
+        draw.text((x0 + 20, 14), label, fill=(235, 240, 245))
+
+    fig_h = front_y1 - front_y0
+    for frac in (0.0, 0.145, 0.415, 0.855, 1.0):
+        y = header_h + int(round(front_y0 + fig_h * frac))
+        draw.line([(0, y), (strip.width, y)], fill=(0, 225, 255), width=2)
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    strip.save(out_path)
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="Stage 3: Slice turnaround angles and upscale via ComfyUI 4x-UltraSharp")
+    ap.add_argument("--front", required=True, help="Stage 1 master Front concept PNG (e.g. 1024x1536)")
+    ap.add_argument("--sheet", required=True, help="Stage 2 single-page turnaround sheet PNG")
+    ap.add_argument("--out-dir", required=True, help="Output directory for sliced & upscaled views")
+    ap.add_argument(
+        "--views",
+        default="front,left,back",
+        help="Comma-separated left-to-right view names on the sheet (e.g. 'front,left,back' or 'front,left,back,right')",
+    )
+    ap.add_argument("--upscale-model", default="4x-UltraSharp.pth")
+    ap.add_argument("--url", default=COMFY_URL_DEFAULT)
+    ap.add_argument("--reuse-upscaled", action="store_true", help="Reuse cached _tmp_slices/up4x_*.png if present")
+    args = ap.parse_args()
+
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    tmp_dir = out_dir / "_tmp_slices"
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+
+    view_names = [v.strip() for v in args.views.split(",") if v.strip()]
+    front_img = Image.open(args.front).convert("RGB")
+    base_w, target_h = front_img.size
+    front_arr = np.asarray(front_img)
+    front_row_bg = estimate_row_bg(front_arr)
+    front_mask = foreground_mask_rowbg(front_arr, front_row_bg, thresh=22.0)
+    _, front_y0, _, front_y1 = tight_bbox(front_mask, min_pixels=8)
+    front_fig_h = max(1, front_y1 - front_y0)
+    print(f"Stage 1 Front master: {base_w}x{target_h}, figure_y=[{front_y0}, {front_y1}] (h={front_fig_h})")
+
+    sheet_img = Image.open(args.sheet).convert("RGB")
+    boxes = find_figure_boxes(sheet_img, expected_views=len(view_names))
+    print(f"Detected {len(boxes)} clean figure boxes on {sheet_img.size} sheet:")
+    # Ensure canvas_w fits every A-pose view at 100% identical head-to-boot height without clamping scale
+    needed_w = base_w
+    for name, box in zip(view_names, boxes):
+        bw, bh = box[2] - box[0], max(1, box[3] - box[1])
+        print(f"  {name:6s}: {box} (w={bw}, h={bh})")
+        if name.lower() != "front":
+            scaled_w = int(round(bw * (front_fig_h / float(bh)))) + 64
+            if scaled_w > needed_w:
+                needed_w = ((scaled_w + 15) // 16) * 16
+
+    target_w = needed_w
+    if target_w != base_w:
+        print(f"Widening studio canvas {base_w}x{target_h} -> {target_w}x{target_h} so all A-pose arms fit at 100% locked height")
+
+    front_padded = pad_front_canvas_width(front_img, target_w, front_row_bg)
+    final_views: list[tuple[str, Image.Image]] = []
+    front_out = out_dir / "01_front.png"
+    front_padded.save(front_out)
+    final_views.append((f"1. FRONT (Stage 1 Master {target_w}x{target_h})", front_padded))
+
+    # Compute safe midpoint boundaries between neighboring boxes so padding NEVER overlaps adjacent poses
+    left_limits = [0] + [(boxes[i - 1][2] + boxes[i][0]) // 2 for i in range(1, len(boxes))]
+    right_limits = [(boxes[i][2] + boxes[i + 1][0]) // 2 for i in range(len(boxes) - 1)] + [sheet_img.width]
+
+    idx_counter = 2
+    for i, (name, (x0, y0, x1, y1)) in enumerate(zip(view_names, boxes)):
+        if name.lower() == "front":
+            continue
+        pad_x = max(24, int((x1 - x0) * 0.12))
+        pad_y = max(24, int((y1 - y0) * 0.05))
+        cx0 = max(left_limits[i], x0 - pad_x)
+        cy0 = max(0, y0 - pad_y)
+        cx1 = min(right_limits[i], x1 + pad_x)
+        cy1 = min(sheet_img.height, y1 + pad_y)
+
+        raw_slice = sheet_img.crop((cx0, cy0, cx1, cy1))
+        raw_path = tmp_dir / f"raw_{name}.png"
+        raw_slice.save(raw_path)
+
+        up_path = tmp_dir / f"up4x_{name}.png"
+        if args.reuse_upscaled and up_path.exists():
+            up_img = Image.open(up_path).convert("RGB")
+            print(f"  Reusing cached upscaled {name}: {up_img.size}")
+        else:
+            t0 = time.time()
+            comfy_upscale_image(args.url, raw_path, up_path, model_name=args.upscale_model)
+            up_img = Image.open(up_path).convert("RGB")
+            print(f"  Upscaled {name}: {raw_slice.size} -> {up_img.size} via {args.upscale_model} in {time.time()-t0:.2f}s")
+
+        norm_img = normalize_to_front_baseline(
+            up_img,
+            target_size=(target_w, target_h),
+            front_y0=front_y0,
+            front_y1=front_y1,
+            front_row_bg=front_row_bg,
+        )
+        out_file = out_dir / f"{idx_counter:02d}_{name}.png"
+        norm_img.save(out_file)
+        final_views.append((f"{idx_counter}. {name.upper()} (Sliced + 4x-UltraSharp -> {target_w}x{target_h})", norm_img))
+        idx_counter += 1
+
+    qa_path = out_dir / "qa_3stage_strip.png"
+    build_qa_strip(final_views, qa_path, front_y0, front_y1)
+    print(f"Saved alignment QA strip: {qa_path}")
+
+
+if __name__ == "__main__":
+    main()
