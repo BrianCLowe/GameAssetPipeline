@@ -9,8 +9,9 @@ GameAssetPipeline/
 ├── README.md
 ├── .env.example                          # API key template (FAL_KEY, ELEVENLABS_API_KEY)
 ├── skills/
-│   ├── ue-3d-asset-pipeline/SKILL.md     # Multi-view turnarounds, fal.ai/ComfyUI 3D, Blender 5.3, UE 5.9 import
-│   └── game-sfx-pipeline/SKILL.md        # ElevenLabs v3 PCM, atomic prompts, RMS mastering & listening QA
+│   ├── ue-3d-asset-pipeline/SKILL.md          # Multi-view turnarounds, fal.ai/ComfyUI 3D, Blender 5.3, UE 5.9 import
+│   ├── ue-modular-seams-and-metahuman/SKILL.md # UE 5.6-5.9 modular character, MetaHuman BlendableBody, outfit & glTF seam runbook
+│   └── game-sfx-pipeline/SKILL.md             # ElevenLabs v3 PCM, atomic prompts, RMS mastering & listening QA
 ├── scripts/
 │   ├── run_fal_3d.py                     # Paid fal.ai 3D runner (Tripo H3.1 MV, Hunyuan 3.6 MV, Rodin, Meshy)
 │   ├── sfx_qa_master.py                  # Role-based active-RMS mastering, onset trim & de-harshing

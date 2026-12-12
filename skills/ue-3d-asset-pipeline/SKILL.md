@@ -81,6 +81,7 @@ python scripts\run_fal_3d.py --image front.jpg --left left.jpg --back back.jpg -
 - **Material Shader Compilation in Headless Python:** Use `-AllowCommandletRendering` (not `-NullRHI`) when building/saving `UMaterial` or `UMaterialInstanceConstant` assets.
 - **Color/Faction Alt Variants:** Prefer clean `UMaterialInstanceConstant` variants (e.g., Aged Pewter / Frosted Silver / Obsidian) authored from the real 4K PBR textures over crude flat tint multiplies.
 - **Packaging:** Add any new `/Game/<Project>/Art/...` or `/Game/<Project>/VFX/...` folders to `Config/DefaultGame.ini` `DirectoriesToAlwaysCook`.
+- **Modular Characters, MetaHumans & Mesh Seams:** When assembling split `Body` + `Face` + `Outfit` characters, UE 5.6–5.9 `BlendableBody` / Fab MetaHumans, procedural bone/weight tooling, or Chaos Destructible glTF `RootProxy` props, load companion skill **`ue-modular-seams-and-metahuman`**.
 
 ## 5. ArtCraft Suite Companion Tools (Headless CLI & Stdio MCP)
 
