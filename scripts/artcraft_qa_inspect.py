@@ -504,6 +504,9 @@ deps = bpy.context.evaluated_depsgraph_get()
 uv_tris = []
 pos_tris = []
 norm_tris = []
+mat_idx_tris = []
+mat_names = []
+mat_to_idx = {}
 for obj in bpy.context.scene.objects:
     if obj.type != 'MESH' or obj.hide_get(): continue
     eo = obj.evaluated_get(deps)
@@ -515,13 +518,19 @@ for obj in bpy.context.scene.objects:
     uvd = me.uv_layers.active.data
     mw = eo.matrix_world
     mn = mw.to_3x3().inverted_safe().transposed()
+    slot_names = [m.name if m else '' for m in me.materials]
     for tri in me.loop_triangles:
+        mname = slot_names[tri.material_index] if 0 <= tri.material_index < len(slot_names) else ''
+        if mname not in mat_to_idx:
+            mat_to_idx[mname] = len(mat_names)
+            mat_names.append(mname)
         p = [list(mw @ me.vertices[v].co) for v in tri.vertices]
         u = [list(uvd[l].uv) for l in tri.loops]
         n = list((mn @ tri.normal).normalized())
         pos_tris.append(p)
         uv_tris.append(u)
         norm_tris.append(n)
+        mat_idx_tris.append(mat_to_idx[mname])
     eo.to_mesh_clear()
 
 np.savez_compressed(
@@ -529,11 +538,17 @@ np.savez_compressed(
     pos=np.array(pos_tris, dtype=np.float32),
     uv=np.array(uv_tris, dtype=np.float32),
     nrm=np.array(norm_tris, dtype=np.float32),
+    mat_idx=np.array(mat_idx_tris, dtype=np.int32),
+    mat_names=np.array(mat_names),
 )
 """
 
 
-def _extract_mesh_uv_and_3d_tris(mesh_path: Path) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+def _extract_mesh_uv_and_3d_tris(
+    mesh_path: Path,
+    material_filter: str = "",
+    map_filenames: list[str] | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, str]:
     candidates = [
         os.environ.get("BLENDER_EXE", ""),
         r"C:\Program Files\Blender Foundation\Blender 5.3\blender.exe",
@@ -554,7 +569,28 @@ def _extract_mesh_uv_and_3d_tris(mesh_path: Path) -> tuple[np.ndarray, np.ndarra
             stderr=subprocess.DEVNULL,
         )
         with np.load(npz_path) as data:
-            return data["pos"].copy(), data["uv"].copy(), data["nrm"].copy()
+            pos = data["pos"].copy()
+            uv = data["uv"].copy()
+            nrm = data["nrm"].copy()
+            mat_idx = data["mat_idx"].copy()
+            mat_names = [str(x) for x in data["mat_names"].tolist()]
+
+    chosen_mat = material_filter.strip()
+    # Auto-detect TextureCraft per-Texture-Set export (`<mesh>_<MaterialName>_<Channel>.png`) on multi-material meshes
+    if not chosen_mat and len(mat_names) > 1 and map_filenames:
+        joined_files = " ".join(f.lower() for f in map_filenames)
+        matches = [m for m in mat_names if m and m.lower() in joined_files]
+        if len(matches) == 1:
+            chosen_mat = matches[0]
+
+    if chosen_mat:
+        target_ids = [i for i, m in enumerate(mat_names) if m.lower() == chosen_mat.lower() or chosen_mat.lower() in m.lower()]
+        if target_ids:
+            keep = np.isin(mat_idx, target_ids)
+            if np.any(keep):
+                return pos[keep], uv[keep], nrm[keep], mat_names[target_ids[0]]
+
+    return pos, uv, nrm, "ALL"
 
 
 def _rasterize_uv_mask(uv_tris: np.ndarray, res: int = 512) -> np.ndarray:
@@ -705,9 +741,14 @@ def run_texture_optics(
     mesh_path: Path,
     out_dir: Path,
     mask_path: Path | None = None,
+    material_filter: str = "",
 ) -> TextureOpticsReport:
     maps = discover_pbr_maps(in_dir)
-    pos_tris, uv_tris, nrm_tris = _extract_mesh_uv_and_3d_tris(mesh_path)
+    pos_tris, uv_tris, nrm_tris, matched_mat = _extract_mesh_uv_and_3d_tris(
+        mesh_path,
+        material_filter=material_filter,
+        map_filenames=[p.name for p in maps.values()],
+    )
 
     # Determine working map resolution from first texture (default 1024)
     first_map = next(iter(maps.values()), None)
@@ -1158,6 +1199,7 @@ def main() -> int:
     parser.add_argument("--mode", required=True, choices=["material", "texture", "vector"], help="ArtCraft inspection lens")
     parser.add_argument("--dir", "--input-dir", dest="dir", default="", help="Folder of exported PBR maps (for --mode material or --mode texture)")
     parser.add_argument("--mesh", default="", help="3D mesh path (.glb/.fbx/.obj) for --mode texture active-UV & seam-normal optics")
+    parser.add_argument("--material", default="", help="Optional material / Texture Set name filter for multi-material meshes (auto-detected when omitted)")
     parser.add_argument("--mask", default="", help="Optional exported layer mask PNG (from TextureCraft `mask.export`)")
     parser.add_argument("--input", default="", help="Input rendered PNG icon/artboard (for --mode vector)")
     parser.add_argument("--out-dir", default="", help="Output directory for artcraft_optics_report.json and diagnostic strip PNG")
@@ -1180,7 +1222,7 @@ def main() -> int:
         mesh_p = Path(args.mesh).resolve()
         mask_p = Path(args.mask).resolve() if args.mask else None
         out_dir = Path(args.out_dir).resolve() if args.out_dir else (Path.cwd() / "output" / f"optics_tex_{mesh_p.stem}").resolve()
-        rep = run_texture_optics(in_dir, mesh_p, out_dir, mask_p)
+        rep = run_texture_optics(in_dir, mesh_p, out_dir, mask_p, material_filter=args.material)
 
     else:
         if not args.input:

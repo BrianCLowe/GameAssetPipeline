@@ -40,7 +40,7 @@ Gives AI agents deterministic numerical "magnifying lenses" over cooked **Materi
    python scripts\artcraft_qa_inspect.py --mode material --dir "<exported_maps_dir>" --out-dir "output\optics_mat_<slug>" --strict
    ```
 4. **Metrics Verified (`artcraft_optics_report.json`):**
-   - **Periodic Tile-Wrap Seam Ratio (`tile_wrap_seam_ratio`):** Compares `|col[0] - col[W-1]|` + `|row[0] - row[H-1]|` against adjacent interior pixel gradients (`<= 1.65` clean, `> 2.35` `FAIL: BROKEN_SEAMLESS_TILE_WRAP_*`).
+   - **Periodic Tile-Wrap Seam Ratio (`tile_wrap_seam_ratio`):** Compares `|col[0] - col[W-1]|` + `|row[0] - row[H-1]|` against adjacent interior pixel gradients (`<= 1.65` clean, `> 2.35` `FAIL: BROKEN_SEAMLESS_TILE_WRAP_*`). *(Authoring Gotcha: whenever feeding custom seed bitmaps into `directional_warp` / procedural nodes, enforce strictly integer spatial-frequency harmonics `(k_x * u + k_y * v)` across `[0, 1)` — fractional harmonics like `2.25` look fine in `session_inspect` means but produce `> 4x` wrap cliffs caught here.)*
    - **PBR Albedo & Metal Energy Bounds (Linear):** Dielectrics (`metallic < 0.2`) checked against `[0.02, 0.85]` linear luminance so Lumen GI never blows out or crushes shadows; raw metals (`metallic > 0.7`) checked for `baseColor >= 0.40` linear so metals don't render like black charcoal in UE 5.9.
    - **Dead / Clipped Channels & Macro Blotching:** Flags `std_dev < 0.015` flat roughness, crushed/pegged height maps, blank flat normal maps, and high $4 \times 4$ low-pass macro variance (`MACRO_TILING_BLOTCH_BASECOLOR`).
 5. **Visual Exit Check:** Open `qa_material_optics_strip.png` (Panel 1 renders a **$3 \times 3$ seamless wrap grid** alongside Roughness and Normal/Height) and run Two-Pass visual validation.
@@ -55,9 +55,11 @@ Before or alongside `textures_export`, query TextureCraft's built-in engine diag
 - `textureSet.inspect` & `effect.histogram` — verify active channels and layer value spread in-session.
 - `mask.export` — export any smart-material, curvature-wear, or dirt generator mask so `--mode texture --mask <mask.png>` can measure its exact hit rate on active 3D UV islands (`0%` = dead generator threshold; `> 88%` = flooded mask).
 
-### MCP Export + Data Optics Workflow
-1. Export cooked texture-set maps via `textures_export` (path relative to `write_folder`).
-2. Run the TextureCraft 3D UV optics lens against the target `.glb` / `.fbx` / `.obj` mesh:
+### MCP Baking, Custom PBR Layering & Export Workflow
+1. **High-to-Low GPU Baking:** Import low-poly via `mesh_import`, register sculpted high-poly via `bake_mesh_add`, and run `bake` with `patch: {"high_poly": {"match_mode": "ByMeshName"}, "antialiasing": 2}` (runs on RTX 4090 GPU).
+2. **Importing Custom `MaterialCraft` Maps (`resource_import` Guard):** `file.importPbrFolder` with host paths is disabled in TextureCraft MCP automation. Instead, call `resource_import` (`kind: "texture"`, path relative to `read_folder`) for each map, create a fill layer via `command_run` (`layer.add.fill`), set `layer.fill.projection` (`"triplanar"`), and bind channels via `layer.fill.set`.
+3. Export cooked texture-set maps via `textures_export` (path relative to `write_folder`).
+4. Run the TextureCraft 3D UV optics lens against the target `.glb` / `.fbx` / `.obj` mesh (auto-matches multi-material Texture Sets named `<mesh>_<MaterialName>_<Channel>.png`, or pass `--material <SlotName>` explicitly):
    ```powershell
    python scripts\artcraft_qa_inspect.py --mode texture --dir "<textures_export_dir>" --mesh "<model.glb>" --mask "<optional_mask.png>" --out-dir "output\optics_tex_<slug>" --strict
    ```

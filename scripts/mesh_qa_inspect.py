@@ -583,6 +583,8 @@ def inspect_pbr_materials_and_baked_ao(
     """Inspect Principled BSDF textures and measure concavity-to-dark-albedo mud correlation."""
     seen_mats: dict[str, bpy.types.Material] = {}
     first_base_img: bpy.types.Image | None = None
+    first_metal_img: bpy.types.Image | None = None
+    first_metal_ch: int = 2
 
     for obj in mesh_objs:
         for slot in obj.material_slots:
@@ -597,8 +599,12 @@ def inspect_pbr_materials_and_baked_ao(
         if bsdf:
             base_img, _ = _trace_upstream_image_and_channel(bsdf.inputs.get("Base Color"))
             rough_img, rough_ch = _trace_upstream_image_and_channel(bsdf.inputs.get("Roughness"))
-            metal_img, _ = _trace_upstream_image_and_channel(bsdf.inputs.get("Metallic"))
+            metal_img, metal_ch = _trace_upstream_image_and_channel(bsdf.inputs.get("Metallic"))
             norm_img, _ = _trace_upstream_image_and_channel(bsdf.inputs.get("Normal"))
+
+            if metal_img is not None and first_metal_img is None:
+                first_metal_img = metal_img
+                first_metal_ch = metal_ch if metal_ch is not None else (2 if metal_img == rough_img else 0)
 
             if base_img is not None:
                 m.has_base_color_tex = True
@@ -643,10 +649,12 @@ def inspect_pbr_materials_and_baked_ao(
 
         slot_metrics.append(m)
 
-    # Baked-AO shadow mud correlation on UV-mapped vertices
+    # Baked-AO shadow mud correlation on UV-mapped vertices (stratified by metallic vs dielectric when a metallic map exists)
     mud_corr = 0.0
     if first_base_img is not None and len(bm_welded.faces) > 0:
-        mud_corr = _estimate_baked_ao_albedo_correlation(mesh_objs, first_base_img, bm_welded, diag_m)
+        mud_corr = _estimate_baked_ao_albedo_correlation(
+            mesh_objs, first_base_img, bm_welded, diag_m, first_metal_img, first_metal_ch
+        )
 
     return slot_metrics, round(mud_corr, 4)
 
@@ -656,6 +664,8 @@ def _estimate_baked_ao_albedo_correlation(
     base_img: bpy.types.Image,
     bm_welded: bmesh.types.BMesh,
     diag_m: float,
+    metal_img: bpy.types.Image | None = None,
+    metal_ch: int = 2,
 ) -> float:
     """
     Cast short hemisphere AO rays from sampled UV-mapped surface points; positive correlation
@@ -668,6 +678,14 @@ def _estimate_baked_ao_albedo_correlation(
     raw = np.empty(w * h * 4, dtype=np.float32)
     base_img.pixels.foreach_get(raw)
     img_arr = raw.reshape((h, w, 4))
+
+    met_arr: np.ndarray | None = None
+    mw_sz, mh_sz = 0, 0
+    if metal_img is not None and metal_img.size[0] > 0 and metal_img.size[1] > 0:
+        mw_sz, mh_sz = metal_img.size[0], metal_img.size[1]
+        m_raw = np.empty(mw_sz * mh_sz * 4, dtype=np.float32)
+        metal_img.pixels.foreach_get(m_raw)
+        met_arr = m_raw.reshape((mh_sz, mw_sz, 4))
 
     bvh = BVHTree.FromBMesh(bm_welded, epsilon=1e-5)
     depsgraph = bpy.context.evaluated_depsgraph_get()
@@ -683,8 +701,12 @@ def _estimate_baked_ao_albedo_correlation(
 
     occlusions: list[float] = []
     darknesses: list[float] = []
+    stratum_keys: list[tuple[int, int]] = []
     ray_dist = max(diag_m * 0.18, 0.05)
     eps_offset = max(diag_m * 0.0025, 0.0008)
+    global_comp_offset = 0
+    total_mesh_tris = sum(len(o.data.polygons) for o in mesh_objs if getattr(o, "data", None))
+    target_total_samples = 600
 
     for obj in mesh_objs:
         eval_obj = obj.evaluated_get(depsgraph)
@@ -694,12 +716,39 @@ def _estimate_baked_ao_albedo_correlation(
                 eval_obj.to_mesh_clear()
             continue
 
+        # Identify 3D connected vertex components so separate parts in a 1-drawcall atlas
+        # (e.g., bright steel blade vs bronze crossguard vs dark leather grip) are demeaned per part,
+        # while a continuous baked-lit character/prop mesh stays in a single 3D component.
+        n_verts = len(me.vertices)
+        v_comp = [-1] * n_verts
+        adj: list[list[int]] = [[] for _ in range(n_verts)]
+        for e in me.edges:
+            va, vb = e.vertices[0], e.vertices[1]
+            adj[va].append(vb)
+            adj[vb].append(va)
+        local_cid = 0
+        for vi in range(n_verts):
+            if v_comp[vi] != -1:
+                continue
+            cid = global_comp_offset + local_cid
+            local_cid += 1
+            v_comp[vi] = cid
+            stack = [vi]
+            while stack:
+                cur = stack.pop()
+                for nb in adj[cur]:
+                    if v_comp[nb] == -1:
+                        v_comp[nb] = cid
+                        stack.append(nb)
+        global_comp_offset += local_cid
+
         me.calc_loop_triangles()
         uv_data = me.uv_layers.active.data
         mw = eval_obj.matrix_world
         mw_norm = mw.to_3x3().inverted_safe().transposed()
         tris = me.loop_triangles
-        step = max(1, len(tris) // 350)
+        obj_budget = max(32, int(round(target_total_samples * (len(tris) / max(1, total_mesh_tris)))))
+        step = max(1, len(tris) // obj_budget)
 
         for t_idx in range(0, len(tris), step):
             tri = tris[t_idx]
@@ -735,6 +784,15 @@ def _estimate_baked_ao_albedo_correlation(
 
             occlusions.append(hits / n_rays)
             darknesses.append(1.0 - min(1.0, lum))
+            comp_id = v_comp[tri.vertices[0]] if n_verts > 0 else 0
+            if met_arr is not None:
+                mpx = int((uv_c.x % 1.0) * (mw_sz - 1))
+                mpy = int((uv_c.y % 1.0) * (mh_sz - 1))
+                mval = float(met_arr[mpy, mpx, min(3, max(0, metal_ch))])
+                mtier = 2 if mval >= 0.72 else (1 if mval >= 0.32 else 0)
+            else:
+                mtier = 0
+            stratum_keys.append((comp_id, mtier))
 
         eval_obj.to_mesh_clear()
 
@@ -742,10 +800,39 @@ def _estimate_baked_ao_albedo_correlation(
         return 0.0
     occ_arr = np.array(occlusions, dtype=np.float32)
     drk_arr = np.array(darknesses, dtype=np.float32)
+
+    # Pooled within-stratum (3D connected part x PBR metallic tier) correlation:
+    # Eliminates multi-part / smart-material Simpson's paradox (silver blade vs bronze hilt vs dielectric cavity dirt)
+    # while preserving 100% of continuous baked-shadow lighting gradients across single-mesh AI characters/props.
+    groups: dict[tuple[int, int], list[int]] = {}
+    for idx, sk in enumerate(stratum_keys):
+        groups.setdefault(sk, []).append(idx)
+
+    dm_occ_parts: list[np.ndarray] = []
+    dm_drk_parts: list[np.ndarray] = []
+    for idxs in groups.values():
+        if len(idxs) < 12:
+            continue
+        o_sub = occ_arr[idxs]
+        d_sub = drk_arr[idxs]
+        if float(np.std(o_sub)) < 0.04 or float(np.std(d_sub)) < 0.015:
+            continue
+        dm_occ_parts.append(o_sub - float(np.mean(o_sub)))
+        dm_drk_parts.append(d_sub - float(np.mean(d_sub)))
+
+    if dm_occ_parts:
+        all_dm_o = np.concatenate(dm_occ_parts)
+        all_dm_d = np.concatenate(dm_drk_parts)
+        denom = float(np.sqrt(np.sum(all_dm_o * all_dm_o) * np.sum(all_dm_d * all_dm_d)))
+        if denom > 1e-8:
+            c = float(np.sum(all_dm_o * all_dm_d) / denom)
+            return 0.0 if math.isnan(c) else c
+        return 0.0
+
     if float(np.std(occ_arr)) < 0.04 or float(np.std(drk_arr)) < 0.02:
         return 0.0
-    corr = float(np.corrcoef(occ_arr, drk_arr)[0, 1])
-    return corr if not math.isnan(corr) else 0.0
+    c_all = float(np.corrcoef(occ_arr, drk_arr)[0, 1])
+    return 0.0 if math.isnan(c_all) else c_all
 
 
 # ---------------------------------------------------------------------------

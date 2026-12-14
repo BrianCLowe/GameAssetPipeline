@@ -284,6 +284,9 @@ def _run_host_cli() -> int:
     env[ENV_CONFIG_KEY] = json.dumps(cfg)
 
     dpcvars = ",".join([
+        "Editor.AsyncTextureCompilation=0",
+        "r.TextureStreaming=0",
+        "r.Streaming.AllowFastForceResident=1",
         "r.PSOPrecache.ProxyCreationStrategy=0",
         "r.AsyncPipelineCompile=0",
         "r.RayTracing.NonBlockingPipelineCreation=0",
@@ -300,6 +303,7 @@ def _run_host_cli() -> int:
         "-NoSplash",
         "-NoLoadingScreen",
         "-NoSound",
+        "-ini:Engine:[DevOptions.Shaders]:bAllowAsynchronousShaderCompiling=False",
         f"-DPCVars={dpcvars}",
         f"-ExecutePythonScript={script_path}",
     ]
@@ -635,6 +639,11 @@ def inspect_ue_asset(
         pp.set_editor_property("auto_exposure_max_brightness", 1.0)
         pp.set_editor_property("override_motion_blur_amount", True)
         pp.set_editor_property("motion_blur_amount", 0.0)
+        amb_cube = unreal.load_asset("/Engine/MapTemplates/Sky/DaylightAmbientCubemap")
+        if amb_cube:
+            pp.set_editor_property("ambient_cubemap", amb_cube)
+            pp.set_editor_property("override_ambient_cubemap_intensity", True)
+            pp.set_editor_property("ambient_cubemap_intensity", 0.85)
         cap.set_editor_property("post_process_settings", pp)
 
         rt_f32 = unreal.RenderingLibrary.create_render_target2d(
@@ -686,6 +695,41 @@ def inspect_ue_asset(
 
         for v_idx, (v_name, v_yaw) in enumerate(views_spec):
             _aim_camera(v_yaw, elev_deg=8.0)
+            if v_idx == 0:
+                # Fire 1 prime capture so UE 5.9 auto-applies any lazy MATUSAGE_Nanite / MATUSAGE_SkeletalMesh flags,
+                # synchronously finish both FMaterialShaderMap compilation (get_statistics) and FTextureCompilingManager +
+                # full Mip-0 residency (set_force_mip_levels_to_be_resident), then toggle visibility to recreate FSceneProxy!
+                _capture_raw(unreal.SceneCaptureSource.SCS_FINAL_TONE_CURVE_HDR, rt_f16, warmup=1)
+                for slot_label, mat_iface in mat_interfaces:
+                    if not mat_iface:
+                        continue
+                    try:
+                        mat_iface.set_force_mip_levels_to_be_resident(True, True, 30.0, 0, True)
+                    except Exception:
+                        pass
+                    try:
+                        used_tex = unreal.MaterialEditingLibrary.get_material_used_textures(mat_iface)
+                        tex_desc = [
+                            f"{t.get_name()}({int(t.blueprint_get_built_texture_size().x)}x{int(t.blueprint_get_built_texture_size().y)},vt={bool(t.get_editor_property('virtual_texture_streaming'))})"
+                            for t in used_tex
+                            if t
+                        ]
+                    except Exception as tex_exc:
+                        tex_desc = [f"tex_err:{tex_exc}"]
+                    try:
+                        st = unreal.MaterialEditingLibrary.get_statistics(mat_iface)
+                        unreal.log(
+                            f"[Gate2] {slot_label} ({mat_iface.get_path_name()}): ps_instr={st.num_pixel_shader_instructions}, samplers={st.num_samplers}, textures={tex_desc}"
+                        )
+                        if st.num_pixel_shader_instructions <= 0 and f"{slot_label}:CompileFailed" not in fallback_slots:
+                            fallback_slots.append(f"{slot_label}:CompileFailed")
+                    except Exception as comp_exc:
+                        fallback_slots.append(f"{slot_label}:CompileError({comp_exc})")
+                for comp in target_actor.get_components_by_class(unreal.MeshComponent):
+                    comp.set_visibility(False, True)
+                    comp.set_visibility(True, True)
+                cap.clear_show_only_components()
+                cap.show_only_actor_components(target_actor, True)
             # Warmup full shading pipeline first so PSOs and Virtual Textures converge
             final_samples = _capture_raw(unreal.SceneCaptureSource.SCS_FINAL_TONE_CURVE_HDR, rt_f16, warmup=warmup_frames)
             hdr_samples = _capture_raw(unreal.SceneCaptureSource.SCS_SCENE_COLOR_HDR, rt_f16, warmup=1)
@@ -736,10 +780,15 @@ def inspect_ue_asset(
             dark_ratio = sum(1 for v in bc_lums if v < 0.015) / n_fg if bc_lums else 0.0
             white_ratio = sum(1 for v in bc_lums if v > 0.85) / n_fg if bc_lums else 0.0
 
-            # Grey-on-grey checkerboard heuristic (high local contrast + near-zero saturation)
+            # Grey-on-grey checkerboard heuristic:
+            # UE5's WorldGridMaterial fallback renders strictly achromatic (mean_sat < 0.002) two-tone linear grey (~0.103 & ~0.119 -> mean ~0.111, std ~0.008)
             mean_sat = sum(bc_sats) / n_fg if bc_sats else 1.0
             bc_var = sum((v - bc_mean) ** 2 for v in bc_lums) / n_fg if bc_lums else 0.0
-            checker_score = (math.sqrt(bc_var) * (1.0 - min(1.0, mean_sat * 12.0))) if mean_sat < 0.04 else 0.0
+            bc_std = math.sqrt(bc_var)
+            if mean_sat < 0.0025 and 0.095 <= bc_mean <= 0.130 and 0.0045 <= bc_std <= 0.030:
+                checker_score = 0.95
+            else:
+                checker_score = (bc_std * (1.0 - min(1.0, mean_sat * 12.0))) if mean_sat < 0.04 else 0.0
 
             if hdr_lums:
                 hdr_sorted = sorted(hdr_lums)
@@ -924,10 +973,16 @@ def inspect_ue_asset(
             if vm.detached_spike_needle_pixels > 10:
                 rep.flags.append(f"{vm.view_name}_DETACHED_GEOMETRY_SPIKE_NEEDLES ({vm.detached_spike_needle_pixels} px)")
 
-            if vm.checkerboard_suspect_score > 0.085 and not fallback_slots:
+            if vm.checkerboard_suspect_score >= 0.90 and not fallback_slots:
+                rep.flags.append(
+                    f"{vm.view_name}_UNCOMPILED_OR_WORLDGRID_FALLBACK_G_BUFFER (achromatic 0.111 WorldGrid checkerboard detected on GPU)"
+                )
+            elif vm.checkerboard_suspect_score > 0.085 and not fallback_slots:
                 rep.warnings.append(f"{vm.view_name}_GREY_CHECKERBOARD_FALLBACK_SUSPECT (score {vm.checkerboard_suspect_score:.3f})")
 
-            if vm.dark_coal_albedo_ratio > 0.35:
+            # Note: under UE 5.9 Substrate (r.Substrate=1), SCS_BaseColor outputs DiffuseAlbedo = BaseColor * (1 - Metallic),
+            # which is physically 0.0 on pure metals while specular F0 lights the asset brightly in FinalColor/SceneColorHDR.
+            if vm.dark_coal_albedo_ratio > 0.35 and vm.post_tonemap_mean_lum < 0.08:
                 rep.warnings.append(f"{vm.view_name}_COAL_BLACK_PBR_ALBEDO ({vm.dark_coal_albedo_ratio * 100:.1f}% < 0.015 linear)")
             if vm.blown_white_albedo_ratio > 0.25:
                 rep.warnings.append(f"{vm.view_name}_BLOWN_WHITE_PBR_ALBEDO ({vm.blown_white_albedo_ratio * 100:.1f}% > 0.85 linear)")
