@@ -10,6 +10,7 @@ GameAssetPipeline/
 ├── .env.example                          # API key template (FAL_KEY, ELEVENLABS_API_KEY)
 ├── skills/
 │   ├── ue-3d-asset-pipeline/SKILL.md          # Multi-view turnarounds, fal.ai/ComfyUI 3D, Blender 5.3, UE 5.9 import
+│   ├── artcraft-data-optics/SKILL.md          # Post-cook numerical metrology for MaterialCraft, TextureCraft & VectorCraft
 │   ├── ue-modular-seams-and-metahuman/SKILL.md # UE 5.6-5.9 modular character, MetaHuman BlendableBody, outfit & glTF seam runbook
 │   └── game-sfx-pipeline/SKILL.md             # ElevenLabs v3 PCM, atomic prompts, RMS mastering & listening QA
 ├── scripts/
@@ -18,6 +19,7 @@ GameAssetPipeline/
 │   ├── run_fal_3d.py                     # Paid fal.ai 3D runner (Tripo H3.1 MV, Hunyuan 3.6 MV, Rodin, Meshy)
 │   ├── mesh_qa_inspect.py                # Gate 1: Headless Blender 5.3 topology Z-slices, PBR mud QA & Clay/Normal/PBR AOV sheet
 │   ├── ue_gpu_asset_qa.py                # Gate 2: Zero-compile UE 5.9 float32 G-Buffer, pinhole, HDR & GPU motion validator
+│   ├── artcraft_qa_inspect.py            # ArtCraft Data Optics: seamless tile-wrap, 3D UV-seam normal & 24px HUD icon QA
 │   ├── sfx_qa_master.py                  # Role-based active-RMS mastering, onset trim & de-harshing
 │   └── run_blender.ps1                   # Blender 5.3 OptiX launcher (keeps optix7cache.db out of repo root)
 └── rules/
@@ -72,8 +74,13 @@ python scripts\mesh_qa_inspect.py --input polished_hero.glb --mode auto --out-di
 
 # Gate 2 — Post-import headless UE 5.9 D3D12 G-Buffer, pinhole & animated GPU motion audit:
 python scripts\ue_gpu_asset_qa.py --uproject "<Game>.uproject" --asset "/Game/Chars/SK_Hero" --anim "/Game/Anims/AS_Walk" --out-dir output\ue_qa_hero --strict
+
+# ArtCraft Data Optics — MaterialCraft tile-wrap, TextureCraft 3D UV-seam normals, VectorCraft 24px HUD QA:
+python scripts\artcraft_qa_inspect.py --mode material --dir output\mat_export --out-dir output\optics_mat --strict
+python scripts\artcraft_qa_inspect.py --mode texture --dir output\tex_export --mesh hero.glb --out-dir output\optics_tex --strict
+python scripts\artcraft_qa_inspect.py --mode vector --input output\map_pin.png --out-dir output\optics_vec --strict
 ```
 
-## Optional Companion MCP Suite (ArtCraft)
+## Optional Companion MCP Suite (ArtCraft + Data Optics)
 
-If you use the open-source **ArtCraft** desktop suite (`VectorCraft`, `MaterialCraft`, `TextureCraft`, `PhotoCraft`), each app ships a headless `*-cli` binary with a built-in `mcp` stdio server for 3D mesh map baking/smart materials (`TextureCraft`), procedural tileable PBR (`MaterialCraft`), crisp 4K UI/vector icons (`VectorCraft`), and layered Store/key art compositing (`PhotoCraft`).
+If you use the open-source **ArtCraft** desktop suite (`VectorCraft`, `MaterialCraft`, `TextureCraft`, `PhotoCraft`), each app ships a headless `*-cli` binary with a built-in `mcp` stdio server. Pair them with `skills/artcraft-data-optics/SKILL.md` (`scripts/artcraft_qa_inspect.py`) for deterministic post-cook verification across procedural tileable PBR (`MaterialCraft`), 3D active-UV & seam-normal baking (`TextureCraft`), and multi-scale HUD/minimap icons (`VectorCraft`).
