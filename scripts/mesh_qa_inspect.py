@@ -1963,8 +1963,18 @@ def main() -> int:
     clear_scene()
     import_asset(input_path)
 
-    mesh_objs = [o for o in bpy.context.scene.objects if o.type == "MESH" and not o.hide_get()]
     arm_objs = [o for o in bpy.context.scene.objects if o.type == "ARMATURE"]
+    bone_shape_objs = {
+        pb.custom_shape for a in arm_objs for pb in a.pose.bones if pb.custom_shape is not None
+    }
+    mesh_objs = [
+        o for o in bpy.context.scene.objects
+        if o.type == "MESH"
+        and not o.hide_get()
+        and o.visible_get()
+        and o not in bone_shape_objs
+        and not any(c.name == "glTF_not_exported" for c in o.users_collection)
+    ]
     bone_count = sum(len(a.data.bones) for a in arm_objs)
 
     bm_raw, max_uvs = build_combined_world_bmesh(mesh_objs)
