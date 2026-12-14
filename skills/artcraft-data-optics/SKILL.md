@@ -7,10 +7,12 @@ description: >-
   and macro-tiling blotchiness; TextureCraft 3D active-UV island coverage, mip-bleed
   gutter gaps, unfolded Darboux UV-seam tangent-normal jumps (+Y OpenGL vs -Y DirectX),
   and smart-material mask hits; VectorCraft multi-scale 64/32/24px HUD/minimap
-  silhouette crispness, counter-hole collapse, and WCAG contrast; plus 2D Before<->After
-  I2I edit-drift (`edit_drift`) and pre-3D multiview turnaround alignment (`turnaround`).
+  silhouette crispness, counter-hole collapse, and WCAG contrast; Game UI/Menu/HUD
+  `32:9` safe-zones, snow/dungeon translucency legibility, `9-slice` stretch smearing,
+  and button hover-focus/jitter (`ui`); plus 2D Before<->After I2I edit-drift
+  (`edit_drift`) and pre-3D multiview turnaround alignment (`turnaround`).
   Activate whenever authoring, editing, or auditing 2D concepts, turnarounds, materials,
-  3D texture sets, or UI/map icons.
+  3D texture sets, UI/map icons, HUD layouts, menus, or 9-slice frames.
 ---
 
 # Data Optics — 2D Edit-Drift, Turnaround & ArtCraft Lenses (`scripts/data_optics.py` / `scripts/artcraft_qa_inspect.py`)
@@ -121,3 +123,26 @@ python scripts\data_optics.py turnaround --front 01_front.png --side 02_left.png
   - **Crown & Foot-Sole Baseline Spread (`height_span_spread_pct`, `sole_baseline_spread_pct`):** Flags misaligned view scales/baselines (`> 4.5–6.0%` `FAIL`) that cause smeared double-chins and ankles in multiview-to-3D.
   - **`Front` vs. Horizontally-Mirrored `Back` Silhouette `IoU` (`front_vs_mirrored_back_iou`):** Because an orthographic `180° Back` silhouette is the horizontal mirror reflection of `0° Front`, `IoU < 0.72` (`FAIL`) or Red/Cyan blobs on Panel 4 catch the classic AI turnaround bug where asymmetric hats, scabbards, or hip pouches were drawn on the wrong side of the back view.
   - **Vertical `Z`-Elevation Landmark & Chroma Lock:** Cross-correlates `100`-bin vertical `CIE L*a*b*` profiles across views to catch belts, collars, or coat hems shifting vertically (`>= 6% Z` warn) across angles.
+
+---
+
+## 7. Lens 6 — Game UI, HUD, Menu, `9-Slice` & Button-State Optics (`ui`)
+
+Defeats VLM downscale blur on `4K` / `32:9` (`7680×2160`) UI captures and stress-tests translucent menus, `9-slice` frames, and interactive button states:
+
+```powershell
+# Full-screen HUD or translucent menu overlay (32:9 safe-zone + snow/dungeon/clutter WCAG + 1:1 text crops):
+python scripts\data_optics.py ui --input "<hud_or_menu.png>" --out-dir "output\optics_ui_<slug>" --strict
+
+# 9-slice panel frame stretch audit (pixels or 0..0.49 normalized margins L,T,R,B):
+python scripts\data_optics.py ui --input "<frame.png>" --nine-slice 48,48,48,48 --out-dir "output\optics_9slice" --strict
+
+# Interactive button Normal <-> Hovered/Focused contrast & pixel-jitter audit:
+python scripts\data_optics.py ui --input "<btn_normal.png>" --hover "<btn_hover.png>" --out-dir "output\optics_btn" --strict
+```
+
+- **Metrics Verified (`artcraft_optics_report.json` + `qa_ui_optics_strip.png`):**
+  - **Ultrawide Centered `16:9` Safe-Zone (`ultrawide_wing_ink_pct`):** On `21:9` / `32:9` full-screen HUD captures, flags interactive widgets pinned into the outer left/right wings (`ULTRAWIDE_16X9_SAFE_ZONE_VIOLATION`).
+  - **`1:1` Native-Resolution Detail Crops:** Automatically extracts up to `4` highest-density text/control clusters at `1:1` native pixels onto Panel 2 so `12–14 pt` glyphs stay razor-sharp for Two-Pass visual inspection.
+  - **3-Plate Worst-Case Gameplay Backdrop Legibility (`local_wcag_p25_*`):** Composites RGBA UI layers onto *Dark Dungeon*, *Bright Snow/Sky*, and *Noisy Foliage* plates and evaluates local `9×9` glyph-to-surround WCAG contrast (crediting `2 px` outlines, drop shadows, and dark scrims while flagging bare white text that vanishes over snow).
+  - **`9-Slice` Stretch-Band Smear (`--nine-slice`) & Hover Jitter (`--hover`):** Flags rivets/scrollwork entering stretchable border bands (`NINE_SLICE_HORIZ_STRETCH_SMEAR` + renders a `2.5×` UMG stretch simulation), weak gamepad/hover focus (`p95 Delta-E < 7.5`), and `>= 1 px` label jitter between `Normal` and `Hovered`.

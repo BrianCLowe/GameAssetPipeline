@@ -1,13 +1,14 @@
 """
 GameAssetPipeline — Data Optics Unified CLI Router
 
-Official unified entry point for all 7 deterministic Agent Data Optics lenses
+Official unified entry point for all 8 deterministic Agent Data Optics lenses
 (preserving 100% backward compatibility with individual script CLIs):
 
-  2D & ArtCraft Lenses (`scripts/artcraft_qa_inspect.py`):
+  2D, UI & ArtCraft Lenses (`scripts/artcraft_qa_inspect.py`):
     - `material`    : MaterialCraft 3x3 periodic tile-wrap, PBR energy & macro-blotch optics
     - `texture`     : TextureCraft active-UV PBR, mip-gutter & unfolded Darboux 3D seam-normal optics
     - `vector`      : VectorCraft artboard margin, dual-backdrop WCAG & 64/32/24px HUD downsample optics
+    - `ui`          : Game UI/HUD/Menus — 32:9 16:9 safe-zone, snow/dungeon/clutter WCAG, 9-slice & hover jitter
     - `edit_drift`  : 2D Before <-> After I2I diffusion edit pose-lock, cyclorama & CIE LAB Delta-E drift
     - `turnaround`  : Multiview 01_front / 02_left / 03_back baseline, Z-landmark & mirror-asymmetry optics
 
@@ -23,6 +24,8 @@ Usage Examples:
   python scripts/data_optics.py material --dir output/mat_export --strict
   python scripts/data_optics.py texture --dir output/tex_export --mesh hero.glb --strict
   python scripts/data_optics.py vector --input output/icon.png --strict
+  python scripts/data_optics.py ui --input output/hud_32x9.png --strict
+  python scripts/data_optics.py ui --input frame.png --nine-slice 48,48,48,48 --hover frame_hover.png --strict
   python scripts/data_optics.py mesh --input hero.glb --ref-front 01_front.png --strict
   python scripts/data_optics.py ue_gpu --uproject Game.uproject --asset /Game/Art/SM_Hero --strict
 """
@@ -37,6 +40,7 @@ LENS_ALIASES = {
     "material": ("artcraft_qa_inspect.py", ["--mode", "material"]),
     "texture": ("artcraft_qa_inspect.py", ["--mode", "texture"]),
     "vector": ("artcraft_qa_inspect.py", ["--mode", "vector"]),
+    "ui": ("artcraft_qa_inspect.py", ["--mode", "ui"]),
     "edit_drift": ("artcraft_qa_inspect.py", ["--mode", "edit_drift"]),
     "turnaround": ("artcraft_qa_inspect.py", ["--mode", "turnaround"]),
     "mesh": ("mesh_qa_inspect.py", []),

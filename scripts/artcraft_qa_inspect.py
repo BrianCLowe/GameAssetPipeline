@@ -44,6 +44,15 @@ assets and diffusion I2I / turnaround edits (without forking upstream `storytold
        landmark drift and cross-view palette shifts.
      - Outputs `qa_turnaround_optics_strip.png`.
 
+  6. `--mode ui` (Game UI, HUD, Menu, `32:9` Safe-Zone, `9-Slice` & Button-State Optics):
+     - Enforces centered `16:9` safe-zone on `21:9` / `32:9` (`7680x2160`) ultrawide HUDs & screen-edge margins.
+     - Stress-tests translucent RGBA menus/tooltips over *Dark Dungeon*, *Bright Snow/Sky*, and *Noisy Foliage*
+       world plates using local `9x9` glyph-to-surround WCAG contrast (accounting for outlines, drop shadows & scrims).
+     - Audits `--nine-slice L,T,R,B` stretch bands for ornamental taffy-smearing (+ renders a `2.6x` UMG stretch preview).
+     - Audits `--hover <hover.png>` button focus `CIE L*a*b*` visibility and pixel-level label jitter on hover.
+     - Extracts `1:1` native-resolution text/widget detail crops so VLM downscaling never blurs `12-14pt` UI text.
+     - Outputs `qa_ui_optics_strip.png`.
+
 Usage:
   python scripts/artcraft_qa_inspect.py --mode material --dir output/mat_cobble --out-dir output/qa_cobble
   python scripts/artcraft_qa_inspect.py --mode texture --dir output/tex_shield --mesh shield.glb --mask wear_mask.png
@@ -1783,23 +1792,645 @@ def run_turnaround_optics(
 
 
 # ---------------------------------------------------------------------------
+# 5. Game UI, HUD, 32:9 Safe-Zone, Worst-Case Backdrop, 9-Slice & Hover Optics
+# ---------------------------------------------------------------------------
+@dataclass
+class NineSliceMetric:
+    margins_px: list[int]  # [left, top, right, bottom]
+    horiz_stretch_band_grad: float
+    vert_stretch_band_grad: float
+    center_fill_grad: float
+
+
+@dataclass
+class HoverStateMetric:
+    hover_path: str
+    hover_p95_delta_e: float
+    hover_changed_ink_pct: float
+    glyph_jitter_dx_dy_px: list[int]
+    zero_lag_edge_corr: float
+
+
+@dataclass
+class UiOpticsReport:
+    status: str
+    mode: str
+    input_path: str
+    native_resolution: list[int]
+    aspect_ratio: float
+    is_ultrawide: bool
+    has_alpha_layer: bool
+    safe_zone_16x9_x_bounds_px: list[int]
+    ultrawide_wing_ink_pct: float
+    screen_border_clipped_edges: list[str]
+    local_wcag_p25_dark_plate: float
+    local_wcag_p25_snow_plate: float
+    local_wcag_p25_noisy_plate: float
+    worst_backdrop_wcag_p25: float
+    nine_slice: NineSliceMetric | None = None
+    hover_state: HoverStateMetric | None = None
+    flags: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+    contact_sheet_path: str = ""
+
+
+def _rel_luminance_srgb(rgb: np.ndarray) -> np.ndarray:
+    lin = srgb_to_linear(np.clip(rgb, 0.0, 1.0))
+    return (0.2126 * lin[..., 0] + 0.7152 * lin[..., 1] + 0.0722 * lin[..., 2]).astype(np.float32)
+
+
+def _local_9x9_wcag_at_strokes(comp_srgb: np.ndarray, stroke_mask: np.ndarray) -> float:
+    """
+    Evaluate local 9x9 neighborhood WCAG contrast `(L_max + 0.05) / (L_min + 0.05)` at UI glyph/icon
+    stroke pixels. Accurately credits 2px outlines, drop shadows, and dark scrims while catching bare
+    un-scrimmed white text over snow or dark text over dungeon shadows. Returns p25 (worst quartile).
+    """
+    if not np.any(stroke_mask):
+        return 21.0
+    lum = _rel_luminance_srgb(comp_srgb)
+    l_max = ndimage.maximum_filter(lum, size=9, mode="nearest")
+    l_min = ndimage.minimum_filter(lum, size=9, mode="nearest")
+    ratios = (l_max[stroke_mask] + 0.05) / (l_min[stroke_mask] + 0.05)
+    return float(np.percentile(ratios, 25))
+
+
+def _synthesize_world_plates(h: int, w: int) -> dict[str, np.ndarray]:
+    yy = np.linspace(0.0, 1.0, h, dtype=np.float32)[:, None]
+    xx = np.linspace(0.0, 1.0, w, dtype=np.float32)[None, :]
+
+    # 1. Pitch-black dungeon / night interior (sRGB ~0.06..0.11)
+    dark = np.broadcast_to(
+        np.stack([0.10 - 0.04 * yy, 0.11 - 0.04 * yy, 0.14 - 0.05 * yy], axis=-1),
+        (h, w, 3),
+    ).copy()
+
+    # 2. Blown-out bright snow / midday sky (sRGB ~0.86..0.96)
+    cloud = 0.03 * np.sin(xx * 19.0) * np.cos(yy * 13.0)
+    snow = np.clip(
+        np.stack([0.93 - 0.06 * yy + cloud, 0.95 - 0.05 * yy + cloud, 0.98 - 0.03 * yy + cloud], axis=-1),
+        0.0,
+        1.0,
+    ).astype(np.float32)
+
+    # 3. High-frequency noisy dappled foliage / combat clutter (sRGB 0.14..0.76)
+    n1 = np.sin(xx * 97.0 + yy * 53.0) * np.cos(xx * 41.0 - yy * 89.0)
+    n2 = np.sin(xx * 233.0 - yy * 179.0) * 0.5
+    dapple = np.clip(0.42 + 0.24 * n1 + 0.14 * n2, 0.10, 0.82)
+    noisy = np.stack([dapple * 0.88, np.clip(dapple * 1.06, 0.0, 1.0), dapple * 0.68], axis=-1).astype(np.float32)
+    return {"dark": dark, "snow": snow, "noisy": noisy}
+
+
+def _simulate_nine_slice_stretch(
+    pil_rgba: Image.Image,
+    margins: tuple[int, int, int, int],
+    out_w: int,
+    out_h: int,
+) -> Image.Image:
+    """Render an actual UMG/Slate 9-slice stretched widget preview at (out_w, out_h)."""
+    w, h = pil_rgba.size
+    l, t, r, b = margins
+    cw_src = max(1, w - l - r)
+    ch_src = max(1, h - t - b)
+    cw_dst = max(1, out_w - l - r)
+    ch_dst = max(1, out_h - t - b)
+
+    dst = Image.new("RGBA", (out_w, out_h), (0, 0, 0, 0))
+    src_xs = [(0, l), (l, w - r), (w - r, w)]
+    dst_xs = [(0, l), (l, l + cw_dst), (l + cw_dst, out_w)]
+    src_ys = [(0, t), (t, h - b), (h - b, h)]
+    dst_ys = [(0, t), (t, t + ch_dst), (t + ch_dst, out_h)]
+
+    for (sy0, sy1), (dy0, dy1) in zip(src_ys, dst_ys):
+        for (sx0, sx1), (dx0, dx1) in zip(src_xs, dst_xs):
+            sw, sh = sx1 - sx0, sy1 - sy0
+            dw, dh = dx1 - dx0, dy1 - dy0
+            if sw <= 0 or sh <= 0 or dw <= 0 or dh <= 0:
+                continue
+            patch = pil_rgba.crop((sx0, sy0, sx1, sy1))
+            if (sw, sh) != (dw, dh):
+                patch = patch.resize((dw, dh), Image.Resampling.BILINEAR)
+            dst.paste(patch, (dx0, dy0))
+    return dst
+
+
+def run_ui_optics(
+    input_path: Path,
+    out_dir: Path,
+    nine_slice_arg: str = "",
+    hover_path: Path | None = None,
+) -> UiOpticsReport:
+    """
+    Deterministic Game UI / HUD / Menu / 9-Slice / Button-Hover Data Optics.
+    """
+    pil_full = Image.open(input_path).convert("RGBA")
+    full_w, full_h = pil_full.size
+    aspect = float(full_w) / float(max(1, full_h))
+    # Only treat full-screen viewport/HUD layouts (>= 1280x500, not standalone buttons/9-slice sprites) as ultrawide monitors
+    is_ultrawide = bool(aspect > 2.05 and full_w >= 1280 and full_h >= 500 and not nine_slice_arg and hover_path is None)
+
+    # Centered 16:9 safe-zone horizontal pixel bounds on the native frame
+    if aspect > (16.0 / 9.0) + 0.05:
+        safe_w_full = int(round(full_h * (16.0 / 9.0)))
+        safe_x0_full = (full_w - safe_w_full) // 2
+        safe_x1_full = safe_x0_full + safe_w_full
+    else:
+        safe_x0_full, safe_x1_full = 0, full_w
+
+    # Working resolution for fast whole-screen perceptual & backdrop analysis (up to 1920 wide)
+    work_max = 1920
+    if max(full_w, full_h) > work_max:
+        sc = work_max / float(max(full_w, full_h))
+        work_w = max(64, int(round(full_w * sc)))
+        work_h = max(64, int(round(full_h * sc)))
+        pil_work = pil_full.resize((work_w, work_h), Image.Resampling.BILINEAR)
+    else:
+        work_w, work_h = full_w, full_h
+        pil_work = pil_full
+
+    rgba = np.array(pil_work, dtype=np.float32) / 255.0
+    rgb = rgba[:, :, :3]
+    alpha = rgba[:, :, 3]
+    has_alpha = bool(float(alpha.min()) < 0.85 and float(np.mean(alpha < 0.90)) > 0.02)
+
+    lum_ui = 0.2126 * rgb[:, :, 0] + 0.7152 * rgb[:, :, 1] + 0.0722 * rgb[:, :, 2]
+    grad_ui = np.hypot(ndimage.sobel(lum_ui, 1) * 0.125, ndimage.sobel(lum_ui, 0) * 0.125)
+    grad_alpha = np.hypot(ndimage.sobel(alpha, 1) * 0.125, ndimage.sobel(alpha, 0) * 0.125) if has_alpha else np.zeros_like(grad_ui)
+    comb_edge = np.maximum(grad_ui, grad_alpha)
+
+    if has_alpha:
+        ink_mask = alpha >= 0.10
+        solid_ink = alpha >= 0.50
+        thr_e = float(np.percentile(comb_edge[solid_ink], 70)) if int(np.sum(solid_ink)) >= 32 else 0.05
+        stroke_mask = solid_ink & (comb_edge >= max(0.04, thr_e))
+    else:
+        # Opaque menu / HUD screenshot: segment non-backdrop UI ink + sharp text/widget strokes
+        ink_mask = _segment_2d_subject_mask(rgba)
+        if float(np.mean(ink_mask)) > 0.92:
+            # Full-bleed 3D gameplay screenshot with HUD overlaid: use high-frequency crisp UI edges as HUD ink proxy
+            thr_hud = max(0.08, float(np.percentile(comb_edge, 90)))
+            ink_mask = comb_edge >= thr_hud
+        thr_e = float(np.percentile(comb_edge[ink_mask], 68)) if int(np.sum(ink_mask)) >= 32 else 0.06
+        stroke_mask = ink_mask & (comb_edge >= max(0.05, thr_e))
+
+    # 1. Ultrawide 16:9 Safe-Zone & Outer Bezel Overscan Clipping Check
+    sx0_w = int(round(safe_x0_full * work_w / float(full_w)))
+    sx1_w = int(round(safe_x1_full * work_w / float(full_w)))
+    total_ink_px = max(1, int(np.sum(ink_mask)))
+    if is_ultrawide:
+        wing_mask = np.zeros_like(ink_mask)
+        wing_mask[:, :sx0_w] = True
+        wing_mask[:, sx1_w:] = True
+        wing_ink_pct = 100.0 * float(np.sum(ink_mask & wing_mask)) / float(total_ink_px)
+    else:
+        wing_ink_pct = 0.0
+
+    # Screen-edge clipping (only flag on HUD/menu layouts when not evaluating a standalone 0-margin 9-slice asset)
+    clipped_edges: list[str] = []
+    if not nine_slice_arg:
+        pad_px = 2
+        if np.any(stroke_mask[:pad_px, :]):
+            clipped_edges.append("top")
+        if np.any(stroke_mask[work_h - pad_px :, :]):
+            clipped_edges.append("bottom")
+        if np.any(stroke_mask[:, :pad_px]):
+            clipped_edges.append("left")
+        if np.any(stroke_mask[:, work_w - pad_px :]):
+            clipped_edges.append("right")
+
+    # 2. Worst-Case Live-Backdrop Readability (3 World Plates when RGBA layer, else direct capture contrast)
+    plates = _synthesize_world_plates(work_h, work_w)
+    if has_alpha:
+        a3 = alpha[:, :, None]
+        comp_dark = rgb * a3 + plates["dark"] * (1.0 - a3)
+        comp_snow = rgb * a3 + plates["snow"] * (1.0 - a3)
+        comp_noisy = rgb * a3 + plates["noisy"] * (1.0 - a3)
+        wcag_dark = _local_9x9_wcag_at_strokes(comp_dark, stroke_mask)
+        wcag_snow = _local_9x9_wcag_at_strokes(comp_snow, stroke_mask)
+        wcag_noisy = _local_9x9_wcag_at_strokes(comp_noisy, stroke_mask)
+    else:
+        comp_dark = rgb
+        comp_snow = rgb
+        comp_noisy = rgb
+        direct_wcag = _local_9x9_wcag_at_strokes(rgb, stroke_mask)
+        wcag_dark = direct_wcag
+        wcag_snow = direct_wcag
+        wcag_noisy = direct_wcag
+
+    worst_wcag = min(wcag_dark, wcag_snow, wcag_noisy)
+
+    flags: list[str] = []
+    warns: list[str] = []
+
+    if is_ultrawide and wing_ink_pct > 1.5:
+        flags.append(
+            f"ULTRAWIDE_16X9_SAFE_ZONE_VIOLATION ({wing_ink_pct:.1f}% of UI ink sits outside centered 16:9 safe zone [{safe_x0_full}..{safe_x1_full} px])"
+        )
+    elif is_ultrawide and wing_ink_pct > 0.25:
+        warns.append(f"MINOR_ULTRAWIDE_WING_BLEED ({wing_ink_pct:.2f}% UI ink outside 16:9 safe zone)")
+
+    if clipped_edges:
+        warns.append(f"UI_STROKES_TOUCH_SCREEN_BEZEL ({','.join(clipped_edges)} <= 2px from edge)")
+
+    if has_alpha:
+        if wcag_snow < 2.2:
+            flags.append(
+                f"UNREADABLE_UI_OVER_BRIGHT_SNOW_BACKDROP (p25 local WCAG {wcag_snow:.2f}:1 < 2.2:1; add dark scrim, outline, or drop shadow)"
+            )
+        elif wcag_snow < 3.2:
+            warns.append(f"LOW_CONTRAST_OVER_BRIGHT_BACKDROP (p25 local WCAG {wcag_snow:.2f}:1 < 3.2:1)")
+
+        if wcag_dark < 2.2:
+            flags.append(f"UNREADABLE_UI_OVER_DARK_BACKDROP (p25 local WCAG {wcag_dark:.2f}:1 < 2.2:1)")
+        elif wcag_dark < 3.2:
+            warns.append(f"LOW_CONTRAST_OVER_DARK_BACKDROP (p25 local WCAG {wcag_dark:.2f}:1 < 3.2:1)")
+
+        if wcag_noisy < 2.2:
+            flags.append(f"UNREADABLE_UI_OVER_NOISY_GAMEPLAY_CLUTTER (p25 local WCAG {wcag_noisy:.2f}:1 < 2.2:1)")
+    else:
+        if worst_wcag < 2.2:
+            flags.append(f"LOW_UI_STROKE_CONTRAST (p25 local WCAG {worst_wcag:.2f}:1 < 2.2:1)")
+
+    # 3. Optional 9-Slice Stretch-Band Smear Audit (--nine-slice L,T,R,B)
+    ns_metric: NineSliceMetric | None = None
+    ns_preview_pil: Image.Image | None = None
+    if nine_slice_arg:
+        parts = [float(x.strip()) for x in nine_slice_arg.split(",") if x.strip()]
+        if len(parts) != 4:
+            raise ValueError("--nine-slice must be 4 comma-separated numbers: L,T,R,B (pixels or 0..0.49 fractions)")
+        if all(0.0 <= v < 0.5 for v in parts) and any(v < 1.0 for v in parts):
+            ml = int(round(parts[0] * full_w))
+            mt = int(round(parts[1] * full_h))
+            mr = int(round(parts[2] * full_w))
+            mb = int(round(parts[3] * full_h))
+        else:
+            ml, mt, mr, mb = [int(round(v)) for v in parts]
+
+        full_arr = np.array(pil_full, dtype=np.float32) / 255.0
+        x0_s, x1_s = max(1, ml), min(full_w - 1, full_w - mr)
+        y0_s, y1_s = max(1, mt), min(full_h - 1, full_h - mb)
+
+        # Measure worst-scanline pixel-to-pixel variation along the top & bottom stretchable molding strips
+        # (a clean horizontal 9-slice molding has ~0.000 dI/dx on every row; rivets/scrollwork spike individual scanlines!)
+        h_row_means: list[float] = []
+        if mt > 0 and x1_s > x0_s + 2:
+            h_row_means.extend(np.mean(np.abs(np.diff(full_arr[:mt, x0_s:x1_s, :], axis=1)), axis=(1, 2)).tolist())
+        if mb > 0 and x1_s > x0_s + 2:
+            h_row_means.extend(np.mean(np.abs(np.diff(full_arr[full_h - mb :, x0_s:x1_s, :], axis=1)), axis=(1, 2)).tolist())
+        h_grad = float(max(h_row_means)) if h_row_means else 0.0
+
+        # Measure worst-column pixel-to-pixel variation along the left & right stretchable molding strips
+        v_col_means: list[float] = []
+        if ml > 0 and y1_s > y0_s + 2:
+            v_col_means.extend(np.mean(np.abs(np.diff(full_arr[y0_s:y1_s, :ml, :], axis=0)), axis=(0, 2)).tolist())
+        if mr > 0 and y1_s > y0_s + 2:
+            v_col_means.extend(np.mean(np.abs(np.diff(full_arr[y0_s:y1_s, full_w - mr :, :], axis=0)), axis=(0, 2)).tolist())
+        v_grad = float(max(v_col_means)) if v_col_means else 0.0
+
+        c_grad = 0.0
+        if x1_s > x0_s + 2 and y1_s > y0_s + 2:
+            center_patch = full_arr[y0_s:y1_s, x0_s:x1_s, :]
+            c_grad = 0.5 * float(np.mean(np.abs(np.diff(center_patch, axis=0))) + np.mean(np.abs(np.diff(center_patch, axis=1))))
+
+        ns_metric = NineSliceMetric(
+            margins_px=[ml, mt, mr, mb],
+            horiz_stretch_band_grad=round(h_grad, 4),
+            vert_stretch_band_grad=round(v_grad, 4),
+            center_fill_grad=round(c_grad, 4),
+        )
+        if h_grad > 0.045:
+            flags.append(
+                f"NINE_SLICE_HORIZ_STRETCH_SMEAR (top/bottom stretch band dI/dx={h_grad:.3f} > 0.045; ornaments entered columns [{ml}..{full_w - mr}])"
+            )
+        elif h_grad > 0.022:
+            warns.append(f"NINE_SLICE_HORIZ_BAND_TEXTURE_VARIATION (dI/dx={h_grad:.3f}; check UMG stretch preview)")
+
+        if v_grad > 0.045:
+            flags.append(
+                f"NINE_SLICE_VERT_STRETCH_SMEAR (left/right stretch band dI/dy={v_grad:.3f} > 0.045; ornaments entered rows [{mt}..{full_h - mb}])"
+            )
+        elif v_grad > 0.022:
+            warns.append(f"NINE_SLICE_VERT_BAND_TEXTURE_VARIATION (dI/dy={v_grad:.3f}; check UMG stretch preview)")
+
+        sim_w = min(960, max(ml + mr + 64, int(round(full_w * 2.5))))
+        sim_h = min(540, max(mt + mb + 64, int(round(full_h * 1.45))))
+        ns_preview_pil = _simulate_nine_slice_stretch(pil_full, (ml, mt, mr, mb), sim_w, sim_h)
+
+    # 4. Optional Button / Control Hover-Focus Visibility & Layout Jitter Audit (--hover <hover.png>)
+    hov_metric: HoverStateMetric | None = None
+    hov_pil_work: Image.Image | None = None
+    if hover_path is not None:
+        pil_hov_full = Image.open(hover_path).convert("RGBA")
+        if pil_hov_full.size != (full_w, full_h):
+            pil_hov_full = pil_hov_full.resize((full_w, full_h), Image.Resampling.BILINEAR)
+        hov_pil_work = pil_hov_full.resize((work_w, work_h), Image.Resampling.BILINEAR) if (work_w, work_h) != (full_w, full_h) else pil_hov_full
+        rgba_h = np.array(hov_pil_work, dtype=np.float32) / 255.0
+
+        # Composite both over dark HUD backdrop before CIE LAB Delta-E so alpha glow changes register cleanly
+        bg_btn = np.array([0.12, 0.13, 0.16], dtype=np.float32)[None, None, :]
+        c_norm = rgb * rgba[:, :, 3:4] + bg_btn * (1.0 - rgba[:, :, 3:4])
+        c_hov = rgba_h[:, :, :3] * rgba_h[:, :, 3:4] + bg_btn * (1.0 - rgba_h[:, :, 3:4])
+        de_hov = np.linalg.norm(_srgb_to_lab_d65(c_hov) - _srgb_to_lab_d65(c_norm), axis=2)
+
+        active_u = ink_mask | (rgba_h[:, :, 3] >= 0.10 if has_alpha else _segment_2d_subject_mask(rgba_h))
+        p95_de = float(np.percentile(de_hov[active_u], 95)) if np.any(active_u) else 0.0
+        chg_pct = 100.0 * float(np.sum(active_u & (de_hov > 5.0))) / float(max(1, int(np.sum(active_u))))
+
+        # Sub-region interior glyph jitter detection across dx, dy in [-5..+5] px on full-res (capped 1024)
+        j_max = 1024
+        if max(full_w, full_h) > j_max:
+            jsc = j_max / float(max(full_w, full_h))
+            jw, jh = max(32, int(round(full_w * jsc))), max(32, int(round(full_h * jsc)))
+            n_j = np.array(pil_full.resize((jw, jh), Image.Resampling.BILINEAR), dtype=np.float32) / 255.0
+            h_j = np.array(pil_hov_full.resize((jw, jh), Image.Resampling.BILINEAR), dtype=np.float32) / 255.0
+        else:
+            jw, jh = full_w, full_h
+            n_j = np.array(pil_full, dtype=np.float32) / 255.0
+            h_j = np.array(pil_hov_full, dtype=np.float32) / 255.0
+
+        # Erode outer border by 14% so button frame glow doesn't mask interior label/icon shift!
+        pad_x, pad_y = max(4, int(jw * 0.14)), max(4, int(jh * 0.18))
+        ln = 0.2126 * n_j[:, :, 0] + 0.7152 * n_j[:, :, 1] + 0.0722 * n_j[:, :, 2]
+        lh = 0.2126 * h_j[:, :, 0] + 0.7152 * h_j[:, :, 1] + 0.0722 * h_j[:, :, 2]
+        en = np.hypot(ndimage.sobel(ln, 1), ndimage.sobel(ln, 0))[pad_y : jh - pad_y, pad_x : jw - pad_x]
+        eh_full = np.hypot(ndimage.sobel(lh, 1), ndimage.sobel(lh, 0))
+
+        best_dx, best_dy = 0, 0
+        zero_corr = 1.0
+        best_corr = -1.0
+        if en.size >= 64 and float(np.std(en)) > 1e-3:
+            en_zm = en - float(np.mean(en))
+            en_norm = float(np.linalg.norm(en_zm))
+            for dy in range(-5, 6):
+                for dx in range(-5, 6):
+                    ys0, ys1 = pad_y + dy, jh - pad_y + dy
+                    xs0, xs1 = pad_x + dx, jw - pad_x + dx
+                    if ys0 < 0 or xs0 < 0 or ys1 > jh or xs1 > jw:
+                        continue
+                    sub_h = eh_full[ys0:ys1, xs0:xs1]
+                    sh_zm = sub_h - float(np.mean(sub_h))
+                    denom = en_norm * float(np.linalg.norm(sh_zm))
+                    c = float(np.sum(en_zm * sh_zm) / denom) if denom > 1e-6 else 0.0
+                    if dx == 0 and dy == 0:
+                        zero_corr = c
+                    if c > best_corr:
+                        best_corr = c
+                        best_dx, best_dy = dx, dy
+
+        if best_corr < zero_corr + 0.06:
+            best_dx, best_dy = 0, 0
+
+        # Re-evaluate hover CIE LAB Delta-E after undoing any label jitter shift so shifted white text
+        # doesn't masquerade as a strong hover glow when the actual button highlight is invisible!
+        if best_dx != 0 or best_dy != 0:
+            w_dx = int(round(best_dx * work_w / float(jw)))
+            w_dy = int(round(best_dy * work_h / float(jh)))
+            c_hov_aligned = np.roll(np.roll(c_hov, -w_dy, axis=0), -w_dx, axis=1)
+            de_hov_clean = np.minimum(
+                de_hov,
+                np.linalg.norm(_srgb_to_lab_d65(c_hov_aligned) - _srgb_to_lab_d65(c_norm), axis=2),
+            )
+            p95_de = float(np.percentile(de_hov_clean[active_u], 95)) if np.any(active_u) else 0.0
+            chg_pct = 100.0 * float(np.sum(active_u & (de_hov_clean > 5.0))) / float(max(1, int(np.sum(active_u))))
+
+        hov_metric = HoverStateMetric(
+            hover_path=str(hover_path),
+            hover_p95_delta_e=round(p95_de, 2),
+            hover_changed_ink_pct=round(chg_pct, 2),
+            glyph_jitter_dx_dy_px=[best_dx, best_dy],
+            zero_lag_edge_corr=round(zero_corr, 4),
+        )
+        if p95_de < 7.5 or chg_pct < 1.0:
+            flags.append(
+                f"WEAK_HOVER_OR_GAMEPAD_FOCUS_STATE (p95 dE {p95_de:.1f}, changed {chg_pct:.1f}%; controller focus hard to spot)"
+            )
+        if abs(best_dx) >= 1 or abs(best_dy) >= 1:
+            warns.append(f"HOVER_LABEL_OR_ICON_JITTER ({best_dx:+d}x, {best_dy:+d}y px shift between Normal and Hovered)")
+
+    status = "FAIL" if flags else ("WARN" if warns else "PASS")
+    rep = UiOpticsReport(
+        status=status,
+        mode="ui",
+        input_path=str(input_path),
+        native_resolution=[full_w, full_h],
+        aspect_ratio=round(aspect, 4),
+        is_ultrawide=is_ultrawide,
+        has_alpha_layer=has_alpha,
+        safe_zone_16x9_x_bounds_px=[safe_x0_full, safe_x1_full],
+        ultrawide_wing_ink_pct=round(wing_ink_pct, 2),
+        screen_border_clipped_edges=clipped_edges,
+        local_wcag_p25_dark_plate=round(wcag_dark, 2),
+        local_wcag_p25_snow_plate=round(wcag_snow, 2),
+        local_wcag_p25_noisy_plate=round(wcag_noisy, 2),
+        worst_backdrop_wcag_p25=round(worst_wcag, 2),
+        nine_slice=ns_metric,
+        hover_state=hov_metric,
+        flags=flags,
+        warnings=warns,
+    )
+
+    # -----------------------------------------------------------------------
+    # Assemble `qa_ui_optics_strip.png` (1536 wide, 2-Row Diagnostic Sheet):
+    #   Row 1: Overview Layout + Centered 16:9 Safe-Zone Overlay (left) | 1:1 Native-Res Text/Control Crops (right)
+    #   Row 2: 3 Worst-Case Gameplay Backdrop Plates (Dark | Bright Snow | Noisy Clutter, OR 9-Slice Stretch / Hover)
+    # -----------------------------------------------------------------------
+    sheet_w = 1536
+    bh_hdr = 58
+    r1_h = 420
+    r2_h = 360
+    canvas = Image.new("RGB", (sheet_w, bh_hdr + r1_h + r2_h), (18, 20, 24))
+    draw = ImageDraw.Draw(canvas)
+
+    # Row 1 Left (960 x 420): Full-Frame Overview + 16:9 Safe-Zone Wings
+    ov_w = 960
+    ov_panel = Image.new("RGB", (ov_w, r1_h), (26, 29, 35))
+    dov = ImageDraw.Draw(ov_panel)
+    fit_sc = min((ov_w - 24) / float(work_w), (r1_h - 46) / float(work_h))
+    disp_w = max(32, int(round(work_w * fit_sc)))
+    disp_h = max(32, int(round(work_h * fit_sc)))
+    ox0 = (ov_w - disp_w) // 2
+    oy0 = 32 + (r1_h - 40 - disp_h) // 2
+
+    ov_comp = np.clip(rgb * alpha[:, :, None] + np.array([0.14, 0.16, 0.20])[None, None, :] * (1.0 - alpha[:, :, None]), 0.0, 1.0)
+    ov_img = Image.fromarray((ov_comp * 255.0).astype(np.uint8)).resize((disp_w, disp_h), Image.Resampling.BILINEAR)
+    ov_panel.paste(ov_img, (ox0, oy0))
+    dov.rectangle((ox0 - 1, oy0 - 1, ox0 + disp_w, oy0 + disp_h), outline=(95, 105, 120), width=1)
+
+    if is_ultrawide:
+        gx0 = ox0 + int(round(safe_x0_full * disp_w / float(full_w)))
+        gx1 = ox0 + int(round(safe_x1_full * disp_w / float(full_w)))
+        wing_col = (245, 70, 70) if wing_ink_pct > 1.5 else (65, 225, 125)
+        dov.line((gx0, oy0, gx0, oy0 + disp_h), fill=wing_col, width=2)
+        dov.line((gx1, oy0, gx1, oy0 + disp_h), fill=wing_col, width=2)
+        dov.text((gx0 + 6, oy0 + 6), "16:9 CENTER SAFE ZONE", fill=wing_col)
+        if wing_ink_pct > 0.0:
+            dov.text((ox0 + 6, oy0 + 6), f"WING INK: {wing_ink_pct:.1f}%", fill=wing_col)
+
+    if ns_metric is not None:
+        ml, mt, mr, mb = ns_metric.margins_px
+        lx = ox0 + int(round(ml * disp_w / float(full_w)))
+        rx = ox0 + int(round((full_w - mr) * disp_w / float(full_w)))
+        ty = oy0 + int(round(mt * disp_h / float(full_h)))
+        by = oy0 + int(round((full_h - mb) * disp_h / float(full_h)))
+        for xline in (lx, rx):
+            dov.line((xline, oy0, xline, oy0 + disp_h), fill=(80, 220, 250), width=1)
+        for yline in (ty, by):
+            dov.line((ox0, yline, ox0 + disp_w, yline), fill=(80, 220, 250), width=1)
+
+    dov.text(
+        (12, 8),
+        f"1. LAYOUT & SAFE-ZONE OVERVIEW ({full_w}X{full_h}, ASPECT {aspect:.2f}" + (" ULTRAWIDE)" if is_ultrawide else ")"),
+        fill=(238, 242, 248),
+    )
+    canvas.paste(ov_panel, (0, bh_hdr))
+
+    # Row 1 Right (576 x 420): Up to 4 Native 1:1 Pixel-Fidelity Detail Crops (Defeats VLM Downscale Blur!)
+    cr_w = sheet_w - ov_w  # 576
+    cr_panel = Image.new("RGB", (cr_w, r1_h), (22, 25, 30))
+    dcr = ImageDraw.Draw(cr_panel)
+    dcr.text((12, 8), "2. 1:1 NATIVE PIXEL DETAIL CROPS (NO VLM BLUR)", fill=(238, 242, 248))
+
+    tile_cw, tile_ch = 268, 176
+    density = ndimage.uniform_filter(comb_edge, size=25, mode="constant")
+    picked_centers_full: list[tuple[int, int]] = []
+    dens_work = density.copy()
+    for _ in range(4):
+        idx_max = int(np.argmax(dens_work))
+        wy, wx = divmod(idx_max, work_w)
+        if dens_work[wy, wx] <= 1e-4:
+            break
+        fx = int(round(wx * full_w / float(work_w)))
+        fy = int(round(wy * full_h / float(work_h)))
+        picked_centers_full.append((fx, fy))
+        # Suppress neighborhood so next crop picks a distinct widget/label cluster
+        sup_rx = max(12, int(round(tile_cw * work_w / float(max(1, full_w)) * 0.85)))
+        sup_ry = max(12, int(round(tile_ch * work_h / float(max(1, full_h)) * 0.85)))
+        dens_work[max(0, wy - sup_ry) : min(work_h, wy + sup_ry), max(0, wx - sup_rx) : min(work_w, wx + sup_rx)] = 0.0
+
+    for c_i, (fx, fy) in enumerate(picked_centers_full):
+        cx0 = max(0, min(max(0, full_w - tile_cw), fx - tile_cw // 2))
+        cy0 = max(0, min(max(0, full_h - tile_ch), fy - tile_ch // 2))
+        cx1 = min(full_w, cx0 + tile_cw)
+        cy1 = min(full_h, cy0 + tile_ch)
+        sub_rgba = pil_full.crop((cx0, cy0, cx1, cy1))
+        arr_s = np.array(sub_rgba, dtype=np.float32) / 255.0
+        comp_s = np.clip(arr_s[:, :, :3] * arr_s[:, :, 3:4] + 0.15 * (1.0 - arr_s[:, :, 3:4]), 0.0, 1.0)
+        sub_rgb = Image.fromarray((comp_s * 255.0).astype(np.uint8))
+        # If source asset itself is smaller than tile_cw x tile_ch, show 2x nearest pixel zoom!
+        if sub_rgb.size[0] < tile_cw // 2 and sub_rgb.size[1] < tile_ch // 2:
+            sub_rgb = sub_rgb.resize((min(tile_cw, sub_rgb.size[0] * 2), min(tile_ch, sub_rgb.size[1] * 2)), Image.Resampling.NEAREST)
+        px = 12 + (c_i % 2) * (tile_cw + 14)
+        py = 34 + (c_i // 2) * (tile_ch + 16)
+        cr_panel.paste(sub_rgb, (px, py))
+        dcr.rectangle((px - 1, py - 1, px + sub_rgb.size[0], py + sub_rgb.size[1]), outline=(85, 95, 110), width=1)
+        dcr.text((px + 4, py + 4), f"@{cx0},{cy0}", fill=(195, 225, 250))
+
+    canvas.paste(cr_panel, (ov_w, bh_hdr))
+
+    # Row 2 (3 panels x 512 x 360):
+    pw2 = 512
+    y_r2 = bh_hdr + r1_h
+    r2_panels: list[Image.Image] = []
+
+    def _fit_onto_panel(rgb_arr_01: np.ndarray, title: str, badge_col: tuple[int, int, int]) -> Image.Image:
+        p = Image.new("RGB", (pw2, r2_h), (24, 27, 32))
+        dp = ImageDraw.Draw(p)
+        sc2 = min((pw2 - 20) / float(rgb_arr_01.shape[1]), (r2_h - 42) / float(rgb_arr_01.shape[0]))
+        dw2 = max(24, int(round(rgb_arr_01.shape[1] * sc2)))
+        dh2 = max(24, int(round(rgb_arr_01.shape[0] * sc2)))
+        im2 = Image.fromarray((np.clip(rgb_arr_01, 0.0, 1.0) * 255.0).astype(np.uint8)).resize((dw2, dh2), Image.Resampling.BILINEAR)
+        p.paste(im2, ((pw2 - dw2) // 2, 30 + (r2_h - 36 - dh2) // 2))
+        dp.text((10, 8), title, fill=badge_col)
+        return p
+
+    r2_panels.append(
+        _fit_onto_panel(
+            comp_dark,
+            f"3. DARK DUNGEON PLATE (WCAG p25 {wcag_dark:.1f}:1)",
+            (90, 235, 135) if wcag_dark >= 3.2 else (245, 95, 95),
+        )
+    )
+    r2_panels.append(
+        _fit_onto_panel(
+            comp_snow,
+            f"4. BRIGHT SNOW/SKY PLATE (WCAG p25 {wcag_snow:.1f}:1)",
+            (90, 235, 135) if wcag_snow >= 3.2 else (245, 95, 95),
+        )
+    )
+
+    if ns_preview_pil is not None and ns_metric is not None:
+        ns_arr = np.array(ns_preview_pil, dtype=np.float32) / 255.0
+        ns_comp = ns_arr[:, :, :3] * ns_arr[:, :, 3:4] + 0.16 * (1.0 - ns_arr[:, :, 3:4])
+        ok_ns = ns_metric.horiz_stretch_band_grad <= 0.045 and ns_metric.vert_stretch_band_grad <= 0.045
+        r2_panels.append(
+            _fit_onto_panel(
+                ns_comp,
+                f"5. 9-SLICE 2.5X UMG STRETCH (dX {ns_metric.horiz_stretch_band_grad:.3f} dY {ns_metric.vert_stretch_band_grad:.3f})",
+                (90, 235, 135) if ok_ns else (245, 95, 95),
+            )
+        )
+    elif hov_pil_work is not None and hov_metric is not None:
+        ha = np.array(hov_pil_work, dtype=np.float32) / 255.0
+        hc = ha[:, :, :3] * ha[:, :, 3:4] + 0.14 * (1.0 - ha[:, :, 3:4])
+        ok_hv = hov_metric.hover_p95_delta_e >= 7.5 and hov_metric.glyph_jitter_dx_dy_px == [0, 0]
+        r2_panels.append(
+            _fit_onto_panel(
+                hc,
+                f"5. HOVER FOCUS (dE {hov_metric.hover_p95_delta_e:.1f} | JITTER {hov_metric.glyph_jitter_dx_dy_px[0]:+d},{hov_metric.glyph_jitter_dx_dy_px[1]:+d}PX)",
+                (90, 235, 135) if ok_hv else (245, 185, 65),
+            )
+        )
+    else:
+        r2_panels.append(
+            _fit_onto_panel(
+                comp_noisy,
+                f"5. NOISY CLUTTER PLATE (WCAG p25 {wcag_noisy:.1f}:1)",
+                (90, 235, 135) if wcag_noisy >= 2.5 else (245, 95, 95),
+            )
+        )
+
+    for idx_p, pnl in enumerate(r2_panels):
+        canvas.paste(pnl, (idx_p * pw2, y_r2))
+
+    st_col = (60, 230, 110) if status == "PASS" else ((245, 195, 55) if status == "WARN" else (245, 80, 80))
+    draw.text(
+        (14, 8),
+        f"DATA OPTICS (UI / MENU / HUD): {status} | {full_w}X{full_h} | WING INK: {wing_ink_pct:.1f}% | WORST PLATE WCAG p25: {worst_wcag:.2f}:1",
+        fill=st_col,
+    )
+    draw.text(
+        (14, 29),
+        f"FLAGS: {len(flags)} ({'; '.join(flags[:2]) or 'NONE'}) | WARNINGS: {len(warns)}",
+        fill=(210, 218, 228),
+    )
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_png = out_dir / "qa_ui_optics_strip.png"
+    canvas.save(out_png)
+    rep.contact_sheet_path = str(out_png)
+    (out_dir / "artcraft_optics_report.json").write_text(json.dumps(asdict(rep), indent=2), encoding="utf-8")
+    return rep
+
+
+# ---------------------------------------------------------------------------
 # CLI Entry Point
 # ---------------------------------------------------------------------------
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Data Optics for MaterialCraft, TextureCraft, VectorCraft, 2D I2I Edit-Drift, and Multiview Turnarounds"
+        description="Data Optics for MaterialCraft, TextureCraft, VectorCraft, 2D I2I Edit-Drift, Multiview Turnarounds, and Game UI/Menus"
     )
     parser.add_argument(
         "--mode",
         required=True,
-        choices=["material", "texture", "vector", "edit_drift", "turnaround"],
+        choices=["material", "texture", "vector", "edit_drift", "turnaround", "ui"],
         help="Data Optics inspection lens",
     )
     parser.add_argument("--dir", "--input-dir", dest="dir", default="", help="Folder of exported PBR maps (for --mode material or --mode texture)")
     parser.add_argument("--mesh", default="", help="3D mesh path (.glb/.fbx/.obj) for --mode texture active-UV & seam-normal optics")
     parser.add_argument("--material", default="", help="Optional material / Texture Set name filter for multi-material meshes (auto-detected when omitted)")
     parser.add_argument("--mask", default="", help="Optional exported layer mask PNG (from TextureCraft `mask.export`)")
-    parser.add_argument("--input", default="", help="Input rendered PNG icon/artboard (for --mode vector)")
+    parser.add_argument("--input", default="", help="Input PNG icon/artboard/HUD/menu/frame (for --mode vector or --mode ui)")
+    parser.add_argument("--nine-slice", default="", help="Optional 9-slice margins L,T,R,B in pixels or 0..0.49 fractions (for --mode ui)")
+    parser.add_argument("--hover", default="", help="Optional Hovered/Focused widget state PNG (for --mode ui focus contrast & jitter audit)")
     parser.add_argument("--before", default="", help="Anchor/Before 2D image path (for --mode edit_drift)")
     parser.add_argument("--after", default="", help="Edited/After 2D image path (for --mode edit_drift)")
     parser.add_argument(
@@ -1850,7 +2481,7 @@ def main() -> int:
         out_dir = Path(args.out_dir).resolve() if args.out_dir else (Path.cwd() / "output" / f"optics_drift_{aft_p.stem}").resolve()
         rep = run_edit_drift_optics(bef_p, aft_p, out_dir, max_mutated_pct=float(args.max_mutated_pct))
 
-    else:
+    elif args.mode == "turnaround":
         if not args.front or not args.side:
             sys.stderr.write("ERROR: --mode turnaround requires --front <01_front.png> and --side <02_left.png>\n")
             return 2
@@ -1859,6 +2490,15 @@ def main() -> int:
         back_p = Path(args.back).resolve() if args.back else None
         out_dir = Path(args.out_dir).resolve() if args.out_dir else (Path.cwd() / "output" / f"optics_turn_{front_p.stem}").resolve()
         rep = run_turnaround_optics(front_p, side_p, out_dir, back_p)
+
+    else:
+        if not args.input:
+            sys.stderr.write("ERROR: --mode ui requires --input <hud_menu_or_frame.png>\n")
+            return 2
+        in_p = Path(args.input).resolve()
+        hov_p = Path(args.hover).resolve() if args.hover else None
+        out_dir = Path(args.out_dir).resolve() if args.out_dir else (Path.cwd() / "output" / f"optics_ui_{in_p.stem}").resolve()
+        rep = run_ui_optics(in_p, out_dir, nine_slice_arg=args.nine_slice, hover_path=hov_p)
 
     print(f"\n=== DATA OPTICS ({args.mode.upper()}) ===")
     print(json.dumps(asdict(rep), indent=2))

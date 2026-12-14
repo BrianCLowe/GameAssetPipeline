@@ -14,13 +14,13 @@ GameAssetPipeline/
 │   ├── ue-modular-seams-and-metahuman/SKILL.md # UE 5.6-5.9 modular character, MetaHuman BlendableBody, outfit & glTF seam runbook
 │   └── game-sfx-pipeline/SKILL.md             # ElevenLabs v3 PCM, atomic prompts, RMS mastering & listening QA
 ├── scripts/
-│   ├── data_optics.py                    # Unified Data Optics CLI router across all 7 2D, ArtCraft, Blender 3D & UE 5.9 GPU lenses
+│   ├── data_optics.py                    # Unified Data Optics CLI router across all 8 2D, UI, ArtCraft, Blender 3D & UE 5.9 GPU lenses
 │   ├── run_flux3_character.py            # Local RTX 4090 FLUX.3 Klein 2K Front & 1-page turnaround generator
 │   ├── slice_turnaround_upscale.py       # Stage 3 cyclorama turnaround slicer, 4x-UltraSharp upscaler & baseline QA
 │   ├── run_fal_3d.py                     # Paid fal.ai 3D runner (Tripo H3.1 MV, Hunyuan 3.6 MV, Rodin, Meshy)
 │   ├── mesh_qa_inspect.py                # Data Optics (`mesh` / Gate 1): Blender 5.3 topology, PBR mud, AOVs & 2D Ref IoU/Z-calipers
 │   ├── ue_gpu_asset_qa.py                # Data Optics (`ue_gpu` / Gate 2): UE 5.9 D3D12 float32 G-Buffer, pinhole, HDR & GPU motion
-│   ├── artcraft_qa_inspect.py            # Data Optics (`material`/`texture`/`vector`/`edit_drift`/`turnaround`)
+│   ├── artcraft_qa_inspect.py            # Data Optics (`material`/`texture`/`vector`/`ui`/`edit_drift`/`turnaround`)
 │   ├── sfx_qa_master.py                  # Role-based active-RMS mastering, onset trim & de-harshing
 │   └── run_blender.ps1                   # Blender 5.3 OptiX launcher (keeps optix7cache.db out of repo root)
 └── rules/
@@ -66,9 +66,9 @@ Copy-Item ".\rules\*" "<YourGame>\.agents\rules\" -Force
 | `rodin` | Hyper3D Rodin v2.5 | `$0.40` | Budget delighted PBR |
 | `meshy` | Meshy 7.1 | `$1.20` | 4K geometry comparison |
 
-## Data Optics — Unified 7-Lens Deterministic Agent Verification (`scripts/data_optics.py`)
+## Data Optics — Unified 8-Lens Deterministic Agent Verification (`scripts/data_optics.py`)
 
-Vision models squint at single PNG screenshots and rationalize away subtle seams, baked lighting mud, `I2I` pose drift, or UE5 fallback shaders. **Data Optics** pairs uncamouflaged multi-angle/multi-buffer contact sheets with deterministic floating-point metrology across 7 lenses:
+Vision models squint at single PNG screenshots and rationalize away subtle seams, baked lighting mud, `I2I` pose drift, unreadable `14 pt` HUD labels, or UE5 fallback shaders. **Data Optics** pairs uncamouflaged multi-angle/multi-buffer contact sheets with deterministic floating-point metrology across 8 lenses:
 
 | Lens (`data_optics.py <lens>`) | Target Stage | Key Failure Modes Caught |
 | :--- | :--- | :--- |
@@ -77,6 +77,7 @@ Vision models squint at single PNG screenshots and rationalize away subtle seams
 | **`material`** | `MaterialCraft` PBR exports | `3x3` periodic tile-wrap cliffs, Lumen coal/snow albedo traps, dead/crushed height & roughness channels |
 | **`texture`** | `TextureCraft` 3D bakes & masks | `< 4 px` UV mip-bleed gutters, unfolded Darboux 3D UV-seam normal jumps (`+Y` vs `-Y`), dead `0%` / flooded `>88%` masks |
 | **`vector`** | `VectorCraft` UI / map icons | Artboard edge clipping, Dark-HUD & Light-Parchment WCAG contrast, `64/32/24 px` fuzz & counter-hole collapse |
+| **`ui`** | Game HUD, Menus, `9-Slice` & Buttons | `32:9` outer-wing safe-zone leaks, snow/dungeon/clutter translucency legibility, `1:1` anti-blur text crops, `9-slice` stretch smear & hover jitter |
 | **`mesh`** *(Gate 1)* | Blender 5.3 3D + 2D Ref Match | Floating trash, webbed thighs, baked-AO albedo mud, Raw Clay/Normal AOVs, and `--ref-front/side/back` `IoU` + `Z`-calipers |
 | **`ue_gpu`** *(Gate 2)* | UE 5.9 D3D12 Headless / MCP | `WorldGridMaterial` / `DefaultTexture` checkerboards, float32 depth pinholes/cracks, HDR clipping, frozen VAT/anim or skinning spikes |
 
@@ -92,6 +93,8 @@ python scripts\data_optics.py turnaround --front 01_front.png --side 02_left.png
 python scripts\data_optics.py material --dir output\mat_export --out-dir output\optics_mat --strict
 python scripts\data_optics.py texture --dir output\tex_export --mesh hero.glb --out-dir output\optics_tex --strict
 python scripts\data_optics.py vector --input output\map_pin.png --out-dir output\optics_vec --strict
+python scripts\data_optics.py ui --input output\hud_32x9.png --out-dir output\optics_hud --strict
+python scripts\data_optics.py ui --input output\dialog_frame.png --nine-slice 48,48,48,48 --hover output\dialog_hover.png --strict
 
 # 3D Gate 1 (Blender 5.3 + 2D Reference IoU/Z-Calipers) & Gate 2 (UE 5.9 D3D12 G-Buffer & Motion):
 python scripts\data_optics.py mesh --input polished_hero.glb --ref-front 01_front.png --ref-side 02_left.png --out-dir output\qa_hero --strict
