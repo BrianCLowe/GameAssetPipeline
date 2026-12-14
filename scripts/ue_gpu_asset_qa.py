@@ -331,6 +331,7 @@ def _analyze_depth_mask(
     w: int,
     h: int,
     coplanar_tol_cm: float = 2.5,
+    normals_xyz: list[tuple[float, float, float]] | None = None,
 ) -> tuple[int, int, tuple[int, int, int, int], list[bool]]:
     """
     Flood-fill exterior background from image borders to find true coplanar interior seam pinholes/cracks
@@ -366,26 +367,14 @@ def _analyze_depth_mask(
         idx = q.popleft()
         x = idx % w
         y = idx // w
-        if x > 0:
-            ni = idx - 1
-            if not fg_mask[ni] and not exterior_bg[ni]:
-                exterior_bg[ni] = True
-                q.append(ni)
-        if x + 1 < w:
-            ni = idx + 1
-            if not fg_mask[ni] and not exterior_bg[ni]:
-                exterior_bg[ni] = True
-                q.append(ni)
-        if y > 0:
-            ni = idx - w
-            if not fg_mask[ni] and not exterior_bg[ni]:
-                exterior_bg[ni] = True
-                q.append(ni)
-        if y + 1 < h:
-            ni = idx + w
-            if not fg_mask[ni] and not exterior_bg[ni]:
-                exterior_bg[ni] = True
-                q.append(ni)
+        # 8-connected exterior flood-fill so 1-px diagonal air gaps between spread fingers/toes connect to exterior sky
+        for dx, dy in ((-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (1, -1), (-1, 1), (1, 1)):
+            nx, ny = x + dx, y + dy
+            if 0 <= nx < w and 0 <= ny < h:
+                ni = ny * w + nx
+                if not fg_mask[ni] and not exterior_bg[ni]:
+                    exterior_bg[ni] = True
+                    q.append(ni)
 
     # True UV/modular seam pinholes & cracks are tiny enclosed background holes (<= 16 px) OR 1-px hairline
     # slits where foreground pixels on opposite sides sit on the SAME continuous 3D surface (|dA - dB| <= coplanar_tol_cm),
@@ -424,7 +413,17 @@ def _analyze_depth_mask(
                 for ci in comp:
                     pinhole_mask[ci] = True
 
-    # Catch open hairline 1-px coplanar cracks inside foreground
+    # Catch open hairline 1-px coplanar cracks inside foreground.
+    # When WorldNormals are available, require opposite sides of the 1-px slit to share aligned surface normals
+    # (dot >= 0.55): true UV/modular seam cracks share one continuous surface normal, whereas 1-px air gaps between
+    # two adjacent rounded fingers or toes have opposing grazing normals (dot <= 0.25).
+    def _normals_aligned(ia: int, ib: int) -> bool:
+        if normals_xyz is None:
+            return True
+        na = normals_xyz[ia]
+        nb = normals_xyz[ib]
+        return (na[0] * nb[0] + na[1] * nb[1] + na[2] * nb[2]) >= 0.55
+
     for y in range(2, h - 2):
         row = y * w
         for x in range(2, w - 2):
@@ -437,6 +436,7 @@ def _analyze_depth_mask(
                 and fg_mask[idx - 2]
                 and fg_mask[idx + 2]
                 and abs(depths_cm[idx - 1] - depths_cm[idx + 1]) <= coplanar_tol_cm
+                and _normals_aligned(idx - 1, idx + 1)
             )
             vert_slit = (
                 fg_mask[idx - w]
@@ -444,6 +444,7 @@ def _analyze_depth_mask(
                 and fg_mask[idx - 2 * w]
                 and fg_mask[idx + 2 * w]
                 and abs(depths_cm[idx - w] - depths_cm[idx + w]) <= coplanar_tol_cm
+                and _normals_aligned(idx - w, idx + w)
             )
             if horiz_slit or vert_slit:
                 pinhole_mask[idx] = True
@@ -741,7 +742,20 @@ def inspect_ue_asset(
             depth_floats = [float(d.r) for d in depth_samples]
             fg_mask = [0.05 < dv < fg_max_depth_cm for dv in depth_floats]
             fg_count = sum(fg_mask)
-            pinholes, needles, _, pinhole_mask = _analyze_depth_mask(fg_mask, depth_floats, res, res, coplanar_tol)
+            decoded_normals: list[tuple[float, float, float]] = [(0.0, 0.0, 1.0)] * total_px
+            for idx, is_fg in enumerate(fg_mask):
+                if not is_fg:
+                    continue
+                nc = norm_samples[idx]
+                nx, ny, nz = float(nc.r), float(nc.g), float(nc.b)
+                if 0.0 <= nx <= 1.0 and 0.0 <= ny <= 1.0 and 0.0 <= nz <= 1.0 and (nx + ny + nz) > 0.2:
+                    nx, ny, nz = nx * 2.0 - 1.0, ny * 2.0 - 1.0, nz * 2.0 - 1.0
+                nlen = math.sqrt(nx * nx + ny * ny + nz * nz)
+                if nlen > 1e-4:
+                    decoded_normals[idx] = (nx / nlen, ny / nlen, nz / nlen)
+            pinholes, needles, _, pinhole_mask = _analyze_depth_mask(
+                fg_mask, depth_floats, res, res, coplanar_tol, normals_xyz=decoded_normals
+            )
 
             # Foreground photometric & G-Buffer statistics
             bc_lums: list[float] = []
