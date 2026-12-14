@@ -1,0 +1,1305 @@
+"""
+GameAssetPipeline — Gate 1: Headless Blender 5.3 3D Mesh, Topology & PBR QA Inspector
+
+Loads a generated or polished 3D asset (.glb, .gltf, .fbx, .obj, .blend) in headless Blender 5.3
+BEFORE spending credits on auto-rigging (Meshy) or importing into Unreal Engine 5.9, and produces:
+  1. `mesh_qa_report.json` — Deterministic 3D geometry, cross-section Z-slice loop counts
+     (catching webbed thighs and fused inner-arm/torso bridges), floating-island audit,
+     hard-surface bevel/razor-edge audit, and PBR texture de-muddying telemetry
+     (baked-AO shadow mud correlation, flat dummy roughness detection, normal map checks).
+  2. `qa_mesh_aov_strip.png` — Uncamouflaged 3-Row x 4-Angle Contact Sheet (`2048x1984`):
+       - Row 1: RAW CLAY (pure triangle geometry, NO albedo or normal-map camouflage)
+       - Row 2: SHADING NORMALS (world-space normals including active normal maps, flagging seam flips)
+       - Row 3: LIT PBR BEAUTY (neutral 3-point softbox studio lighting)
+     across `Front (0 deg) | Oblique (35 deg) | Left (90 deg) | Back (180 deg)`.
+
+Can be invoked EITHER directly from standard Python (auto-launches Blender 5.3 headlessly)
+OR via `scripts/run_blender.ps1`:
+  python scripts/mesh_qa_inspect.py --input model.glb --mode auto --out-dir output/qa_knight
+  powershell -File scripts/run_blender.ps1 scripts/mesh_qa_inspect.py --input model.glb --mode biped
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import subprocess
+import sys
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any
+
+
+def _relaunch_inside_blender_if_needed() -> None:
+    """Allow running `python scripts/mesh_qa_inspect.py ...` directly outside Blender."""
+    try:
+        import bpy  # noqa: F401
+        return
+    except ImportError:
+        pass
+
+    candidates = [
+        os.environ.get("BLENDER_EXE", ""),
+        r"C:\Program Files\Blender Foundation\Blender 5.3\blender.exe",
+        r"C:\Program Files\Blender Foundation\Blender 5.2\blender.exe",
+        r"C:\Program Files\Blender Foundation\Blender 5.1\blender.exe",
+        r"C:\Program Files\Blender Foundation\Blender 5.0\blender.exe",
+    ]
+    blender_exe = next((p for p in candidates if p and os.path.isfile(p)), None)
+    if not blender_exe:
+        from shutil import which
+        blender_exe = which("blender")
+    if not blender_exe:
+        sys.stderr.write("ERROR: Blender 5.3 executable not found. Set BLENDER_EXE or install Blender 5.3.\n")
+        sys.exit(2)
+
+    script_path = str(Path(__file__).resolve())
+    import tempfile
+    cache_dir = Path(__file__).resolve().parent / "Output" / "OptixCache"
+    try:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        cache_dir = Path(tempfile.gettempdir()) / "GameAssetPipeline_OptixCache"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+    env = os.environ.copy()
+    env.setdefault("OPTIX_CACHE_PATH", str(cache_dir))
+
+    cmd = [
+        blender_exe,
+        "--background",
+        "--factory-startup",
+        "--python",
+        script_path,
+        "--",
+        *sys.argv[1:],
+    ]
+    proc = subprocess.run(cmd, env=env)
+    sys.exit(proc.returncode)
+
+
+_relaunch_inside_blender_if_needed()
+
+# Safe inside Blender Python from here down
+import addon_utils  # noqa: E402
+import bmesh  # noqa: E402
+import bpy  # noqa: E402
+import numpy as np  # noqa: E402
+from mathutils import Matrix, Vector  # noqa: E402
+from mathutils.bvhtree import BVHTree  # noqa: E402
+
+
+# ---------------------------------------------------------------------------
+# Minimal 5x7 Pure-NumPy Bitmap Font (Zero PIL Dependency Inside Blender!)
+# ---------------------------------------------------------------------------
+_FONT_5X7: dict[str, list[str]] = {
+    " ": ["00000", "00000", "00000", "00000", "00000", "00000", "00000"],
+    "A": ["01110", "10001", "10001", "11111", "10001", "10001", "10001"],
+    "B": ["11110", "10001", "10001", "11110", "10001", "10001", "11110"],
+    "C": ["01111", "10000", "10000", "10000", "10000", "10000", "01111"],
+    "D": ["11110", "10001", "10001", "10001", "10001", "10001", "11110"],
+    "E": ["11111", "10000", "10000", "11110", "10000", "10000", "11111"],
+    "F": ["11111", "10000", "10000", "11110", "10000", "10000", "10000"],
+    "G": ["01111", "10000", "10000", "10011", "10001", "10001", "01111"],
+    "H": ["10001", "10001", "10001", "11111", "10001", "10001", "10001"],
+    "I": ["01110", "00100", "00100", "00100", "00100", "00100", "01110"],
+    "J": ["00111", "00010", "00010", "00010", "10010", "10010", "01100"],
+    "K": ["10001", "10010", "10100", "11000", "10100", "10010", "10001"],
+    "L": ["10000", "10000", "10000", "10000", "10000", "10000", "11111"],
+    "M": ["10001", "11011", "10101", "10101", "10001", "10001", "10001"],
+    "N": ["10001", "11001", "10101", "10011", "10001", "10001", "10001"],
+    "O": ["01110", "10001", "10001", "10001", "10001", "10001", "01110"],
+    "P": ["11110", "10001", "10001", "11110", "10000", "10000", "10000"],
+    "Q": ["01110", "10001", "10001", "10001", "10101", "10010", "01101"],
+    "R": ["11110", "10001", "10001", "11110", "10100", "10010", "10001"],
+    "S": ["01111", "10000", "10000", "01110", "00001", "00001", "11110"],
+    "T": ["11111", "00100", "00100", "00100", "00100", "00100", "00100"],
+    "U": ["10001", "10001", "10001", "10001", "10001", "10001", "01110"],
+    "V": ["10001", "10001", "10001", "10001", "10001", "01010", "00100"],
+    "W": ["10001", "10001", "10001", "10101", "10101", "11011", "10001"],
+    "X": ["10001", "10001", "01010", "00100", "01010", "10001", "10001"],
+    "Y": ["10001", "10001", "01010", "00100", "00100", "00100", "00100"],
+    "Z": ["11111", "00001", "00010", "00100", "01000", "10000", "11111"],
+    "0": ["01110", "10011", "10101", "10101", "11001", "10001", "01110"],
+    "1": ["00100", "01100", "00100", "00100", "00100", "00100", "01110"],
+    "2": ["01110", "10001", "00001", "00110", "01000", "10000", "11111"],
+    "3": ["11110", "00001", "00001", "01110", "00001", "00001", "11110"],
+    "4": ["00010", "00110", "01010", "10010", "11111", "00010", "00010"],
+    "5": ["11111", "10000", "11110", "00001", "00001", "10001", "01110"],
+    "6": ["01110", "10000", "11110", "10001", "10001", "10001", "01110"],
+    "7": ["11111", "00001", "00010", "00100", "01000", "01000", "01000"],
+    "8": ["01110", "10001", "10001", "01110", "10001", "10001", "01110"],
+    "9": ["01110", "10001", "10001", "01111", "00001", "00001", "01110"],
+    ":": ["00000", "00100", "00100", "00000", "00100", "00100", "00000"],
+    ".": ["00000", "00000", "00000", "00000", "00000", "00110", "00110"],
+    ",": ["00000", "00000", "00000", "00000", "00000", "00100", "01000"],
+    "-": ["00000", "00000", "00000", "11111", "00000", "00000", "00000"],
+    "+": ["00000", "00100", "00100", "11111", "00100", "00100", "00000"],
+    "/": ["00001", "00010", "00100", "00100", "01000", "10000", "00000"],
+    "|": ["00100", "00100", "00100", "00100", "00100", "00100", "00100"],
+    "(": ["00010", "00100", "01000", "01000", "01000", "00100", "00010"],
+    ")": ["01000", "00100", "00010", "00010", "00010", "00100", "01000"],
+    "%": ["11001", "11010", "00100", "00100", "01011", "10011", "00000"],
+    "_": ["00000", "00000", "00000", "00000", "00000", "00000", "11111"],
+    "=": ["00000", "00000", "11111", "00000", "11111", "00000", "00000"],
+}
+
+
+def _draw_text_top_down(
+    canvas: np.ndarray,
+    text: str,
+    x0: int,
+    y0: int,
+    color: tuple[float, float, float, float] = (0.94, 0.95, 0.97, 1.0),
+    scale: int = 2,
+) -> None:
+    """Draw crisp bitmap text onto an (H, W, 4) top-down float32 RGBA canvas."""
+    h, w, _ = canvas.shape
+    cx = x0
+    col = np.array(color, dtype=np.float32)
+    for ch in text.upper():
+        glyph = _FONT_5X7.get(ch, _FONT_5X7[" "])
+        for gy, row in enumerate(glyph):
+            for gx, bit in enumerate(row):
+                if bit == "1":
+                    py0 = y0 + gy * scale
+                    py1 = min(h, py0 + scale)
+                    px0 = cx + gx * scale
+                    px1 = min(w, px0 + scale)
+                    if 0 <= py0 < h and 0 <= px0 < w:
+                        canvas[py0:py1, px0:px1] = col
+        cx += 6 * scale
+
+
+# ---------------------------------------------------------------------------
+# Dataclasses for Structured JSON Output
+# ---------------------------------------------------------------------------
+@dataclass
+class SliceLoopMetric:
+    label: str
+    height_fraction: float
+    z_m: float
+    loop_count: int
+    total_perimeter_m: float
+
+
+@dataclass
+class PbrSlotMetric:
+    material_name: str
+    has_base_color_tex: bool = False
+    has_roughness_tex: bool = False
+    has_metallic_tex: bool = False
+    has_normal_tex: bool = False
+    normal_colorspace: str = ""
+    base_color_mean_lum: float = 0.0
+    dark_albedo_ratio: float = 0.0
+    bright_hotspot_ratio: float = 0.0
+    roughness_mean: float = 0.5
+    roughness_std: float = 0.0
+    normal_xy_std: float = 0.0
+    normal_green_mean_bias: float = 0.0
+
+
+@dataclass
+class MeshQAReport:
+    status: str  # "PASS", "WARN", "FAIL"
+    input_path: str
+    resolved_mode: str  # "biped", "prop", "hard_surface"
+    mesh_object_count: int
+    has_armature: bool
+    bone_count: int
+    vertex_count: int
+    triangle_count: int
+    uv_layer_count: int
+    material_slot_count: int
+    bounds_min_m: list[float]
+    bounds_max_m: list[float]
+    size_xyz_m: list[float]
+    sole_z_offset_mm: float
+    center_xy_offset_mm: float
+    width_to_depth_ratio: float
+    bilateral_x_symmetry_ratio: float
+    welded_island_count: int
+    largest_island_tri_fraction: float
+    floating_trash_island_count: int
+    non_manifold_edge_ratio: float
+    degenerate_triangle_count: int
+    radial_outward_normal_score: float
+    unbeveled_sharp_edge_ratio: float
+    baked_ao_mud_correlation: float
+    slice_loops: list[SliceLoopMetric] = field(default_factory=list)
+    pbr_slots: list[PbrSlotMetric] = field(default_factory=list)
+    flags: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+    aov_contact_sheet_path: str = ""
+
+
+# ---------------------------------------------------------------------------
+# Scene Reset & Asset Import
+# ---------------------------------------------------------------------------
+def clear_scene() -> None:
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+
+
+def import_asset(input_path: Path) -> None:
+    ext = input_path.suffix.lower()
+    filepath = str(input_path)
+    if ext in (".glb", ".gltf"):
+        bpy.ops.import_scene.gltf(filepath=filepath)
+    elif ext == ".fbx":
+        bpy.ops.import_scene.fbx(filepath=filepath)
+    elif ext == ".obj":
+        bpy.ops.wm.obj_import(filepath=filepath)
+    elif ext == ".blend":
+        bpy.ops.wm.open_mainfile(filepath=filepath)
+    else:
+        raise ValueError(f"Unsupported 3D asset extension: {ext}")
+
+
+# ---------------------------------------------------------------------------
+# Evaluated Depsgraph World-Space BMesh Extraction & Topology Analysis
+# ---------------------------------------------------------------------------
+def build_combined_world_bmesh(mesh_objs: list[bpy.types.Object]) -> tuple[bmesh.types.BMesh, int]:
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    bm_combined = bmesh.new()
+    max_uv_layers = 0
+
+    for obj in mesh_objs:
+        eval_obj = obj.evaluated_get(depsgraph)
+        eval_mesh = eval_obj.to_mesh()
+        if not eval_mesh:
+            continue
+        max_uv_layers = max(max_uv_layers, len(eval_mesh.uv_layers))
+        bm_part = bmesh.new()
+        bm_part.from_mesh(eval_mesh)
+        bm_part.transform(eval_obj.matrix_world)
+        bmesh.ops.triangulate(bm_part, faces=bm_part.faces[:])
+
+        # Append into combined bmesh via temporary mesh datablock
+        tmp_mesh = bpy.data.meshes.new("_qa_tmp_part")
+        bm_part.to_mesh(tmp_mesh)
+        bm_part.free()
+        bm_combined.from_mesh(tmp_mesh)
+        bpy.data.meshes.remove(tmp_mesh)
+        eval_obj.to_mesh_clear()
+
+    bm_combined.verts.ensure_lookup_table()
+    bm_combined.edges.ensure_lookup_table()
+    bm_combined.faces.ensure_lookup_table()
+    return bm_combined, max_uv_layers
+
+
+def compute_welded_islands_and_topology(
+    bm_raw: bmesh.types.BMesh,
+    diag_m: float,
+) -> dict[str, Any]:
+    """Weld 0.2 mm coincident UV-seam vertices to analyze true 3D connected islands & creases."""
+    bm = bm_raw.copy()
+    bmesh.ops.remove_doubles(bm, verts=bm.verts[:], dist=0.0002)
+    bm.verts.ensure_lookup_table()
+    bm.edges.ensure_lookup_table()
+    bm.faces.ensure_lookup_table()
+
+    total_faces = len(bm.faces)
+    if total_faces == 0:
+        bm.free()
+        return {
+            "welded_island_count": 0,
+            "largest_island_tri_fraction": 0.0,
+            "floating_trash_island_count": 0,
+            "non_manifold_edge_ratio": 0.0,
+            "degenerate_triangle_count": 0,
+            "radial_outward_normal_score": 1.0,
+            "unbeveled_sharp_edge_ratio": 0.0,
+            "bm_welded": bmesh.new(),
+        }
+
+    # Connected face islands via shared welded vertices
+    visited = [False] * total_faces
+    island_face_counts: list[int] = []
+    island_diags: list[float] = []
+    island_vert_Samples: list[list[Vector]] = []
+    island_faces_list: list[list[int]] = []
+
+    for f_idx, f in enumerate(bm.faces):
+        if visited[f_idx]:
+            continue
+        stack = [f]
+        visited[f_idx] = True
+        count = 0
+        f_indices: list[int] = []
+        v_samples: list[Vector] = []
+        min_v = Vector((1e9, 1e9, 1e9))
+        max_v = Vector((-1e9, -1e9, -1e9))
+        while stack:
+            cur = stack.pop()
+            count += 1
+            f_indices.append(cur.index)
+            if len(v_samples) < 24:
+                v_samples.append(cur.calc_center_median())
+            for v in cur.verts:
+                co = v.co
+                min_v.x = min(min_v.x, co.x)
+                min_v.y = min(min_v.y, co.y)
+                min_v.z = min(min_v.z, co.z)
+                max_v.x = max(max_v.x, co.x)
+                max_v.y = max(max_v.y, co.y)
+                max_v.z = max(max_v.z, co.z)
+                for lf in v.link_faces:
+                    if not visited[lf.index]:
+                        visited[lf.index] = True
+                        stack.append(lf)
+        island_face_counts.append(count)
+        island_diags.append((max_v - min_v).length)
+        island_vert_Samples.append(v_samples)
+        island_faces_list.append(f_indices)
+
+    largest_tris = max(island_face_counts) if island_face_counts else 0
+    largest_frac = largest_tris / max(1, total_faces)
+
+    # Distinguish true mid-air floating trash crumbs from attached sub-parts (eyeballs, buttons, buckles):
+    # A small island (< 6% of mesh diagonal) whose nearest surface distance to the rest of the mesh exceeds
+    # max(1.5 cm, 1.5% of diagonal) is genuinely hovering disconnected in empty space.
+    trash_count = 0
+    gap_thresh = max(0.015, diag_m * 0.015)
+    if len(island_face_counts) > 1:
+        all_verts = [v.co.copy() for v in bm.verts]
+        for idx_i, (cnt, idg) in enumerate(zip(island_face_counts, island_diags)):
+            if cnt == largest_tris or idg >= diag_m * 0.065:
+                continue
+            other_polys = [
+                tuple(v.index for v in bm.faces[fi].verts)
+                for idx_j, flist in enumerate(island_faces_list)
+                if idx_j != idx_i
+                for fi in flist
+            ]
+            if not other_polys:
+                continue
+            other_bvh = BVHTree.FromPolygons(all_verts, other_polys)
+            min_gap = min(
+                (
+                    (pt - loc).length
+                    for pt in island_vert_Samples[idx_i]
+                    for loc, _, _, _ in [other_bvh.find_nearest(pt)]
+                    if loc is not None
+                ),
+                default=0.0,
+            )
+            if min_gap > gap_thresh:
+                trash_count += 1
+
+    # Edge manifold & sharp-edge bevel audit
+    total_edges = max(1, len(bm.edges))
+    non_manifold_edges = 0
+    interior_edges = 0
+    unbeveled_sharp_edges = 0
+    sharp_rad = math.radians(55.0)
+    min_bevel_strip_area_ratio = 0.22  # bevel support strips have narrow adjacent faces
+
+    for e in bm.edges:
+        lf = e.link_faces
+        n_lf = len(lf)
+        if n_lf > 2 or n_lf == 0:
+            non_manifold_edges += 1
+        elif n_lf == 2:
+            interior_edges += 1
+            f0, f1 = lf[0], lf[1]
+            if f0.normal.length_squared > 1e-10 and f1.normal.length_squared > 1e-10:
+                angle = f0.normal.angle(f1.normal, 0.0)
+                if angle > sharp_rad:
+                    e_len = e.calc_length()
+                    if e_len > diag_m * 0.015:
+                        # Check whether either neighboring face is a narrow bevel chamfer strip
+                        h0 = (2.0 * f0.calc_area()) / max(e_len, 1e-6)
+                        h1 = (2.0 * f1.calc_area()) / max(e_len, 1e-6)
+                        if min(h0, h1) > max(diag_m * 0.012, e_len * min_bevel_strip_area_ratio):
+                            unbeveled_sharp_edges += 1
+
+    # Degenerate triangles & outward winding check
+    centroid = Vector((0.0, 0.0, 0.0))
+    for v in bm.verts:
+        centroid += v.co
+    centroid /= max(1, len(bm.verts))
+
+    degen_tris = 0
+    outward_weighted = 0.0
+    area_total = 0.0
+    for f in bm.faces:
+        area = f.calc_area()
+        if area < 1e-10:
+            degen_tris += 1
+            continue
+        radial = f.calc_center_median() - centroid
+        if radial.length_squared > 1e-9 and f.normal.length_squared > 1e-9:
+            dot_val = f.normal.normalized().dot(radial.normalized())
+            outward_weighted += (1.0 if dot_val >= -0.05 else 0.0) * area
+            area_total += area
+
+    outward_score = outward_weighted / max(area_total, 1e-9)
+
+    return {
+        "welded_island_count": len(island_face_counts),
+        "largest_island_tri_fraction": round(largest_frac, 4),
+        "floating_trash_island_count": trash_count,
+        "non_manifold_edge_ratio": round(non_manifold_edges / total_edges, 5),
+        "degenerate_triangle_count": degen_tris,
+        "radial_outward_normal_score": round(outward_score, 4),
+        "unbeveled_sharp_edge_ratio": round(unbeveled_sharp_edges / max(1, interior_edges), 4),
+        "bm_welded": bm,
+    }
+
+
+def compute_z_slice_loops(
+    bm_welded: bmesh.types.BMesh,
+    z_min: float,
+    z_max: float,
+    min_loop_perim_m: float,
+) -> list[SliceLoopMetric]:
+    """Slice horizontal Z planes to count closed polygon loops (catches webbed thighs/arms)."""
+    height = max(z_max - z_min, 1e-4)
+    slices_spec = [
+        ("ankles_10pct", 0.10),
+        ("knees_28pct", 0.28),
+        ("upper_thighs_44pct", 0.44),
+        ("waist_58pct", 0.58),
+        ("chest_arms_73pct", 0.73),
+        ("head_90pct", 0.90),
+    ]
+    results: list[SliceLoopMetric] = []
+
+    for label, frac in slices_spec:
+        z_val = z_min + frac * height
+        bm_slice = bm_welded.copy()
+        res = bmesh.ops.bisect_plane(
+            bm_slice,
+            geom=bm_slice.verts[:] + bm_slice.edges[:] + bm_slice.faces[:],
+            dist=1e-5,
+            plane_co=(0.0, 0.0, z_val),
+            plane_no=(0.0, 0.0, 1.0),
+            clear_outer=True,
+            clear_inner=True,
+        )
+        cut_edges = [el for el in res.get("geom_cut", []) if isinstance(el, bmesh.types.BMEdge)]
+        # Connected components among cut_edges
+        vert_to_edges: dict[int, list[bmesh.types.BMEdge]] = {}
+        for e in cut_edges:
+            for v in e.verts:
+                vert_to_edges.setdefault(v.index, []).append(e)
+
+        visited_edges: set[int] = set()
+        valid_loops = 0
+        total_perim = 0.0
+        for e in cut_edges:
+            if e.index in visited_edges:
+                continue
+            stack = [e]
+            visited_edges.add(e.index)
+            perim = 0.0
+            while stack:
+                ce = stack.pop()
+                perim += ce.calc_length()
+                for v in ce.verts:
+                    for ne in vert_to_edges.get(v.index, []):
+                        if ne.index not in visited_edges:
+                            visited_edges.add(ne.index)
+                            stack.append(ne)
+            if perim >= min_loop_perim_m:
+                valid_loops += 1
+                total_perim += perim
+
+        results.append(
+            SliceLoopMetric(
+                label=label,
+                height_fraction=frac,
+                z_m=round(z_val, 4),
+                loop_count=valid_loops,
+                total_perimeter_m=round(total_perim, 4),
+            )
+        )
+        bm_slice.free()
+
+    return results
+
+
+# ---------------------------------------------------------------------------
+# PBR Texture De-Muddying & Baked-AO Correlation Audit
+# ---------------------------------------------------------------------------
+def _trace_upstream_image_and_channel(
+    socket: bpy.types.NodeSocket,
+    visited: set[int] | None = None,
+) -> tuple[bpy.types.Image | None, int | None]:
+    """Trace upstream from a BSDF input socket to find a feeding Image Texture and channel (0,1,2)."""
+    if visited is None:
+        visited = set()
+    if not socket or not socket.is_linked:
+        return None, None
+
+    link = socket.links[0]
+    from_node = link.from_node
+    from_sock = link.from_socket
+    if id(from_node) in visited:
+        return None, None
+    visited.add(id(from_node))
+
+    if from_node.type == "TEX_IMAGE" and getattr(from_node, "image", None):
+        return from_node.image, None
+
+    if from_node.type in ("SEPXYZ", "SEPRGB", "SEPARATE_COLOR"):
+        ch_map = {"R": 0, "Red": 0, "X": 0, "G": 1, "Green": 1, "Y": 1, "B": 2, "Blue": 2, "Z": 2}
+        ch = ch_map.get(from_sock.name)
+        for inp in from_node.inputs:
+            if inp.is_linked:
+                img, _ = _trace_upstream_image_and_channel(inp, visited)
+                if img is not None:
+                    return img, ch
+
+    for inp in from_node.inputs:
+        if inp.is_linked:
+            img, ch = _trace_upstream_image_and_channel(inp, visited)
+            if img is not None:
+                return img, ch
+
+    return None, None
+
+
+def _image_to_numpy_rgba(img: bpy.types.Image, max_dim: int = 512) -> np.ndarray | None:
+    w, h = img.size[0], img.size[1]
+    if w <= 0 or h <= 0:
+        return None
+    arr = np.empty(w * h * 4, dtype=np.float32)
+    img.pixels.foreach_get(arr)
+    arr = arr.reshape((h, w, 4))
+    stride_y = max(1, h // max_dim)
+    stride_x = max(1, w // max_dim)
+    return arr[::stride_y, ::stride_x, :]
+
+
+def inspect_pbr_materials_and_baked_ao(
+    mesh_objs: list[bpy.types.Object],
+    bm_welded: bmesh.types.BMesh,
+    diag_m: float,
+) -> tuple[list[PbrSlotMetric], float]:
+    """Inspect Principled BSDF textures and measure concavity-to-dark-albedo mud correlation."""
+    seen_mats: dict[str, bpy.types.Material] = {}
+    first_base_img: bpy.types.Image | None = None
+
+    for obj in mesh_objs:
+        for slot in obj.material_slots:
+            if slot.material and slot.material.name not in seen_mats:
+                seen_mats[slot.material.name] = slot.material
+
+    slot_metrics: list[PbrSlotMetric] = []
+    for mat_name, mat in seen_mats.items():
+        m = PbrSlotMetric(material_name=mat_name)
+        nt = mat.node_tree
+        bsdf = next((n for n in nt.nodes if n.type == "BSDF_PRINCIPLED"), None) if nt else None
+        if bsdf:
+            base_img, _ = _trace_upstream_image_and_channel(bsdf.inputs.get("Base Color"))
+            rough_img, rough_ch = _trace_upstream_image_and_channel(bsdf.inputs.get("Roughness"))
+            metal_img, _ = _trace_upstream_image_and_channel(bsdf.inputs.get("Metallic"))
+            norm_img, _ = _trace_upstream_image_and_channel(bsdf.inputs.get("Normal"))
+
+            if base_img is not None:
+                m.has_base_color_tex = True
+                if first_base_img is None:
+                    first_base_img = base_img
+                rgba = _image_to_numpy_rgba(base_img)
+                if rgba is not None:
+                    mask = rgba[:, :, 3] > 0.05
+                    rgb = rgba[mask, :3] if np.any(mask) else rgba[:, :, :3].reshape(-1, 3)
+                    # Blender `img.pixels` for sRGB textures returns scene-linear floats in 5.x
+                    lum = 0.2126 * rgb[:, 0] + 0.7152 * rgb[:, 1] + 0.0722 * rgb[:, 2]
+                    m.base_color_mean_lum = round(float(np.mean(lum)), 4)
+                    m.dark_albedo_ratio = round(float(np.mean(lum < 0.025)), 4)
+                    m.bright_hotspot_ratio = round(float(np.mean(lum > 0.92)), 4)
+            else:
+                bc = bsdf.inputs["Base Color"].default_value
+                m.base_color_mean_lum = round(0.2126 * bc[0] + 0.7152 * bc[1] + 0.0722 * bc[2], 4)
+
+            if rough_img is not None:
+                m.has_roughness_tex = True
+                rgba = _image_to_numpy_rgba(rough_img)
+                if rgba is not None:
+                    ch_idx = rough_ch if rough_ch is not None else 1 if rough_img == metal_img else 0
+                    r_vals = rgba[:, :, ch_idx]
+                    m.roughness_mean = round(float(np.mean(r_vals)), 4)
+                    m.roughness_std = round(float(np.std(r_vals)), 4)
+            else:
+                m.roughness_mean = round(float(bsdf.inputs["Roughness"].default_value), 4)
+                m.roughness_std = 0.0
+
+            m.has_metallic_tex = metal_img is not None
+
+            if norm_img is not None:
+                m.has_normal_tex = True
+                m.normal_colorspace = norm_img.colorspace_settings.name
+                rgba = _image_to_numpy_rgba(norm_img)
+                if rgba is not None:
+                    nx = rgba[:, :, 0] * 2.0 - 1.0
+                    ny = rgba[:, :, 1] * 2.0 - 1.0
+                    m.normal_xy_std = round(float(0.5 * (np.std(nx) + np.std(ny))), 4)
+                    m.normal_green_mean_bias = round(float(np.mean(ny)), 4)
+
+        slot_metrics.append(m)
+
+    # Baked-AO shadow mud correlation on UV-mapped vertices
+    mud_corr = 0.0
+    if first_base_img is not None and len(bm_welded.faces) > 0:
+        mud_corr = _estimate_baked_ao_albedo_correlation(mesh_objs, first_base_img, bm_welded, diag_m)
+
+    return slot_metrics, round(mud_corr, 4)
+
+
+def _estimate_baked_ao_albedo_correlation(
+    mesh_objs: list[bpy.types.Object],
+    base_img: bpy.types.Image,
+    bm_welded: bmesh.types.BMesh,
+    diag_m: float,
+) -> float:
+    """
+    Cast short hemisphere AO rays from sampled UV-mapped surface points; positive correlation
+    between geometric occlusion and dark BaseColor proves baked shadow 'mud' in albedo.
+    """
+    w, h = base_img.size[0], base_img.size[1]
+    if w <= 0 or h <= 0:
+        return 0.0
+
+    raw = np.empty(w * h * 4, dtype=np.float32)
+    base_img.pixels.foreach_get(raw)
+    img_arr = raw.reshape((h, w, 4))
+
+    bvh = BVHTree.FromBMesh(bm_welded, epsilon=1e-5)
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+
+    # Golden-spiral hemisphere directions in local tangent frame
+    hemi_dirs_local: list[Vector] = []
+    n_rays = 10
+    for i in range(n_rays):
+        z = (i + 0.5) / n_rays
+        r = math.sqrt(max(0.0, 1.0 - z * z))
+        phi = i * 2.39996323
+        hemi_dirs_local.append(Vector((r * math.cos(phi), r * math.sin(phi), z)))
+
+    occlusions: list[float] = []
+    darknesses: list[float] = []
+    ray_dist = max(diag_m * 0.18, 0.05)
+    eps_offset = max(diag_m * 0.0025, 0.0008)
+
+    for obj in mesh_objs:
+        eval_obj = obj.evaluated_get(depsgraph)
+        me = eval_obj.to_mesh()
+        if not me or not me.uv_layers.active:
+            if me:
+                eval_obj.to_mesh_clear()
+            continue
+
+        me.calc_loop_triangles()
+        uv_data = me.uv_layers.active.data
+        mw = eval_obj.matrix_world
+        mw_norm = mw.to_3x3().inverted_safe().transposed()
+        tris = me.loop_triangles
+        step = max(1, len(tris) // 350)
+
+        for t_idx in range(0, len(tris), step):
+            tri = tris[t_idx]
+            v0 = mw @ me.vertices[tri.vertices[0]].co
+            v1 = mw @ me.vertices[tri.vertices[1]].co
+            v2 = mw @ me.vertices[tri.vertices[2]].co
+            center = (v0 + v1 + v2) / 3.0
+            n_world = (mw_norm @ tri.normal).normalized()
+            if n_world.length_squared < 0.5:
+                continue
+
+            uv0 = uv_data[tri.loops[0]].uv
+            uv1 = uv_data[tri.loops[1]].uv
+            uv2 = uv_data[tri.loops[2]].uv
+            uv_c = (uv0 + uv1 + uv2) / 3.0
+            px = int((uv_c.x % 1.0) * (w - 1))
+            py = int((uv_c.y % 1.0) * (h - 1))
+            rgb = img_arr[py, px, :3]
+            lum = float(0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2])
+
+            # Build orthonormal tangent frame around n_world
+            up_ref = Vector((0.0, 0.0, 1.0)) if abs(n_world.z) < 0.9 else Vector((1.0, 0.0, 0.0))
+            t_axis = up_ref.cross(n_world).normalized()
+            b_axis = n_world.cross(t_axis).normalized()
+            origin = center + n_world * eps_offset
+
+            hits = 0
+            for ld in hemi_dirs_local:
+                w_dir = (t_axis * ld.x + b_axis * ld.y + n_world * ld.z).normalized()
+                hit_loc, _, _, _ = bvh.ray_cast(origin, w_dir, ray_dist)
+                if hit_loc is not None:
+                    hits += 1
+
+            occlusions.append(hits / n_rays)
+            darknesses.append(1.0 - min(1.0, lum))
+
+        eval_obj.to_mesh_clear()
+
+    if len(occlusions) < 24:
+        return 0.0
+    occ_arr = np.array(occlusions, dtype=np.float32)
+    drk_arr = np.array(darknesses, dtype=np.float32)
+    if float(np.std(occ_arr)) < 0.04 or float(np.std(drk_arr)) < 0.02:
+        return 0.0
+    corr = float(np.corrcoef(occ_arr, drk_arr)[0, 1])
+    return corr if not math.isnan(corr) else 0.0
+
+
+# ---------------------------------------------------------------------------
+# 3-Row x 4-Angle Diagnostic AOV Contact Sheet Renderer (Clay / Normal / PBR)
+# ---------------------------------------------------------------------------
+def _create_clay_material() -> bpy.types.Material:
+    mat = bpy.data.materials.new("_QA_RawClay")
+    nt = mat.node_tree
+    nt.nodes.clear()
+    out = nt.nodes.new("ShaderNodeOutputMaterial")
+    bsdf = nt.nodes.new("ShaderNodeBsdfPrincipled")
+    bsdf.inputs["Base Color"].default_value = (0.36, 0.37, 0.39, 1.0)
+    bsdf.inputs["Roughness"].default_value = 0.42
+    bsdf.inputs["Metallic"].default_value = 0.0
+    if "Specular IOR Level" in bsdf.inputs:
+        bsdf.inputs["Specular IOR Level"].default_value = 0.55
+    nt.links.new(bsdf.outputs["BSDF"], out.inputs["Surface"])
+    return mat
+
+
+def _build_world_normal_override_material(src_mat: bpy.types.Material | None) -> bpy.types.Material:
+    """Emit encoded World Shading Normal (0.5 * N + 0.5) including src_mat's wired Normal Map!"""
+    mat = bpy.data.materials.new("_QA_ShadingNormal")
+    nt = mat.node_tree
+    nt.nodes.clear()
+    out = nt.nodes.new("ShaderNodeOutputMaterial")
+    emis = nt.nodes.new("ShaderNodeEmission")
+    emis.inputs["Strength"].default_value = 1.0
+    vec_mul_add = nt.nodes.new("ShaderNodeVectorMath")
+    vec_mul_add.operation = "MULTIPLY_ADD"
+    vec_mul_add.inputs[1].default_value = (0.5, 0.5, 0.5)
+    vec_mul_add.inputs[2].default_value = (0.5, 0.5, 0.5)
+
+    # Check if src_mat has a normal map image wired
+    norm_img = None
+    if src_mat and src_mat.node_tree:
+        bsdf = next((n for n in src_mat.node_tree.nodes if n.type == "BSDF_PRINCIPLED"), None)
+        if bsdf:
+            norm_img, _ = _trace_upstream_image_and_channel(bsdf.inputs.get("Normal"))
+
+    if norm_img is not None:
+        tex_node = nt.nodes.new("ShaderNodeTexImage")
+        tex_node.image = norm_img
+        nmap_node = nt.nodes.new("ShaderNodeNormalMap")
+        nt.links.new(tex_node.outputs["Color"], nmap_node.inputs["Color"])
+        nt.links.new(nmap_node.outputs["Normal"], vec_mul_add.inputs[0])
+    else:
+        geom = nt.nodes.new("ShaderNodeNewGeometry")
+        nt.links.new(geom.outputs["Normal"], vec_mul_add.inputs[0])
+
+    nt.links.new(vec_mul_add.outputs["Vector"], emis.inputs["Color"])
+    nt.links.new(emis.outputs["Emission"], out.inputs["Surface"])
+    return mat
+
+
+def _configure_render_engine(scene: bpy.types.Scene, tile_w: int, tile_h: int, samples: int) -> None:
+    addon_utils.enable("cycles", default_set=False)
+    scene.render.engine = "CYCLES"
+    try:
+        cprefs = bpy.context.preferences.addons["cycles"].preferences
+        cprefs.get_devices()
+        optix_ok = False
+        cprefs.compute_device_type = "OPTIX"
+        cprefs.get_devices()
+        for dev in cprefs.devices:
+            dev.use = dev.type == "OPTIX"
+            if dev.use:
+                optix_ok = True
+        if not optix_ok:
+            cprefs.compute_device_type = "CUDA"
+            cprefs.get_devices()
+            for dev in cprefs.devices:
+                dev.use = dev.type in ("CUDA", "OPTIX")
+                if dev.use:
+                    optix_ok = True
+        scene.cycles.device = "GPU" if optix_ok else "CPU"
+    except Exception:
+        scene.cycles.device = "CPU"
+
+    scene.cycles.samples = samples
+    scene.cycles.use_denoising = False
+    scene.render.resolution_x = tile_w
+    scene.render.resolution_y = tile_h
+    scene.render.resolution_percentage = 100
+    scene.render.film_transparent = True
+    scene.render.image_settings.file_format = "PNG"
+    scene.render.image_settings.color_mode = "RGBA"
+    scene.view_settings.view_transform = "Standard"
+    scene.view_settings.look = "None"
+
+
+def render_aov_contact_sheet(
+    mesh_objs: list[bpy.types.Object],
+    bmin: Vector,
+    bmax: Vector,
+    out_dir: Path,
+    report: MeshQAReport,
+    front_axis: str = "-Y",
+    tile_w: int = 480,
+    tile_h: int = 560,
+    samples: int = 20,
+) -> Path:
+    scene = bpy.context.scene
+    _configure_render_engine(scene, tile_w, tile_h, samples)
+
+    # Remove existing lights/cameras from imported file so studio lighting is 100% deterministic
+    for obj in list(scene.objects):
+        if obj.type in ("LIGHT", "CAMERA"):
+            bpy.data.objects.remove(obj, do_unlink=True)
+
+    # World neutral soft ambient
+    world = bpy.data.worlds.new("_QA_StudioWorld")
+    scene.world = world
+    w_nt = world.node_tree
+    bg_node = w_nt.nodes.get("Background")
+    if bg_node:
+        bg_node.inputs["Color"].default_value = (0.14, 0.15, 0.17, 1.0)
+        bg_node.inputs["Strength"].default_value = 0.75
+
+    center = 0.5 * (bmin + bmax)
+    ext = bmax - bmin
+    radius = max(0.5 * ext.length, 0.15)
+
+    # Camera setup (36 deg horizontal/vertical framing with clean margin)
+    cam_data = bpy.data.cameras.new("_QA_Cam")
+    cam_data.lens = 55.0
+    cam_data.clip_start = max(0.005, radius * 0.01)
+    cam_data.clip_end = max(100.0, radius * 25.0)
+    cam_obj = bpy.data.objects.new("_QA_Cam", cam_data)
+    scene.collection.objects.link(cam_obj)
+    scene.camera = cam_obj
+
+    fov = cam_data.angle
+    cam_dist = (radius * 1.18) / max(math.sin(fov * 0.5), 0.15)
+
+    # 3-point studio area lights parented to a rig empty that orbits with the camera
+    rig_empty = bpy.data.objects.new("_QA_LightRig", None)
+    rig_empty.location = center
+    scene.collection.objects.link(rig_empty)
+
+    def _add_area_light(name: str, offset: Vector, energy_scale: float, size_scale: float, color: tuple[float, float, float]) -> bpy.types.Object:
+        ld = bpy.data.lights.new(name, type="AREA")
+        ld.energy = energy_scale * (cam_dist * cam_dist)
+        ld.size = radius * size_scale
+        ld.color = color
+        lo = bpy.data.objects.new(name, ld)
+        lo.parent = rig_empty
+        lo.location = offset
+        # Aim light toward origin of rig_empty (center of object)
+        direction = (-offset).normalized()
+        lo.rotation_euler = direction.to_track_quat("-Z", "Y").to_euler()
+        scene.collection.objects.link(lo)
+        return lo
+
+    lights = [
+        _add_area_light("_QA_Key", Vector((cam_dist * 0.75, -cam_dist * 0.95, cam_dist * 0.65)), 5.2, 1.15, (1.0, 0.98, 0.95)),
+        _add_area_light("_QA_Fill", Vector((-cam_dist * 0.95, -cam_dist * 0.80, cam_dist * 0.20)), 2.4, 1.5, (0.91, 0.95, 1.0)),
+        _add_area_light("_QA_Rim", Vector((-cam_dist * 0.35, cam_dist * 0.95, cam_dist * 0.60)), 3.2, 1.0, (0.94, 0.97, 1.0)),
+    ]
+
+    base_yaw_map = {"-Y": 0.0, "+Y": 180.0, "+X": 90.0, "-X": -90.0}
+    base_yaw_deg = base_yaw_map.get(front_axis.upper(), 0.0)
+    angles_spec = [
+        ("FRONT 0", 0.0, 6.0),
+        ("OBLIQUE 35", 35.0, 10.0),
+        ("LEFT 90", -90.0, 6.0),
+        ("BACK 180", 180.0, 6.0),
+    ]
+
+    # Save original material slots per mesh object
+    orig_mats: dict[str, list[bpy.types.Material | None]] = {}
+    normal_mats: dict[str, list[bpy.types.Material]] = {}
+    clay_mat = _create_clay_material()
+
+    for obj in mesh_objs:
+        slots = [s.material for s in obj.material_slots]
+        orig_mats[obj.name] = slots
+        if len(slots) == 0:
+            obj.data.materials.append(None)
+            orig_mats[obj.name] = [None]
+        normal_mats[obj.name] = [_build_world_normal_override_material(m) for m in orig_mats[obj.name]]
+
+    tmp_dir = out_dir / "_tiles_tmp"
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+
+    rows_spec = [
+        ("clay", "ROW 1: RAW CLAY (PURE GEOMETRY - NO ALBEDO OR NORMAL CAMOUFLAGE)"),
+        ("normal", "ROW 2: SHADING NORMALS (WORLD + TANGENT NORMAL MAPS)"),
+        ("pbr", "ROW 3: LIT PBR BEAUTY (3-POINT STUDIO SOFTBOX)"),
+    ]
+
+    # Render 12 tiles (top-down sRGB float32 arrays)
+    tile_grid: list[list[np.ndarray]] = []
+    for row_key, _ in rows_spec:
+        # Assign material pass
+        for obj in mesh_objs:
+            for idx in range(len(obj.material_slots)):
+                if row_key == "clay":
+                    obj.material_slots[idx].material = clay_mat
+                elif row_key == "normal":
+                    obj.material_slots[idx].material = normal_mats[obj.name][idx]
+                else:
+                    obj.material_slots[idx].material = orig_mats[obj.name][idx]
+
+        # Disable scene lights & world bounce on pure emission normal pass
+        is_normal_pass = row_key == "normal"
+        for lo in lights:
+            lo.hide_render = is_normal_pass
+        if bg_node:
+            bg_node.inputs["Strength"].default_value = 0.0 if is_normal_pass else 0.75
+
+        row_tiles: list[np.ndarray] = []
+        for col_idx, (angle_label, rel_yaw_deg, elev_deg) in enumerate(angles_spec):
+            yaw_rad = math.radians(base_yaw_deg + rel_yaw_deg)
+            elev_rad = math.radians(elev_deg)
+            # Default yaw=0 places camera along -Y looking +Y toward center
+            horiz = cam_dist * math.cos(elev_rad)
+            cam_offset = Vector((
+                horiz * math.sin(yaw_rad),
+                -horiz * math.cos(yaw_rad),
+                cam_dist * math.sin(elev_rad),
+            ))
+            cam_obj.location = center + cam_offset
+            look_dir = (center - cam_obj.location).normalized()
+            cam_obj.rotation_euler = look_dir.to_track_quat("-Z", "Y").to_euler()
+            rig_empty.rotation_euler = (0.0, 0.0, yaw_rad)
+
+            tile_path = tmp_dir / f"{row_key}_{col_idx}.png"
+            scene.render.filepath = str(tile_path)
+            bpy.ops.render.render(write_still=True)
+
+            loaded = bpy.data.images.load(str(tile_path), check_existing=False)
+            raw = np.empty(tile_w * tile_h * 4, dtype=np.float32)
+            loaded.pixels.foreach_get(raw)
+            bpy.data.images.remove(loaded)
+
+            # Blender image pixels are bottom-up linear; flip to top-down and composite over dark cyclorama
+            rgba = raw.reshape((tile_h, tile_w, 4))[::-1, :, :].copy()
+            # Convert linear RGB -> sRGB for clean visual display
+            rgb_lin = np.clip(rgba[:, :, :3], 0.0, 1.0)
+            rgb_srgb = np.where(
+                rgb_lin <= 0.0031308,
+                rgb_lin * 12.92,
+                1.055 * np.power(rgb_lin, 1.0 / 2.4) - 0.055,
+            )
+            alpha = rgba[:, :, 3:4]
+            # Subtle vertical studio backdrop gradient (sRGB 0.19 -> 0.12 so dark silhouettes stay legible)
+            grad = np.linspace(0.20, 0.13, tile_h, dtype=np.float32)[:, None, None]
+            bg_rgb = np.broadcast_to(grad, (tile_h, tile_w, 3))
+            comp_rgb = rgb_srgb * alpha + bg_rgb * (1.0 - alpha)
+            comp = np.concatenate([comp_rgb, np.ones((tile_h, tile_w, 1), dtype=np.float32)], axis=2)
+
+            # Stamp angle label in top-left corner of tile
+            _draw_text_top_down(comp, angle_label, 12, 10, (0.86, 0.90, 0.96, 1.0), scale=2)
+            row_tiles.append(comp)
+            try:
+                tile_path.unlink()
+            except OSError:
+                pass
+
+        tile_grid.append(row_tiles)
+
+    # Restore original materials
+    for obj in mesh_objs:
+        for idx, mat in enumerate(orig_mats[obj.name]):
+            if idx < len(obj.material_slots):
+                obj.material_slots[idx].material = mat
+
+    try:
+        tmp_dir.rmdir()
+    except OSError:
+        pass
+
+    # Assemble full contact sheet canvas (top banner + 3 labeled rows of 4 tiles)
+    banner_h = 64
+    row_hdr_h = 28
+    total_w = tile_w * 4
+    total_h = banner_h + 3 * (row_hdr_h + tile_h)
+    sheet = np.zeros((total_h, total_w, 4), dtype=np.float32)
+    sheet[:, :, :3] = 0.07
+    sheet[:, :, 3] = 1.0
+
+    status_color = (
+        (0.22, 0.88, 0.42, 1.0)
+        if report.status == "PASS"
+        else (0.96, 0.76, 0.20, 1.0)
+        if report.status == "WARN"
+        else (0.96, 0.28, 0.28, 1.0)
+    )
+    headline = (
+        f"GATE 1 MESH QA: {report.status} | MODE: {report.resolved_mode} | "
+        f"TRIS: {report.triangle_count} | SIZE: {report.size_xyz_m[0]:.2f}X {report.size_xyz_m[1]:.2f}Y {report.size_xyz_m[2]:.2f}Z M"
+    )
+    subline = (
+        f"ISLANDS: {report.welded_island_count} (TRASH {report.floating_trash_island_count}) | "
+        f"SOLE Z: {report.sole_z_offset_mm:+.1f}MM | MUD CORR: {report.baked_ao_mud_correlation:+.2f} | "
+        f"FLAGS: {len(report.flags)} WARN: {len(report.warnings)}"
+    )
+    _draw_text_top_down(sheet, headline, 16, 12, status_color, scale=2)
+    _draw_text_top_down(sheet, subline, 16, 36, (0.82, 0.85, 0.90, 1.0), scale=2)
+
+    y_cursor = banner_h
+    for r_idx, (_, row_title) in enumerate(rows_spec):
+        sheet[y_cursor : y_cursor + row_hdr_h, :, :3] = 0.11
+        _draw_text_top_down(sheet, row_title, 16, y_cursor + 7, (0.92, 0.94, 0.98, 1.0), scale=2)
+        y_cursor += row_hdr_h
+        row_strip = np.concatenate(tile_grid[r_idx], axis=1)
+        sheet[y_cursor : y_cursor + tile_h, :, :] = row_strip
+        # Subtle 1px column dividers
+        for c_idx in range(1, 4):
+            sheet[y_cursor : y_cursor + tile_h, c_idx * tile_w : c_idx * tile_w + 1, :3] = 0.20
+        y_cursor += tile_h
+
+    # Save sRGB top-down canvas cleanly through a byte-backed (float_buffer=False) sRGB Blender Image
+    out_png = out_dir / "qa_mesh_aov_strip.png"
+    srgb_bot_up = np.clip(sheet[::-1, :, :], 0.0, 1.0).astype(np.float32)
+
+    out_img = bpy.data.images.new("_QA_SheetOut", width=total_w, height=total_h, alpha=True, float_buffer=False)
+    out_img.colorspace_settings.name = "sRGB"
+    out_img.filepath_raw = str(out_png)
+    out_img.file_format = "PNG"
+    # Blender byte images store sRGB floats [0..1] directly in `pixels` without linear->sRGB double conversion
+    out_img.pixels.foreach_set(srgb_bot_up.ravel())
+    out_img.save()
+    bpy.data.images.remove(out_img)
+    return out_png
+
+
+# ---------------------------------------------------------------------------
+# Rule Evaluation & Main Entry Point
+# ---------------------------------------------------------------------------
+def evaluate_qa_rules(report: MeshQAReport) -> None:
+    sx, sy, sz = report.size_xyz_m
+    flags = report.flags
+    warns = report.warnings
+
+    if report.triangle_count == 0:
+        flags.append("EMPTY_MESH_ZERO_TRIANGLES")
+        report.status = "FAIL"
+        return
+
+    # Sole-to-Z=0 ground snap check
+    if abs(report.sole_z_offset_mm) > 25.0:
+        flags.append(f"SOLE_OFF_GROUND_Z ({report.sole_z_offset_mm:+.1f} mm; snap min Z to 0)")
+    elif abs(report.sole_z_offset_mm) > 5.0:
+        warns.append(f"SOLE_SLIGHT_Z_OFFSET ({report.sole_z_offset_mm:+.1f} mm)")
+
+    # Floating disconnected trash islands
+    if report.floating_trash_island_count > 0:
+        flags.append(f"FLOATING_TRASH_ISLANDS ({report.floating_trash_island_count} stray micro-islands)")
+
+    # Inside-out inverted normals or heavy non-manifold geometry
+    if report.radial_outward_normal_score < 0.62:
+        flags.append(f"INVERTED_OR_INSIDE_OUT_NORMALS (outward score {report.radial_outward_normal_score:.2f})")
+    if report.non_manifold_edge_ratio > 0.03:
+        warns.append(f"HIGH_NON_MANIFOLD_EDGES ({report.non_manifold_edge_ratio * 100:.1f}%)")
+
+    # UV unwrap check
+    if report.uv_layer_count == 0:
+        warns.append("MISSING_UV_MAP (0 UV layers)")
+
+    # Mode-specific topology checks
+    if report.resolved_mode == "biped":
+        if sz < 1.15 or sz > 2.75:
+            flags.append(f"BIPED_METRIC_SCALE_OUT_OF_RANGE (height {sz:.2f} m; expected ~1.5-2.2 m)")
+        if report.width_to_depth_ratio < 1.30:
+            flags.append(
+                f"BIPED_NOT_FACING_Y_OR_NOT_APOSE (size_X/size_Y = {report.width_to_depth_ratio:.2f} < 1.30; check 90-deg sideways rotation)"
+            )
+        if report.bilateral_x_symmetry_ratio < 0.72:
+            warns.append(f"BIPED_X_ASYMMETRY (symmetry ratio {report.bilateral_x_symmetry_ratio:.2f})")
+
+        # Webbed-thigh & fused-arm cross-section loop audit
+        loop_by_label = {s.label: s.loop_count for s in report.slice_loops}
+        ankles = loop_by_label.get("ankles_10pct", 0)
+        knees = loop_by_label.get("knees_28pct", 0)
+        thighs = loop_by_label.get("upper_thighs_44pct", 0)
+        chest = loop_by_label.get("chest_arms_73pct", 0)
+
+        # If ankles & knees have >= 2 separate legs (not a floor-length robe), upper thighs at 44% must also stay >= 2 loops
+        if ankles >= 2 and knees >= 2 and thighs == 1:
+            flags.append("WEBBED_UPPER_THIGHS_AT_44PCT_Z (2 leg loops merge into 1 bridged loop below pelvis)")
+        elif ankles == 1 and knees == 1 and thighs == 1:
+            warns.append("SINGLE_LOWER_BODY_ENVELOPE (robe/skirt detected or fully fused legs — verify on Clay Row 1)")
+
+        # At 73% height in A-pose, torso + left arm + right arm should yield >= 3 loops unless wearing a cape/poncho
+        if chest == 1 and report.width_to_depth_ratio >= 1.45:
+            flags.append("WEBBED_ARMPITS_OR_FUSED_SLEEVES_AT_73PCT_Z (single merged torso+arm cross-section loop)")
+
+    elif report.resolved_mode == "hard_surface":
+        if report.unbeveled_sharp_edge_ratio > 0.30:
+            warns.append(
+                f"UNBEVELED_RAZOR_90DEG_EDGES ({report.unbeveled_sharp_edge_ratio * 100:.1f}% sharp edges lack bevel chamfer catchlights)"
+            )
+
+    # PBR De-Muddying & Convention Checks
+    if report.baked_ao_mud_correlation >= 0.42:
+        flags.append(
+            f"BAKED_SHADOW_MUD_IN_BASECOLOR (AO-to-dark-albedo correlation {report.baked_ao_mud_correlation:.2f}; delight albedo)"
+        )
+    elif report.baked_ao_mud_correlation >= 0.28:
+        warns.append(f"MODERATE_BAKED_AO_SHADING_IN_BASECOLOR (corr {report.baked_ao_mud_correlation:.2f})")
+
+    for slot in report.pbr_slots:
+        if slot.has_base_color_tex:
+            if slot.dark_albedo_ratio > 0.18:
+                warns.append(f"SLOT_{slot.material_name}_HEAVY_BLACK_TEXELS ({slot.dark_albedo_ratio * 100:.1f}% < 0.025 linear)")
+            if slot.base_color_mean_lum > 0.82:
+                warns.append(f"SLOT_{slot.material_name}_ALBEDO_TOO_BRIGHT_FOR_LUMEN (mean {slot.base_color_mean_lum:.2f} > 0.82)")
+        if slot.has_roughness_tex and slot.roughness_std < 0.025:
+            warns.append(f"SLOT_{slot.material_name}_FLAT_DUMMY_ROUGHNESS (std {slot.roughness_std:.4f}; polish in TextureCraft)")
+        elif not slot.has_roughness_tex and slot.has_base_color_tex:
+            warns.append(f"SLOT_{slot.material_name}_MISSING_ROUGHNESS_TEXTURE")
+        if slot.has_normal_tex:
+            if slot.normal_colorspace.lower() not in ("non-color", "raw", "linear"):
+                flags.append(f"SLOT_{slot.material_name}_NORMAL_MAP_NOT_NON_COLOR ({slot.normal_colorspace})")
+            if slot.normal_xy_std < 0.012:
+                warns.append(f"SLOT_{slot.material_name}_BLANK_FLAT_NORMAL_MAP")
+
+    report.status = "FAIL" if flags else ("WARN" if warns else "PASS")
+
+
+def parse_cli_args() -> argparse.Namespace:
+    argv = sys.argv
+    script_args = argv[argv.index("--") + 1 :] if "--" in argv else argv[1:]
+    parser = argparse.ArgumentParser(description="Gate 1 Headless Blender 5.3 3D Mesh & PBR QA Inspector")
+    parser.add_argument("--input", required=True, help="Path to .glb, .gltf, .fbx, .obj, or .blend asset")
+    parser.add_argument(
+        "--mode",
+        choices=["auto", "biped", "prop", "hard_surface"],
+        default="auto",
+        help="Asset inspection profile (default: auto)",
+    )
+    parser.add_argument("--out-dir", default="", help="Output directory for JSON report and AOV contact sheet")
+    parser.add_argument("--front-axis", default="-Y", choices=["-Y", "+Y", "+X", "-X"], help="Expected front forward axis in Blender")
+    parser.add_argument("--samples", type=int, default=20, help="Cycles OptiX samples per AOV tile (default: 20)")
+    parser.add_argument("--no-render", action="store_true", help="Skip 3-row AOV contact sheet render (JSON metrics only)")
+    parser.add_argument("--strict", action="store_true", help="Exit with code 1 when status == FAIL")
+    return parser.parse_args(script_args)
+
+
+def main() -> int:
+    args = parse_cli_args()
+    input_path = Path(args.input).resolve()
+    if not input_path.is_file():
+        sys.stderr.write(f"ERROR: Input asset does not exist: {input_path}\n")
+        return 2
+
+    out_dir = Path(args.out_dir).resolve() if args.out_dir else (Path.cwd() / "output" / f"qa_{input_path.stem}").resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    clear_scene()
+    import_asset(input_path)
+
+    mesh_objs = [o for o in bpy.context.scene.objects if o.type == "MESH" and not o.hide_get()]
+    arm_objs = [o for o in bpy.context.scene.objects if o.type == "ARMATURE"]
+    bone_count = sum(len(a.data.bones) for a in arm_objs)
+
+    bm_raw, max_uvs = build_combined_world_bmesh(mesh_objs)
+    v_count = len(bm_raw.verts)
+    t_count = len(bm_raw.faces)
+
+    if v_count > 0:
+        coords = np.array([[v.co.x, v.co.y, v.co.z] for v in bm_raw.verts], dtype=np.float64)
+        bmin_arr = coords.min(axis=0)
+        bmax_arr = coords.max(axis=0)
+        neg_x_span = abs(min(0.0, float(bmin_arr[0])))
+        pos_x_span = abs(max(0.0, float(bmax_arr[0])))
+        sym_x = min(neg_x_span, pos_x_span) / max(neg_x_span, pos_x_span, 1e-6)
+    else:
+        bmin_arr = np.zeros(3)
+        bmax_arr = np.zeros(3)
+        sym_x = 1.0
+
+    bmin = Vector(bmin_arr.tolist())
+    bmax = Vector(bmax_arr.tolist())
+    size_vec = bmax - bmin
+    diag_m = max(size_vec.length, 1e-4)
+
+    resolved_mode = args.mode
+    if resolved_mode == "auto":
+        is_humanoid_proportions = (
+            size_vec.z >= 1.25
+            and size_vec.z <= 2.60
+            and size_vec.z > max(size_vec.x, size_vec.y) * 1.15
+            and size_vec.x > size_vec.y * 1.15
+        )
+        resolved_mode = "biped" if (bone_count >= 15 or is_humanoid_proportions) else "prop"
+
+    topo = compute_welded_islands_and_topology(bm_raw, diag_m)
+    bm_welded = topo.pop("bm_welded")
+
+    min_perim = max(0.035, min(size_vec.x, size_vec.y) * 0.08)
+    slices = compute_z_slice_loops(bm_welded, float(bmin.z), float(bmax.z), min_perim) if t_count > 0 else []
+    pbr_slots, mud_corr = inspect_pbr_materials_and_baked_ao(mesh_objs, bm_welded, diag_m)
+
+    center_xy_mm = math.hypot(0.5 * (bmin.x + bmax.x), 0.5 * (bmin.y + bmax.y)) * 1000.0
+    w_to_d = float(size_vec.x) / max(float(size_vec.y), 1e-5)
+
+    report = MeshQAReport(
+        status="PASS",
+        input_path=str(input_path),
+        resolved_mode=resolved_mode,
+        mesh_object_count=len(mesh_objs),
+        has_armature=len(arm_objs) > 0,
+        bone_count=bone_count,
+        vertex_count=v_count,
+        triangle_count=t_count,
+        uv_layer_count=max_uvs,
+        material_slot_count=len(pbr_slots),
+        bounds_min_m=[round(float(x), 4) for x in bmin],
+        bounds_max_m=[round(float(x), 4) for x in bmax],
+        size_xyz_m=[round(float(x), 4) for x in size_vec],
+        sole_z_offset_mm=round(float(bmin.z) * 1000.0, 2),
+        center_xy_offset_mm=round(center_xy_mm, 2),
+        width_to_depth_ratio=round(w_to_d, 4),
+        bilateral_x_symmetry_ratio=round(sym_x, 4),
+        slice_loops=slices,
+        pbr_slots=pbr_slots,
+        baked_ao_mud_correlation=mud_corr,
+        **topo,
+    )
+
+    evaluate_qa_rules(report)
+
+    bm_raw.free()
+    bm_welded.free()
+
+    if not args.no_render and len(mesh_objs) > 0 and t_count > 0:
+        sheet_path = render_aov_contact_sheet(
+            mesh_objs=mesh_objs,
+            bmin=bmin,
+            bmax=bmax,
+            out_dir=out_dir,
+            report=report,
+            front_axis=args.front_axis,
+            samples=max(4, args.samples),
+        )
+        report.aov_contact_sheet_path = str(sheet_path)
+
+    json_path = out_dir / "mesh_qa_report.json"
+    json_text = json.dumps(asdict(report), indent=2)
+    json_path.write_text(json_text, encoding="utf-8")
+
+    print("\n=== GATE 1 MESH QA REPORT ===")
+    print(json_text)
+    print(f"=== SAVED: {json_path} ===")
+    if report.aov_contact_sheet_path:
+        print(f"=== AOV SHEET: {report.aov_contact_sheet_path} ===")
+
+    if args.strict and report.status == "FAIL":
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

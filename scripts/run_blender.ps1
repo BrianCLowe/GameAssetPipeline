@@ -23,7 +23,13 @@ if (-not $blenderExe) {
 
 $resolvedScript = (Resolve-Path $ScriptPath).Path
 $outputDir = Join-Path $PSScriptRoot "Output"
-New-Item -ItemType Directory -Force -Path $outputDir | Out-Null
+try {
+    New-Item -ItemType Directory -Force -Path $outputDir -ErrorAction Stop | Out-Null
+}
+catch {
+    $outputDir = Join-Path ([System.IO.Path]::GetTempPath()) "GameAssetPipeline_BlenderOutput"
+    New-Item -ItemType Directory -Force -Path $outputDir | Out-Null
+}
 $env:OPTIX_CACHE_PATH = $outputDir
 
 $argsList = @("--background", "--factory-startup", "--python", $resolvedScript)

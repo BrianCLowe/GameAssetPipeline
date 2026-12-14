@@ -1,8 +1,9 @@
 ---
 name: ue-3d-asset-pipeline
 description: >-
-  End-to-end 3D game asset generation, PBR de-muddying, Blender 5.3 OptiX polish,
-  turntable QA, and Unreal Engine 5.9 headless import pipeline. Supports fal.ai hero
+  End-to-end 3D game asset generation, deterministic Blender 5.3 topology & PBR
+  de-muddying metrology (Gate 1), OptiX polish, and Unreal Engine 5.9 headless
+  import + D3D12 GPU G-Buffer/motion verification (Gate 2). Supports fal.ai hero
   models (Tripo H3.1 MV, Hunyuan 3D v3.6 MV) and local RTX 4090 ComfyUI Native 3D
   (Pixal3D bf16). Use when generating hero props, characters, creatures, or stylized
   3D game assets and preparing them for Unreal Engine.
@@ -53,11 +54,16 @@ python scripts\run_fal_3d.py --image front.jpg --left left.jpg --back back.jpg -
 - **RemeshMesh:** `resolution=1280`, `band=1.0`, `fill=40`, `smooth_iters=3`, `qef=False`, `project_back=0.0`.
 - **Textures:** Bake `4096²` PBR + Normal from the raw `1536³` decode before decimation.
 
-## 3. Blender 5.3 OptiX Polish & Turntable QA
+## 3. Blender 5.3 OptiX Polish & Gate 1 Deterministic Mesh/PBR QA
 
-- Launch via `scripts/run_blender.ps1` (routes `OPTIX_CACHE_PATH` out of repo roots).
+- Launch batch Blender jobs via `scripts/run_blender.ps1` (routes `OPTIX_CACHE_PATH` out of repo roots). When doing iterative modular kitbashing or hard-surface `bpy` assembly, pair a persistent live **`blender-mcp`** daemon (for `<50 ms` warm edits without cold restarts) with ComfyUI height/displacement stamps + `TextureCraft` smart-materials — never rely on raw `bpy` primitive-stacking alone for organic hero detail.
 - **Standard UE Prep:** Auto-level upright, snap sole cleanly to `Z = 0`, verify metric scale (`1.0 m = 100 UU`), verify yaw orientation (`+X` or `+Y` forward per game convention), remove stray floating islands, decimate cleanly to `~40k–65k` tris for LOD0, validate glTF 2.0 export (strict 3-texture PBR: BaseColor, ORM, Normal).
-- **Mandatory Visual QA:** Render a 4-angle studio turntable (`Front / Left / Back / Gameplay Angle`) in Cycles OptiX and inspect directly before importing into Unreal Engine.
+- **Mandatory Gate 1 Exit Check (`scripts/mesh_qa_inspect.py`) — Run BEFORE Paying for Auto-Rigging or Importing into UE 5.9:**
+  ```powershell
+  python scripts\mesh_qa_inspect.py --input polished_hero.glb --mode auto --out-dir output\qa_hero --strict
+  ```
+  1. **Check `mesh_qa_report.json` Metrics First:** Must have `status != "FAIL"`, `floating_trash_island_count == 0`, `abs(sole_z_offset_mm) <= 5.0`, `baked_ao_mud_correlation < 0.42`, non-zero roughness variation (`roughness_std >= 0.025`, otherwise bake AO/Curvature roughness in `TextureCraft`), and on `--mode biped` clean cross-section Z-slice loops (`>= 2` leg loops through `upper_thighs_44pct` so webbed thighs never reach the auto-rigger, and `>= 3` loops at `chest_arms_73pct`).
+  2. **Two-Pass Visual Check on `qa_mesh_aov_strip.png` (`rules/visual-sanity-validation.md`):** Inspect **Row 1 (Raw Clay — no albedo or normal-map camouflage)** and **Row 2 (Shading Normals)** across all 4 angles *before* looking at **Row 3 (Lit PBR)** so projected 2D `FLUX.3` concept-art textures never hide lumpy faces, dents, fused limbs, or seam flips.
 
 ## 3.5 Auto-Rigging, UE 5.9 `IKRig` Retargeting & `AnimToTexture` VAT Crowds
 
@@ -81,6 +87,15 @@ python scripts\run_fal_3d.py --image front.jpg --left left.jpg --back back.jpg -
 - **Material Shader Compilation in Headless Python:** Use `-AllowCommandletRendering` (not `-NullRHI`) when building/saving `UMaterial` or `UMaterialInstanceConstant` assets.
 - **Color/Faction Alt Variants:** Prefer clean `UMaterialInstanceConstant` variants (e.g., Aged Pewter / Frosted Silver / Obsidian) authored from the real 4K PBR textures over crude flat tint multiplies.
 - **Packaging:** Add any new `/Game/<Project>/Art/...` or `/Game/<Project>/VFX/...` folders to `Config/DefaultGame.ini` `DirectoriesToAlwaysCook`.
+- **Mandatory Gate 2 Exit Check — UE 5.9 D3D12 GPU G-Buffer & Motion Verification (`scripts/ue_gpu_asset_qa.py`):**
+  - Never trust CPU import logs or a single static screenshot alone. After headless UE 5.9 import, material wiring, `IKRetargeter` setup, or `AnimToTexture` VAT baking, run:
+    ```powershell
+    # Static prop:
+    python scripts\ue_gpu_asset_qa.py --uproject "<Game>.uproject" --asset "/Game/Art/Props/SM_HeroProp" --out-dir output\ue_qa_prop --strict
+    # Rigged SkeletalMesh + animation motion & skinning-spike proof:
+    python scripts\ue_gpu_asset_qa.py --uproject "<Game>.uproject" --asset "/Game/Chars/SK_Guard" --anim "/Game/Anims/AS_Walk" --out-dir output\ue_qa_guard --strict
+    ```
+  - Verifies zero `WorldGridMaterial` fallback slots (catching missing UE 5.9 Substrate `MP_FRONT_MATERIAL` wiring or `MATUSAGE_Nanite` / `MATUSAGE_SkeletalMesh` / `MATUSAGE_InstancedStaticMeshes` flags), `0` enclosed interior depth pinholes / glTF UV-seam cracks (`SCS_SceneDepth`), valid Lumen-safe `SCS_BaseColor` albedo ranges, and real multi-phase GPU depth motion (`mean_depth_delta_rms_cm >= 0.20 cm`, `0` cross-limb skinning-spike explosions). Inspect `qa_ue_gpu_strip.png` with the Two-Pass Visual Sanity rule before marking the asset complete. *(UE 5.9 Python Note: on `USceneCaptureComponent2D`, `show_only_actors` is `EditInstanceOnly` and raises `"cannot be edited on templates"` — always call `cap.show_only_actor_components(actor, True)` with `PRM_USE_SHOW_ONLY_LIST`, and use `RTF_RGBA32F`/`RTF_RGBA16F` targets because `KismetRenderingLibrary::ReadRenderTargetRaw*` returns empty on single-channel `RTF_R32F`.)*
 - **Modular Characters, MetaHumans & Mesh Seams:** When assembling split `Body` + `Face` + `Outfit` characters, UE 5.6–5.9 `BlendableBody` / Fab MetaHumans, procedural bone/weight tooling, or Chaos Destructible glTF `RootProxy` props, load companion skill **`ue-modular-seams-and-metahuman`**.
 
 ## 5. ArtCraft Suite Companion Tools (Headless CLI & Stdio MCP)

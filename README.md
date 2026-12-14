@@ -13,11 +13,16 @@ GameAssetPipeline/
 │   ├── ue-modular-seams-and-metahuman/SKILL.md # UE 5.6-5.9 modular character, MetaHuman BlendableBody, outfit & glTF seam runbook
 │   └── game-sfx-pipeline/SKILL.md             # ElevenLabs v3 PCM, atomic prompts, RMS mastering & listening QA
 ├── scripts/
+│   ├── run_flux3_character.py            # Local RTX 4090 FLUX.3 Klein 2K Front & 1-page turnaround generator
+│   ├── slice_turnaround_upscale.py       # Stage 3 cyclorama turnaround slicer, 4x-UltraSharp upscaler & baseline QA
 │   ├── run_fal_3d.py                     # Paid fal.ai 3D runner (Tripo H3.1 MV, Hunyuan 3.6 MV, Rodin, Meshy)
+│   ├── mesh_qa_inspect.py                # Gate 1: Headless Blender 5.3 topology Z-slices, PBR mud QA & Clay/Normal/PBR AOV sheet
+│   ├── ue_gpu_asset_qa.py                # Gate 2: Zero-compile UE 5.9 float32 G-Buffer, pinhole, HDR & GPU motion validator
 │   ├── sfx_qa_master.py                  # Role-based active-RMS mastering, onset trim & de-harshing
 │   └── run_blender.ps1                   # Blender 5.3 OptiX launcher (keeps optix7cache.db out of repo root)
 └── rules/
-    └── ultrawide-hud-centering.md        # 32:9 Dual-4K centered 16:9 HUD/UI safe-zone rule
+    ├── ultrawide-hud-centering.md        # 32:9 Dual-4K centered 16:9 HUD/UI safe-zone rule
+    └── visual-sanity-validation.md       # Two-Pass ("What Shouldn't Be There?" Clay + Multi-Angle first) visual QA rule
 ```
 
 ## API Keys & `.env` Setup (Zero Duplication Across Projects)
@@ -61,6 +66,12 @@ Copy-Item ".\rules\*" "<YourGame>\.agents\rules\" -Force
 ```powershell
 # Dry-run cost check (zero spend):
 python scripts\run_fal_3d.py --image front.jpg --left left.jpg --back back.jpg --slug hero_prop --models tripo_mv --dry-run
+
+# Gate 1 — Pre-UE headless Blender 5.3 topology, PBR mud & 3-row Clay/Normal/PBR AOV audit:
+python scripts\mesh_qa_inspect.py --input polished_hero.glb --mode auto --out-dir output\qa_hero --strict
+
+# Gate 2 — Post-import headless UE 5.9 D3D12 G-Buffer, pinhole & animated GPU motion audit:
+python scripts\ue_gpu_asset_qa.py --uproject "<Game>.uproject" --asset "/Game/Chars/SK_Hero" --anim "/Game/Anims/AS_Walk" --out-dir output\ue_qa_hero --strict
 ```
 
 ## Optional Companion MCP Suite (ArtCraft)
