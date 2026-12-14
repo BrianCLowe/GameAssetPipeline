@@ -60,10 +60,14 @@ python scripts\run_fal_3d.py --image front.jpg --left left.jpg --back back.jpg -
 - **Standard UE Prep:** Auto-level upright, snap sole cleanly to `Z = 0`, verify metric scale (`1.0 m = 100 UU`), verify yaw orientation (`+X` or `+Y` forward per game convention), remove stray floating islands, decimate cleanly to `~40k–65k` tris for LOD0, validate glTF 2.0 export (strict 3-texture PBR: BaseColor, ORM, Normal).
 - **Mandatory Gate 1 Exit Check (`scripts/mesh_qa_inspect.py`) — Run BEFORE Paying for Auto-Rigging or Importing into UE 5.9:**
   ```powershell
+  # Intrinsic 3D topology, clay/normal AOVs & PBR de-muddying check:
   python scripts\mesh_qa_inspect.py --input polished_hero.glb --mode auto --out-dir output\qa_hero --strict
+  # With 2D Reference / Turnaround Matching Optics (works on transparent PNGs or opaque FLUX.3 studio cycloramas):
+  python scripts\mesh_qa_inspect.py --input polished_hero.glb --ref-front 01_front.png --ref-side 02_left.png --ref-back 03_back.png --out-dir output\qa_hero --strict
   ```
   1. **Check `mesh_qa_report.json` Metrics First:** Must have `status != "FAIL"`, `floating_trash_island_count == 0`, `abs(sole_z_offset_mm) <= 5.0`, `baked_ao_mud_correlation < 0.42`, non-zero roughness variation (`roughness_std >= 0.025`, otherwise bake AO/Curvature roughness in `TextureCraft`), and on `--mode biped` clean cross-section Z-slice loops (`>= 2` leg loops through `upper_thighs_44pct` so webbed thighs never reach the auto-rigger, and `>= 3` loops at `chest_arms_73pct`).
-  2. **Two-Pass Visual Check on `qa_mesh_aov_strip.png` (`rules/visual-sanity-validation.md`):** Inspect **Row 1 (Raw Clay — no albedo or normal-map camouflage)** and **Row 2 (Shading Normals)** across all 4 angles *before* looking at **Row 3 (Lit PBR)** so projected 2D `FLUX.3` concept-art textures never hide lumpy faces, dents, fused limbs, or seam flips.
+  2. **Reference-Matching Telemetry (`reference_views` + `qa_reference_match_strip.png`):** When `--ref-front` / `--ref-side` / `--ref-back` (and optional `--ref-ortho` for strict CAD orthographic projection) are supplied, verify `silhouette_iou >= 0.80` (`< 0.65` `FAIL`), inspect the 10-band horizontal **`z_calipers`** width error table (`Z = 10%..93%`) and **Red (`TRIM INWARD`) / Cyan (`ADD VOLUME`)** diff mask on `qa_reference_match_strip.png` to converge proportions mathematically, and check `interior_crease_alignment` + perceptual CIE `L*a*b*` `chroma_delta_ab <= 18.0`. *(Blender 5.3 Gotcha: `bpy.data.images.load().pixels` already returns `sRGB [0..1]` floats on 8-bit PNG/JPEG byte images where `img.is_float == False` — only apply linear-to-sRGB gamma conversion when `img.is_float == True`.)*
+  3. **Two-Pass Visual Check on `qa_mesh_aov_strip.png` (`rules/visual-sanity-validation.md`):** Inspect **Row 1 (Raw Clay — no albedo or normal-map camouflage)** and **Row 2 (Shading Normals)** across all 4 angles *before* looking at **Row 3 (Lit PBR)** so projected 2D `FLUX.3` concept-art textures never hide lumpy faces, dents, fused limbs, or seam flips.
 
 ## 3.5 Auto-Rigging, UE 5.9 `IKRig` Retargeting & `AnimToTexture` VAT Crowds
 

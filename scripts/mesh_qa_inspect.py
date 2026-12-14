@@ -12,6 +12,10 @@ BEFORE spending credits on auto-rigging (Meshy) or importing into Unreal Engine 
        - Row 2: SHADING NORMALS (world-space normals including active normal maps, flagging seam flips)
        - Row 3: LIT PBR BEAUTY (neutral 3-point softbox studio lighting)
      across `Front (0 deg) | Oblique (35 deg) | Left (90 deg) | Back (180 deg)`.
+  3. Optional `qa_reference_match_strip.png` + `reference_views` telemetry (`--ref-front`, `--ref-side`, `--ref-back`):
+       - Isotropic height-normalized Silhouette `IoU`, Overfill (Red = trim) & Underfill (Cyan = expand) %
+       - 10-band Horizontal Z-Slice Calliper Width Error Table (`Z = 10%..93%`)
+       - Interior Crease/Landmark Chamfer Alignment & CIE `L*a*b*` Chromaticity Delta.
 
 Can be invoked EITHER directly from standard Python (auto-launches Blender 5.3 headlessly)
 OR via `scripts/run_blender.ps1`:
@@ -143,6 +147,7 @@ _FONT_5X7: dict[str, list[str]] = {
     "%": ["11001", "11010", "00100", "00100", "01011", "10011", "00000"],
     "_": ["00000", "00000", "00000", "00000", "00000", "00000", "11111"],
     "=": ["00000", "00000", "11111", "00000", "11111", "00000", "00000"],
+    "&": ["01100", "10010", "10100", "01000", "10101", "10010", "01101"],
 }
 
 
@@ -202,6 +207,33 @@ class PbrSlotMetric:
 
 
 @dataclass
+class ZCaliperSlice:
+    z_pct: int
+    ref_span_norm: float
+    mesh_span_norm: float
+    width_error_pct: float
+
+
+@dataclass
+class ReferenceViewMetric:
+    view_name: str  # "FRONT", "SIDE", "BACK"
+    reference_path: str
+    auto_mirrored_horizontal: bool
+    silhouette_iou: float
+    overfill_excess_pct: float
+    underfill_missing_pct: float
+    ref_aspect_w_over_h: float
+    mesh_aspect_w_over_h: float
+    aspect_error_pct: float
+    interior_crease_alignment: float
+    chroma_delta_ab: float
+    lightness_bias_l: float
+    worst_caliper_z_pct: int
+    worst_caliper_error_pct: float
+    z_calipers: list[ZCaliperSlice] = field(default_factory=list)
+
+
+@dataclass
 class MeshQAReport:
     status: str  # "PASS", "WARN", "FAIL"
     input_path: str
@@ -230,9 +262,11 @@ class MeshQAReport:
     baked_ao_mud_correlation: float
     slice_loops: list[SliceLoopMetric] = field(default_factory=list)
     pbr_slots: list[PbrSlotMetric] = field(default_factory=list)
+    reference_views: list[ReferenceViewMetric] = field(default_factory=list)
     flags: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     aov_contact_sheet_path: str = ""
+    reference_contact_sheet_path: str = ""
 
 
 # ---------------------------------------------------------------------------
@@ -1067,17 +1101,12 @@ def render_aov_contact_sheet(
             loaded = bpy.data.images.load(str(tile_path), check_existing=False)
             raw = np.empty(tile_w * tile_h * 4, dtype=np.float32)
             loaded.pixels.foreach_get(raw)
+            is_flt = bool(loaded.is_float)
             bpy.data.images.remove(loaded)
 
-            # Blender image pixels are bottom-up linear; flip to top-down and composite over dark cyclorama
+            # Blender byte PNGs (`is_float=False`) already return sRGB [0..1] in `pixels`; float buffers return linear
             rgba = raw.reshape((tile_h, tile_w, 4))[::-1, :, :].copy()
-            # Convert linear RGB -> sRGB for clean visual display
-            rgb_lin = np.clip(rgba[:, :, :3], 0.0, 1.0)
-            rgb_srgb = np.where(
-                rgb_lin <= 0.0031308,
-                rgb_lin * 12.92,
-                1.055 * np.power(rgb_lin, 1.0 / 2.4) - 0.055,
-            )
+            rgb_srgb = _lin_to_srgb_arr(rgba[:, :, :3]) if is_flt else np.clip(rgba[:, :, :3], 0.0, 1.0)
             alpha = rgba[:, :, 3:4]
             # Subtle vertical studio backdrop gradient (sRGB 0.19 -> 0.12 so dark silhouettes stay legible)
             grad = np.linspace(0.20, 0.13, tile_h, dtype=np.float32)[:, None, None]
@@ -1159,6 +1188,630 @@ def render_aov_contact_sheet(
     out_img.save()
     bpy.data.images.remove(out_img)
     return out_png
+
+
+# ---------------------------------------------------------------------------
+# Reference-Image Matching Data Optics (Silhouette IoU, Z-Calipers, Creases & CIE LAB)
+# ---------------------------------------------------------------------------
+def _lin_to_srgb_arr(lin: np.ndarray) -> np.ndarray:
+    c = np.clip(lin, 0.0, 1.0)
+    return np.where(c <= 0.0031308, c * 12.92, 1.055 * np.power(c, 1.0 / 2.4) - 0.055)
+
+
+def _srgb_to_cie_lab(srgb: np.ndarray) -> np.ndarray:
+    """Convert (..., 3) sRGB [0..1] float32 array to perceptual CIE L*a*b* (D65)."""
+    c = np.clip(srgb, 0.0, 1.0)
+    lin = np.where(c <= 0.04045, c / 12.92, np.power((c + 0.055) / 1.055, 2.4))
+    # sRGB D65 -> XYZ
+    x = lin[..., 0] * 0.4124564 + lin[..., 1] * 0.3575761 + lin[..., 2] * 0.1804375
+    y = lin[..., 0] * 0.2126729 + lin[..., 1] * 0.7151522 + lin[..., 2] * 0.0721750
+    z = lin[..., 0] * 0.0193339 + lin[..., 1] * 0.1191920 + lin[..., 2] * 0.9503041
+    xr = x / 0.95047
+    yr = y / 1.00000
+    zr = z / 1.08883
+    eps = 216.0 / 24389.0
+    kap = 24389.0 / 27.0
+    fx = np.where(xr > eps, np.cbrt(np.maximum(xr, 0.0)), (kap * xr + 16.0) / 116.0)
+    fy = np.where(yr > eps, np.cbrt(np.maximum(yr, 0.0)), (kap * yr + 16.0) / 116.0)
+    fz = np.where(zr > eps, np.cbrt(np.maximum(zr, 0.0)), (kap * zr + 16.0) / 116.0)
+    l_star = 116.0 * fy - 16.0
+    a_star = 500.0 * (fx - fy)
+    b_star = 200.0 * (fy - fz)
+    return np.stack([l_star, a_star, b_star], axis=-1).astype(np.float32)
+
+
+def _resize_bilinear_2d(arr: np.ndarray, out_h: int, out_w: int) -> np.ndarray:
+    """Pure-NumPy 2D bilinear resampler for (H, W) or (H, W, C) float32 arrays."""
+    in_h, in_w = arr.shape[0], arr.shape[1]
+    if in_h == out_h and in_w == out_w:
+        return arr.copy()
+    ys = (np.arange(out_h, dtype=np.float32) + 0.5) * (in_h / out_h) - 0.5
+    xs = (np.arange(out_w, dtype=np.float32) + 0.5) * (in_w / out_w) - 0.5
+    ys = np.clip(ys, 0.0, max(0.0, float(in_h - 1)))
+    xs = np.clip(xs, 0.0, max(0.0, float(in_w - 1)))
+    y0 = np.floor(ys).astype(np.int32)
+    x0 = np.floor(xs).astype(np.int32)
+    y1 = np.minimum(y0 + 1, in_h - 1)
+    x1 = np.minimum(x0 + 1, in_w - 1)
+    wy = (ys - y0).astype(np.float32)
+    wx = (xs - x0).astype(np.float32)
+    if arr.ndim == 3:
+        wy = wy[:, None, None]
+        wx = wx[None, :, None]
+    else:
+        wy = wy[:, None]
+        wx = wx[None, :]
+    top = arr[y0][:, x0] * (1.0 - wx) + arr[y0][:, x1] * wx
+    bot = arr[y1][:, x0] * (1.0 - wx) + arr[y1][:, x1] * wx
+    return (top * (1.0 - wy) + bot * wy).astype(np.float32)
+
+
+def _morph_dilate4(mask: np.ndarray) -> np.ndarray:
+    out = mask.copy()
+    out[1:, :] |= mask[:-1, :]
+    out[:-1, :] |= mask[1:, :]
+    out[:, 1:] |= mask[:, :-1]
+    out[:, :-1] |= mask[:, 1:]
+    return out
+
+
+def _morph_erode4(mask: np.ndarray) -> np.ndarray:
+    out = mask.copy()
+    out[0, :] = False
+    out[-1, :] = False
+    out[:, 0] = False
+    out[:, -1] = False
+    out[1:-1, 1:-1] = (
+        mask[1:-1, 1:-1]
+        & mask[:-2, 1:-1]
+        & mask[2:, 1:-1]
+        & mask[1:-1, :-2]
+        & mask[1:-1, 2:]
+    )
+    return out
+
+
+def _sobel_mag(lum: np.ndarray) -> np.ndarray:
+    p = np.pad(lum.astype(np.float32), 1, mode="edge")
+    gx = (
+        -p[:-2, :-2] + p[:-2, 2:]
+        - 2.0 * p[1:-1, :-2] + 2.0 * p[1:-1, 2:]
+        - p[2:, :-2] + p[2:, 2:]
+    ) * 0.125
+    gy = (
+        -p[:-2, :-2] - 2.0 * p[:-2, 1:-1] - p[:-2, 2:]
+        + p[2:, :-2] + 2.0 * p[2:, 1:-1] + p[2:, 2:]
+    ) * 0.125
+    return np.hypot(gx, gy).astype(np.float32)
+
+
+def _load_image_srgb_rgba_top_down(path: Path, max_dim: int = 768) -> np.ndarray:
+    img = bpy.data.images.load(str(path), check_existing=False)
+    w, h = img.size[0], img.size[1]
+    raw = np.empty(w * h * 4, dtype=np.float32)
+    img.pixels.foreach_get(raw)
+    is_flt = bool(img.is_float)
+    bpy.data.images.remove(img)
+    rgba = raw.reshape((h, w, 4))[::-1, :, :].copy()
+    if is_flt:
+        rgba[:, :, :3] = _lin_to_srgb_arr(rgba[:, :, :3])
+    else:
+        rgba[:, :, :3] = np.clip(rgba[:, :, :3], 0.0, 1.0)
+    if max(h, w) > max_dim:
+        sc = max_dim / float(max(h, w))
+        rgba = _resize_bilinear_2d(rgba, max(32, int(round(h * sc))), max(32, int(round(w * sc))))
+    return rgba
+
+
+def _extract_reference_fg_mask(srgb_rgba: np.ndarray) -> np.ndarray:
+    """Extract foreground mask from either transparent RGBA PNGs or opaque cyclorama/studio portraits."""
+    h, w, _ = srgb_rgba.shape
+    alpha = srgb_rgba[:, :, 3]
+    if float(np.min(alpha)) < 0.15 and float(np.max(alpha)) > 0.70 and float(np.mean(alpha < 0.25)) > 0.03:
+        fg = alpha >= 0.35
+        cleaned = _morph_dilate4(_morph_erode4(fg))
+        return cleaned if np.any(cleaned) else fg
+
+    rgb = srgb_rgba[:, :, :3]
+    lum = 0.2126 * rgb[:, :, 0] + 0.7152 * rgb[:, :, 1] + 0.0722 * rgb[:, :, 2]
+    grad = _sobel_mag(lum)
+
+    bx = max(2, int(round(w * 0.035)))
+    by = max(2, int(round(h * 0.025)))
+    side_strip = np.concatenate([rgb[:, :bx, :], rgb[:, w - bx :, :]], axis=1)
+    bg_row = np.median(side_strip, axis=1, keepdims=True)  # (H, 1, 3)
+    # Smooth row backdrop vertically with a 9-row window
+    pad_bg = np.pad(bg_row, ((4, 4), (0, 0), (0, 0)), mode="edge")
+    bg_row_smooth = sum(pad_bg[i : i + h] for i in range(9)) / 9.0
+
+    dist = np.linalg.norm(rgb - bg_row_smooth, axis=2)
+    border_mask = np.zeros((h, w), dtype=bool)
+    border_mask[:by, :] = True
+    border_mask[h - by :, :] = True
+    border_mask[:, :bx] = True
+    border_mask[:, w - bx :] = True
+    b_p90 = float(np.percentile(dist[border_mask], 90)) if np.any(border_mask) else 0.03
+    tol = max(0.055, min(0.20, b_p90 * 2.35))
+
+    walkable = (dist <= tol) & (grad <= 0.090)
+    ext = np.zeros((h, w), dtype=bool)
+    ext[0, :] = walkable[0, :]
+    ext[-1, :] = walkable[-1, :]
+    ext[:, 0] = walkable[:, 0]
+    ext[:, -1] = walkable[:, -1]
+
+    max_iters = h + w
+    for _ in range(max_iters):
+        nxt = _morph_dilate4(ext) & walkable
+        if np.array_equal(nxt, ext):
+            break
+        ext = nxt
+
+    # Punch out enclosed completely flat cyclorama pockets (e.g., inside closed parrying rings or arm-hip loops)
+    flat_interior_bg = (dist <= tol * 0.68) & _morph_erode4(grad <= 0.022)
+    fg = ~(ext | flat_interior_bg)
+    cleaned = _morph_dilate4(_morph_erode4(fg))
+    return cleaned if int(np.sum(cleaned)) >= 32 else fg
+
+
+def _fg_bbox_and_aspect(mask: np.ndarray) -> tuple[int, int, int, int, float]:
+    ys, xs = np.where(mask)
+    if len(ys) == 0:
+        h, w = mask.shape
+        return 0, h - 1, 0, w - 1, 1.0
+    y0, y1 = int(ys.min()), int(ys.max())
+    x0, x1 = int(xs.min()), int(xs.max())
+    fh = max(1, y1 - y0 + 1)
+    fw = max(1, x1 - x0 + 1)
+    return y0, y1, x0, x1, float(fw) / float(fh)
+
+
+def _place_isotropic_in_frame(
+    rgb: np.ndarray,
+    mask: np.ndarray,
+    bbox: tuple[int, int, int, int],
+    fit_h: int,
+    out_w: int,
+    out_h: int,
+    y_top: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Crop foreground bbox, scale isotropically so vertical height == fit_h, and center horizontally."""
+    y0, y1, x0, x1 = bbox
+    crop_rgb = rgb[y0 : y1 + 1, x0 : x1 + 1, :3]
+    crop_m = mask[y0 : y1 + 1, x0 : x1 + 1].astype(np.float32)
+    ch, cw = crop_m.shape
+    scale = float(fit_h) / float(max(1, ch))
+    target_w = max(2, min(out_w - 8, int(round(cw * scale))))
+    res_rgb = _resize_bilinear_2d(crop_rgb, fit_h, target_w)
+    res_m = _resize_bilinear_2d(crop_m, fit_h, target_w) >= 0.5
+
+    frame_rgb = np.zeros((out_h, out_w, 3), dtype=np.float32)
+    frame_m = np.zeros((out_h, out_w), dtype=bool)
+    x_left = max(0, (out_w - target_w) // 2)
+    y_end = min(out_h, y_top + fit_h)
+    x_end = min(out_w, x_left + target_w)
+    frame_rgb[y_top:y_end, x_left:x_end, :] = res_rgb[: y_end - y_top, : x_end - x_left, :]
+    frame_m[y_top:y_end, x_left:x_end] = res_m[: y_end - y_top, : x_end - x_left]
+    return frame_rgb, frame_m
+
+
+def _chamfer_alignment_score(edges_a: np.ndarray, edges_b: np.ndarray, max_dist: int = 16) -> float:
+    """Vectorized symmetric Chamfer alignment in [0..1] using morphological dilation rings."""
+    na = int(np.sum(edges_a))
+    nb = int(np.sum(edges_b))
+    if na < 12 or nb < 12:
+        return 1.0 if (na < 12 and nb < 12) else 0.5
+
+    def _mean_dist(src: np.ndarray, dst_targets: np.ndarray) -> float:
+        dist_map = np.full(src.shape, float(max_dist + 1), dtype=np.float32)
+        ring = dst_targets.copy()
+        dist_map[ring] = 0.0
+        for d in range(1, max_dist + 1):
+            nxt = _morph_dilate4(ring)
+            newly = nxt & (~ring)
+            dist_map[newly] = float(d)
+            ring = nxt
+        return float(np.mean(dist_map[src]))
+
+    d_ab = _mean_dist(edges_a, edges_b)
+    d_ba = _mean_dist(edges_b, edges_a)
+    mean_d = 0.5 * (d_ab + d_ba)
+    return float(1.0 / (1.0 + mean_d / 6.0))
+
+
+def evaluate_reference_matching(
+    mesh_objs: list[bpy.types.Object],
+    bmin: Vector,
+    bmax: Vector,
+    out_dir: Path,
+    ref_specs: list[tuple[str, float, Path]],
+    front_axis: str = "-Y",
+    use_ortho: bool = False,
+    samples: int = 20,
+) -> tuple[list[ReferenceViewMetric], Path | None]:
+    """
+    Render eye-level (elev=0 deg) telephoto (85mm) or orthographic Lit PBR + Shading Normal passes
+    for each supplied reference view, compute Silhouette IoU, 10-band Z-calipers, interior crease
+    alignment, and CIE L*a*b* chroma delta, and emit `qa_reference_match_strip.png`.
+    """
+    if not ref_specs or not mesh_objs:
+        return [], None
+
+    out_w, out_h = 512, 560
+    target_fg_h = 464
+    y_top_base = (out_h - target_fg_h) // 2 + 8
+
+    scene = bpy.context.scene
+    _configure_render_engine(scene, out_w, out_h, max(8, samples))
+
+    for obj in list(scene.objects):
+        if obj.type in ("LIGHT", "CAMERA"):
+            bpy.data.objects.remove(obj, do_unlink=True)
+
+    world = bpy.data.worlds.new("_QA_RefWorld")
+    scene.world = world
+    bg_node = world.node_tree.nodes.get("Background")
+    if bg_node:
+        bg_node.inputs["Color"].default_value = (0.16, 0.17, 0.19, 1.0)
+        bg_node.inputs["Strength"].default_value = 0.85
+
+    center = 0.5 * (bmin + bmax)
+    ext = bmax - bmin
+    radius = max(0.5 * ext.length, 0.15)
+
+    cam_data = bpy.data.cameras.new("_QA_RefCam")
+    if use_ortho:
+        cam_data.type = "ORTHO"
+        cam_data.ortho_scale = max(ext.x, ext.y, ext.z) * 1.18
+        cam_dist = radius * 4.0
+    else:
+        cam_data.type = "PERSP"
+        cam_data.lens = 85.0  # Telephoto turnaround lens minimizes perspective foreshortening
+        fov = cam_data.angle
+        cam_dist = (radius * 1.18) / max(math.sin(fov * 0.5), 0.10)
+    cam_data.clip_start = max(0.005, radius * 0.01)
+    cam_data.clip_end = max(100.0, radius * 30.0)
+    cam_obj = bpy.data.objects.new("_QA_RefCam", cam_data)
+    scene.collection.objects.link(cam_obj)
+    scene.camera = cam_obj
+
+    rig_empty = bpy.data.objects.new("_QA_RefLightRig", None)
+    rig_empty.location = center
+    scene.collection.objects.link(rig_empty)
+
+    def _add_light(name: str, offset: Vector, energy_scale: float, size_scale: float) -> bpy.types.Object:
+        ld = bpy.data.lights.new(name, type="AREA")
+        ld.energy = energy_scale * (cam_dist * cam_dist)
+        ld.size = radius * size_scale
+        lo = bpy.data.objects.new(name, ld)
+        lo.parent = rig_empty
+        lo.location = offset
+        lo.rotation_euler = (-offset).normalized().to_track_quat("-Z", "Y").to_euler()
+        scene.collection.objects.link(lo)
+        return lo
+
+    lights = [
+        _add_light("_QA_RefKey", Vector((cam_dist * 0.70, -cam_dist * 0.95, cam_dist * 0.55)), 5.0, 1.2),
+        _add_light("_QA_RefFill", Vector((-cam_dist * 0.90, -cam_dist * 0.85, cam_dist * 0.20)), 2.6, 1.5),
+        _add_light("_QA_RefRim", Vector((-cam_dist * 0.30, cam_dist * 0.95, cam_dist * 0.55)), 3.0, 1.0),
+    ]
+
+    orig_mats: dict[str, list[bpy.types.Material | None]] = {}
+    normal_mats: dict[str, list[bpy.types.Material]] = {}
+    for obj in mesh_objs:
+        slots = [s.material for s in obj.material_slots]
+        if not slots:
+            obj.data.materials.append(None)
+            slots = [None]
+        orig_mats[obj.name] = slots
+        normal_mats[obj.name] = [_build_world_normal_override_material(m) for m in slots]
+
+    base_yaw_map = {"-Y": 0.0, "+Y": 180.0, "+X": 90.0, "-X": -90.0}
+    base_yaw_deg = base_yaw_map.get(front_axis.upper(), 0.0)
+    tmp_dir = out_dir / "_ref_tmp"
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+
+    metrics: list[ReferenceViewMetric] = []
+    visual_rows: list[tuple[str, np.ndarray]] = []
+    caliper_z_pcts = [10, 20, 30, 40, 50, 58, 66, 74, 84, 93]
+
+    for view_name, rel_yaw_deg, ref_path in ref_specs:
+        yaw_rad = math.radians(base_yaw_deg + rel_yaw_deg)
+        cam_offset = Vector((cam_dist * math.sin(yaw_rad), -cam_dist * math.cos(yaw_rad), 0.0))
+        cam_obj.location = center + cam_offset
+        cam_obj.rotation_euler = (center - cam_obj.location).normalized().to_track_quat("-Z", "Y").to_euler()
+        rig_empty.rotation_euler = (0.0, 0.0, yaw_rad)
+
+        # Pass A: Lit PBR render
+        for obj in mesh_objs:
+            for idx, m in enumerate(orig_mats[obj.name]):
+                obj.material_slots[idx].material = m
+        for lo in lights:
+            lo.hide_render = False
+        if bg_node:
+            bg_node.inputs["Strength"].default_value = 0.85
+        pbr_file = tmp_dir / f"ref3d_pbr_{view_name}.png"
+        scene.render.filepath = str(pbr_file)
+        bpy.ops.render.render(write_still=True)
+        pbr_rgba = _load_image_srgb_rgba_top_down(pbr_file, max_dim=1024)
+
+        # Pass B: Shading Normal render (for shadow-free interior crease matching)
+        for obj in mesh_objs:
+            for idx, m in enumerate(normal_mats[obj.name]):
+                obj.material_slots[idx].material = m
+        for lo in lights:
+            lo.hide_render = True
+        if bg_node:
+            bg_node.inputs["Strength"].default_value = 0.0
+        nrm_file = tmp_dir / f"ref3d_nrm_{view_name}.png"
+        scene.render.filepath = str(nrm_file)
+        bpy.ops.render.render(write_still=True)
+        nrm_rgba = _load_image_srgb_rgba_top_down(nrm_file, max_dim=1024)
+
+        for tf in (pbr_file, nrm_file):
+            try:
+                tf.unlink()
+            except OSError:
+                pass
+
+        mesh_mask_raw = pbr_rgba[:, :, 3] >= 0.35
+        ref_rgba_raw = _load_image_srgb_rgba_top_down(ref_path, max_dim=768)
+        ref_mask_raw = _extract_reference_fg_mask(ref_rgba_raw)
+
+        rb0, rb1, rx0, rx1, ref_aspect = _fg_bbox_and_aspect(ref_mask_raw)
+        mb0, mb1, mx0, mx1, mesh_aspect = _fg_bbox_and_aspect(mesh_mask_raw)
+
+        # Shared vertical pixel height `fit_h` guarantees 0%..100% Z locks identically without clipping wide props
+        fit_h = min(target_fg_h, max(140, int((out_w - 64) / max(ref_aspect, mesh_aspect, 0.20))))
+        y_top = y_top_base + (target_fg_h - fit_h) // 2
+
+        ref_rgb_n, ref_m_n = _place_isotropic_in_frame(
+            ref_rgba_raw[:, :, :3], ref_mask_raw, (rb0, rb1, rx0, rx1), fit_h, out_w, out_h, y_top
+        )
+        mesh_rgb_n, mesh_m_n = _place_isotropic_in_frame(
+            pbr_rgba[:, :, :3], mesh_mask_raw, (mb0, mb1, mx0, mx1), fit_h, out_w, out_h, y_top
+        )
+        mesh_nrm_n, _ = _place_isotropic_in_frame(
+            nrm_rgba[:, :, :3], mesh_mask_raw, (mb0, mb1, mx0, mx1), fit_h, out_w, out_h, y_top
+        )
+
+        # Auto-check horizontal flip on SIDE profile (artists/generators supply either Left-90 or Right-90)
+        auto_mirrored = False
+        inter = int(np.sum(ref_m_n & mesh_m_n))
+        union = max(1, int(np.sum(ref_m_n | mesh_m_n)))
+        iou = inter / union
+        if view_name == "SIDE":
+            ref_m_flip = ref_m_n[:, ::-1]
+            iou_flip = int(np.sum(ref_m_flip & mesh_m_n)) / max(1, int(np.sum(ref_m_flip | mesh_m_n)))
+            if iou_flip > iou + 0.035:
+                ref_m_n = ref_m_flip
+                ref_rgb_n = ref_rgb_n[:, ::-1, :].copy()
+                iou = iou_flip
+                auto_mirrored = True
+
+        ref_area = max(1, int(np.sum(ref_m_n)))
+        overfill_mask = mesh_m_n & (~ref_m_n)
+        underfill_mask = ref_m_n & (~mesh_m_n)
+        overlap_mask = mesh_m_n & ref_m_n
+        overfill_pct = 100.0 * float(np.sum(overfill_mask)) / ref_area
+        underfill_pct = 100.0 * float(np.sum(underfill_mask)) / ref_area
+        aspect_err_pct = 100.0 * (mesh_aspect - ref_aspect) / max(ref_aspect, 1e-4)
+
+        # 10-band horizontal Z-calipers (occupied foreground cross-section width averaged over +-4px band,
+        # avoiding 300% empty-air jumps when thin hanging fingertips or quillon tips graze a single row)
+        calipers: list[ZCaliperSlice] = []
+        worst_z = 50
+        worst_err = 0.0
+        caliper_y_rows: list[tuple[int, int, float]] = []
+        for zp in caliper_z_pcts:
+            yc = int(round((y_top + fit_h - 1) - (zp / 100.0) * (fit_h - 1)))
+            r0 = max(y_top, yc - 4)
+            r1 = min(y_top + fit_h, yc + 5)
+
+            def _band_occupied_width_norm(m_band: np.ndarray) -> float:
+                if m_band.shape[0] == 0:
+                    return 0.0
+                row_counts = np.sum(m_band, axis=1).astype(np.float32)
+                return float(np.mean(row_counts)) / float(fit_h)
+
+            r_span = _band_occupied_width_norm(ref_m_n[r0:r1, :])
+            m_span = _band_occupied_width_norm(mesh_m_n[r0:r1, :])
+            err_pct = 100.0 * (m_span - r_span) / max(r_span, 0.025) if (r_span > 0.01 or m_span > 0.01) else 0.0
+            calipers.append(
+                ZCaliperSlice(
+                    z_pct=zp,
+                    ref_span_norm=round(r_span, 4),
+                    mesh_span_norm=round(m_span, 4),
+                    width_error_pct=round(err_pct, 1),
+                )
+            )
+            caliper_y_rows.append((zp, yc, err_pct))
+            if r_span >= 0.04 and abs(err_pct) > abs(worst_err):
+                worst_err = err_pct
+                worst_z = zp
+
+        # Interior crease & landmark alignment (erode overlap by 3px so outer silhouette rim is excluded)
+        interior_mask = overlap_mask.copy()
+        for _ in range(3):
+            interior_mask = _morph_erode4(interior_mask)
+
+        ref_lum = 0.2126 * ref_rgb_n[:, :, 0] + 0.7152 * ref_rgb_n[:, :, 1] + 0.0722 * ref_rgb_n[:, :, 2]
+        mesh_lum = 0.2126 * mesh_rgb_n[:, :, 0] + 0.7152 * mesh_rgb_n[:, :, 1] + 0.0722 * mesh_rgb_n[:, :, 2]
+        nrm_grad = np.maximum.reduce([
+            _sobel_mag(mesh_nrm_n[:, :, 0]),
+            _sobel_mag(mesh_nrm_n[:, :, 1]),
+            _sobel_mag(mesh_nrm_n[:, :, 2]),
+        ])
+        ref_grad = _sobel_mag(ref_lum)
+        mesh_comb_grad = 0.60 * nrm_grad + 0.40 * _sobel_mag(mesh_lum)
+
+        if int(np.sum(interior_mask)) >= 64:
+            r_thr = max(0.055, float(np.percentile(ref_grad[interior_mask], 84)))
+            m_thr = max(0.055, float(np.percentile(mesh_comb_grad[interior_mask], 84)))
+            ref_edges = interior_mask & (ref_grad >= r_thr)
+            mesh_edges = interior_mask & (mesh_comb_grad >= m_thr)
+            crease_score = _chamfer_alignment_score(ref_edges, mesh_edges, max_dist=16)
+        else:
+            ref_edges = np.zeros_like(interior_mask)
+            mesh_edges = np.zeros_like(interior_mask)
+            crease_score = 1.0
+
+        # Perceptual CIE L*a*b* chromaticity & lightness comparison inside overlap
+        if int(np.sum(overlap_mask)) >= 32:
+            ref_lab = _srgb_to_cie_lab(ref_rgb_n[overlap_mask])
+            mesh_lab = _srgb_to_cie_lab(mesh_rgb_n[overlap_mask])
+            da = float(np.median(mesh_lab[:, 1]) - np.median(ref_lab[:, 1]))
+            db = float(np.median(mesh_lab[:, 2]) - np.median(ref_lab[:, 2]))
+            chroma_dab = math.hypot(da, db)
+            dl_bias = float(np.median(mesh_lab[:, 0]) - np.median(ref_lab[:, 0]))
+        else:
+            chroma_dab = 0.0
+            dl_bias = 0.0
+
+        v_metric = ReferenceViewMetric(
+            view_name=view_name,
+            reference_path=str(ref_path),
+            auto_mirrored_horizontal=auto_mirrored,
+            silhouette_iou=round(float(iou), 4),
+            overfill_excess_pct=round(overfill_pct, 2),
+            underfill_missing_pct=round(underfill_pct, 2),
+            ref_aspect_w_over_h=round(ref_aspect, 4),
+            mesh_aspect_w_over_h=round(mesh_aspect, 4),
+            aspect_error_pct=round(aspect_err_pct, 2),
+            interior_crease_alignment=round(crease_score, 4),
+            chroma_delta_ab=round(chroma_dab, 2),
+            lightness_bias_l=round(dl_bias, 2),
+            worst_caliper_z_pct=worst_z,
+            worst_caliper_error_pct=round(worst_err, 1),
+            z_calipers=calipers,
+        )
+        metrics.append(v_metric)
+
+        # Build 4-panel visual row (512x560 x 4 = 2048x560)
+        bg_grad = np.linspace(0.17, 0.11, out_h, dtype=np.float32)[:, None, None]
+        base_bg = np.broadcast_to(bg_grad, (out_h, out_w, 3)).copy()
+        for _, yc, _ in caliper_y_rows:
+            if 0 <= yc < out_h:
+                base_bg[yc, ::8, :] = 0.24
+
+        def _make_panel(fg_rgb: np.ndarray, fg_m: np.ndarray, title: str) -> np.ndarray:
+            p = np.ones((out_h, out_w, 4), dtype=np.float32)
+            m3 = fg_m[:, :, None].astype(np.float32)
+            p[:, :, :3] = fg_rgb * m3 + base_bg * (1.0 - m3)
+            _draw_text_top_down(p, title, 10, 10, (0.90, 0.93, 0.98, 1.0), scale=2)
+            return p
+
+        p1 = _make_panel(ref_rgb_n, ref_m_n, f"2D REF {view_name}" + (" (MIRRORED)" if auto_mirrored else ""))
+        p2 = _make_panel(mesh_rgb_n, mesh_m_n, f"3D PBR {view_name} (ASPECT {aspect_err_pct:+.1f}%)")
+
+        # Panel 3: Silhouette Over/Under Diff + Z-Caliper Margin Callouts
+        p3 = np.ones((out_h, out_w, 4), dtype=np.float32)
+        p3[:, :, :3] = base_bg
+        p3[overlap_mask, :3] = (0.78, 0.81, 0.86)
+        p3[overfill_mask, :3] = (0.95, 0.24, 0.24)   # RED = 3D sticks out (trim)
+        p3[underfill_mask, :3] = (0.14, 0.78, 0.96)  # CYAN = 3D missing volume (expand)
+        _draw_text_top_down(p3, f"IOU: {iou * 100:.1f}% | RED=TRIM CYAN=ADD", 10, 10, (0.96, 0.96, 0.98, 1.0), scale=2)
+        _draw_text_top_down(
+            p3,
+            f"OVER: {overfill_pct:.1f}%  UNDER: {underfill_pct:.1f}%",
+            10,
+            out_h - 24,
+            (0.86, 0.90, 0.95, 1.0),
+            scale=2,
+        )
+        for zp, yc, err_p in caliper_y_rows:
+            c_col = (
+                (0.32, 0.92, 0.48, 1.0)
+                if abs(err_p) <= 10.0
+                else ((0.98, 0.78, 0.22, 1.0) if abs(err_p) <= 20.0 else (0.98, 0.34, 0.34, 1.0))
+            )
+            _draw_text_top_down(p3, f"Z{zp:02d}:{err_p:+.0f}%", out_w - 86, max(30, min(out_h - 38, yc - 4)), c_col, scale=1)
+
+        # Panel 4: Interior Crease Overlay (Gold = Ref, Cyan = 3D, Bright Green = Matched) + Chroma Stats
+        p4 = np.ones((out_h, out_w, 4), dtype=np.float32)
+        p4[:, :, :3] = base_bg * 0.85
+        p4[overlap_mask, :3] = 0.22 + 0.25 * mesh_lum[overlap_mask][:, None]
+        ref_e_dil = _morph_dilate4(ref_edges)
+        mesh_e_dil = _morph_dilate4(mesh_edges)
+        both_e = ref_e_dil & mesh_e_dil
+        p4[ref_e_dil & (~both_e), :3] = (0.98, 0.76, 0.16)   # Gold = Ref landmark
+        p4[mesh_e_dil & (~both_e), :3] = (0.16, 0.84, 0.98)  # Cyan = 3D normal/albedo crease
+        p4[both_e, :3] = (0.72, 1.00, 0.78)                  # Mint-White = Locked crease
+        _draw_text_top_down(p4, f"CREASES: {crease_score:.2f} (GOLD=REF CYAN=3D)", 10, 10, (0.92, 0.94, 0.98, 1.0), scale=2)
+        _draw_text_top_down(
+            p4,
+            f"LAB CHROMA DAB: {chroma_dab:.1f} | DL: {dl_bias:+.1f}",
+            10,
+            out_h - 24,
+            (0.86, 0.90, 0.95, 1.0),
+            scale=2,
+        )
+
+        row_strip = np.concatenate([p1, p2, p3, p4], axis=1)
+        for c_idx in range(1, 4):
+            row_strip[:, c_idx * out_w : c_idx * out_w + 1, :3] = 0.24
+        row_title = (
+            f"VIEW {view_name}: IOU {iou * 100:.1f}% | WORST CALIPER Z={worst_z}% ({worst_err:+.1f}%) | "
+            f"CREASE ALIGN {crease_score:.2f} | CHROMA DAB {chroma_dab:.1f}"
+        )
+        visual_rows.append((row_title, row_strip))
+
+    # Restore original materials
+    for obj in mesh_objs:
+        for idx, m in enumerate(orig_mats[obj.name]):
+            if idx < len(obj.material_slots):
+                obj.material_slots[idx].material = m
+    try:
+        tmp_dir.rmdir()
+    except OSError:
+        pass
+
+    # Assemble `qa_reference_match_strip.png`
+    banner_h = 60
+    row_hdr_h = 28
+    sheet_w = out_w * 4
+    sheet_h = banner_h + len(visual_rows) * (row_hdr_h + out_h)
+    sheet = np.zeros((sheet_h, sheet_w, 4), dtype=np.float32)
+    sheet[:, :, :3] = 0.07
+    sheet[:, :, 3] = 1.0
+
+    mean_iou = float(np.mean([m.silhouette_iou for m in metrics]))
+    hdr_col = (0.22, 0.88, 0.42, 1.0) if mean_iou >= 0.80 else ((0.96, 0.76, 0.20, 1.0) if mean_iou >= 0.65 else (0.96, 0.28, 0.28, 1.0))
+    _draw_text_top_down(
+        sheet,
+        f"REFERENCE DATA OPTICS | VIEWS: {len(metrics)} | MEAN SILHOUETTE IOU: {mean_iou * 100:.1f}%",
+        16,
+        11,
+        hdr_col,
+        scale=2,
+    )
+    _draw_text_top_down(
+        sheet,
+        "COL 1: 2D REF | COL 2: 3D PBR | COL 3: RED=TRIM / CYAN=ADD + Z-CALIPERS | COL 4: INTERIOR CREASES & LAB COLOR",
+        16,
+        35,
+        (0.82, 0.85, 0.90, 1.0),
+        scale=2,
+    )
+
+    yc_cur = banner_h
+    for r_title, r_strip in visual_rows:
+        sheet[yc_cur : yc_cur + row_hdr_h, :, :3] = 0.11
+        _draw_text_top_down(sheet, r_title, 16, yc_cur + 7, (0.92, 0.94, 0.98, 1.0), scale=2)
+        yc_cur += row_hdr_h
+        sheet[yc_cur : yc_cur + out_h, :, :] = r_strip
+        yc_cur += out_h
+
+    ref_png = out_dir / "qa_reference_match_strip.png"
+    bot_up = np.clip(sheet[::-1, :, :], 0.0, 1.0).astype(np.float32)
+    out_img = bpy.data.images.new("_QA_RefSheetOut", width=sheet_w, height=sheet_h, alpha=True, float_buffer=False)
+    out_img.colorspace_settings.name = "sRGB"
+    out_img.filepath_raw = str(ref_png)
+    out_img.file_format = "PNG"
+    out_img.pixels.foreach_set(bot_up.ravel())
+    out_img.save()
+    bpy.data.images.remove(out_img)
+    return metrics, ref_png
 
 
 # ---------------------------------------------------------------------------
@@ -1252,6 +1905,25 @@ def evaluate_qa_rules(report: MeshQAReport) -> None:
             if slot.normal_xy_std < 0.012:
                 warns.append(f"SLOT_{slot.material_name}_BLANK_FLAT_NORMAL_MAP")
 
+    # Reference-image proportion, silhouette & chromaticity checks (when --ref-front/side/back supplied)
+    for rv in report.reference_views:
+        if rv.silhouette_iou < 0.65:
+            flags.append(
+                f"REF_{rv.view_name}_SILHOUETTE_MISMATCH (IoU {rv.silhouette_iou * 100:.1f}% < 65%; "
+                f"worst Z={rv.worst_caliper_z_pct}% {rv.worst_caliper_error_pct:+.1f}%)"
+            )
+        elif rv.silhouette_iou < 0.80:
+            warns.append(
+                f"REF_{rv.view_name}_MODERATE_SILHOUETTE_DRIFT (IoU {rv.silhouette_iou * 100:.1f}%; "
+                f"worst Z={rv.worst_caliper_z_pct}% {rv.worst_caliper_error_pct:+.1f}%)"
+            )
+        if abs(rv.worst_caliper_error_pct) > 22.0 and rv.silhouette_iou >= 0.65:
+            warns.append(
+                f"REF_{rv.view_name}_CALIPER_PROPORTION_DRIFT (Z={rv.worst_caliper_z_pct}% width error {rv.worst_caliper_error_pct:+.1f}%)"
+            )
+        if rv.chroma_delta_ab > 18.0:
+            warns.append(f"REF_{rv.view_name}_COLOR_CHROMA_DRIFT (CIE LAB dAB {rv.chroma_delta_ab:.1f} > 18.0)")
+
     report.status = "FAIL" if flags else ("WARN" if warns else "PASS")
 
 
@@ -1268,6 +1940,10 @@ def parse_cli_args() -> argparse.Namespace:
     )
     parser.add_argument("--out-dir", default="", help="Output directory for JSON report and AOV contact sheet")
     parser.add_argument("--front-axis", default="-Y", choices=["-Y", "+Y", "+X", "-X"], help="Expected front forward axis in Blender")
+    parser.add_argument("--ref-front", default="", help="Optional 2D reference image for FRONT (0 deg) silhouette/proportion matching")
+    parser.add_argument("--ref-side", default="", help="Optional 2D reference image for SIDE (90 deg) depth/profile matching")
+    parser.add_argument("--ref-back", default="", help="Optional 2D reference image for BACK (180 deg) matching")
+    parser.add_argument("--ref-ortho", action="store_true", help="Use strict orthographic projection instead of 85mm turnaround lens for reference matching")
     parser.add_argument("--samples", type=int, default=20, help="Cycles OptiX samples per AOV tile (default: 20)")
     parser.add_argument("--no-render", action="store_true", help="Skip 3-row AOV contact sheet render (JSON metrics only)")
     parser.add_argument("--strict", action="store_true", help="Exit with code 1 when status == FAIL")
@@ -1356,10 +2032,39 @@ def main() -> int:
         **topo,
     )
 
-    evaluate_qa_rules(report)
-
     bm_raw.free()
     bm_welded.free()
+
+    # Optional Reference-Image Data Optics (--ref-front / --ref-side / --ref-back)
+    ref_specs: list[tuple[str, float, Path]] = []
+    for v_label, rel_yaw, raw_arg in (
+        ("FRONT", 0.0, args.ref_front),
+        ("SIDE", -90.0, args.ref_side),
+        ("BACK", 180.0, args.ref_back),
+    ):
+        if raw_arg:
+            rp = Path(raw_arg).resolve()
+            if not rp.is_file():
+                sys.stderr.write(f"ERROR: Reference image not found ({v_label}): {rp}\n")
+                return 2
+            ref_specs.append((v_label, rel_yaw, rp))
+
+    if ref_specs and len(mesh_objs) > 0 and t_count > 0:
+        ref_metrics, ref_sheet = evaluate_reference_matching(
+            mesh_objs=mesh_objs,
+            bmin=bmin,
+            bmax=bmax,
+            out_dir=out_dir,
+            ref_specs=ref_specs,
+            front_axis=args.front_axis,
+            use_ortho=bool(args.ref_ortho),
+            samples=max(8, args.samples),
+        )
+        report.reference_views = ref_metrics
+        if ref_sheet:
+            report.reference_contact_sheet_path = str(ref_sheet)
+
+    evaluate_qa_rules(report)
 
     if not args.no_render and len(mesh_objs) > 0 and t_count > 0:
         sheet_path = render_aov_contact_sheet(
@@ -1382,6 +2087,8 @@ def main() -> int:
     print(f"=== SAVED: {json_path} ===")
     if report.aov_contact_sheet_path:
         print(f"=== AOV SHEET: {report.aov_contact_sheet_path} ===")
+    if report.reference_contact_sheet_path:
+        print(f"=== REF MATCH SHEET: {report.reference_contact_sheet_path} ===")
 
     if args.strict and report.status == "FAIL":
         return 1
