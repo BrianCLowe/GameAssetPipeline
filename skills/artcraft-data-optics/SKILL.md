@@ -1,20 +1,23 @@
 ---
 name: artcraft-data-optics
 description: >-
-  Deterministic post-cook numerical metrology ("Agent Data Optics") and diagnostic
-  contact sheets for ArtCraft MCP / CLI workflows: MaterialCraft procedural PBR
-  tile-wrap seams, PBR albedo/metal energy bounds, and macro-tiling blotchiness;
-  TextureCraft 3D active-UV island coverage, mip-bleed gutter gaps, unfolded Darboux
-  UV-seam tangent-normal jumps (+Y OpenGL vs -Y DirectX), and smart-material mask
-  hits; and VectorCraft multi-scale 64/32/24px HUD/minimap silhouette crispness,
-  counter-hole collapse, and dark-HUD vs light-parchment WCAG contrast. Activate
-  whenever authoring or auditing materials, 3D texture sets, or UI/map icons with
-  MaterialCraft, TextureCraft, or VectorCraft.
+  Deterministic numerical metrology ("Data Optics") and diagnostic contact sheets
+  for 2D I2I edits, multiview turnarounds, and ArtCraft MCP / CLI workflows:
+  MaterialCraft procedural PBR tile-wrap seams, PBR albedo/metal energy bounds,
+  and macro-tiling blotchiness; TextureCraft 3D active-UV island coverage, mip-bleed
+  gutter gaps, unfolded Darboux UV-seam tangent-normal jumps (+Y OpenGL vs -Y DirectX),
+  and smart-material mask hits; VectorCraft multi-scale 64/32/24px HUD/minimap
+  silhouette crispness, counter-hole collapse, and WCAG contrast; plus 2D Before<->After
+  I2I edit-drift (`edit_drift`) and pre-3D multiview turnaround alignment (`turnaround`).
+  Activate whenever authoring, editing, or auditing 2D concepts, turnarounds, materials,
+  3D texture sets, or UI/map icons.
 ---
 
-# ArtCraft Agent Data Optics (`scripts/artcraft_qa_inspect.py`)
+# Data Optics — 2D Edit-Drift, Turnaround & ArtCraft Lenses (`scripts/data_optics.py` / `scripts/artcraft_qa_inspect.py`)
 
-Gives AI agents deterministic numerical "magnifying lenses" over cooked **MaterialCraft**, **TextureCraft**, and **VectorCraft** outputs so non-visual data maps, 3D UV seam discontinuities, periodic tile wraps, and `24 px` HUD downsample collapses are caught mathematically before assets enter Unreal Engine 5.9.
+Gives AI agents deterministic numerical "magnifying lenses" over cooked **MaterialCraft**, **TextureCraft**, and **VectorCraft** outputs — as well as **2D `I2I` diffusion / `PhotoCraft` edits** (`edit_drift`) and **multiview character/prop turnarounds** (`turnaround`) — so non-visual data maps, 3D UV seam discontinuities, `24 px` HUD collapses, telephone-game pose drift, and flipped asymmetric turnaround views are caught mathematically before spending cloud 3D credits or importing into Unreal Engine 5.9.
+
+*(All lenses can be invoked either via the unified **`python scripts\data_optics.py <lens> ...`** CLI or `python scripts\artcraft_qa_inspect.py --mode <lens> ...`.)*
 
 ## 1. The 5-Second Litmus Test (When to Use Data Optics vs. Plain Eyes)
 
@@ -88,3 +91,33 @@ python scripts\artcraft_qa_inspect.py --mode vector --input "<exported_icon.png>
   - **Dual-Backdrop WCAG Contrast:** Tests composite luminance contrast against both dark HUD chrome (`#16181d`) and bright parchment / Horizon map paper (`#d6ccb8`) (`< 2.2:1` `FAIL`, `< 3.0:1` `WARN` — add a contrasting outer stroke/halo so map pins read on every terrain).
   - **Box-Filtered `64px / 32px / 24px` HUD Downsample & Counter-Hole Survival:** Measures crisp core pixels (`alpha >= 0.65`) vs. mushy semi-transparent fuzz (`0.15 < alpha < 0.65`) and tracks enclosed transparent holes (`HOLES: N -> M@24PX`) so hairline vector details that turn to grey mush or close up at `24 px` minimap scale are caught immediately.
 - **Visual Exit Check:** Open `qa_vector_optics_strip.png` (`1:1` + zoomed pixel-grid previews at `64/32/24 px` on both Dark HUD and Light Parchment) and run Two-Pass visual validation (`rules/visual-sanity-validation.md`).
+
+---
+
+## 5. Lens 4 — 2D `Before <-> After` I2I Edit-Drift Optics (`edit_drift`)
+
+Whenever running `I2I` edits (`FLUX.3 Klein`, Nano Banana, `PhotoCraft` layers) for `Living -> Wounded / Undead` variants, outfit/palette swaps, or iterative tweaks, **always compare `Edit_N` back against `Anchor_0`** so chained edits never play telephone:
+
+```powershell
+python scripts\data_optics.py edit_drift --before "<anchor_0.png>" --after "<edit_n.png>" --max-mutated-pct 35 --out-dir "output\optics_drift_<slug>" --strict
+```
+
+- **Metrics Verified (`artcraft_optics_report.json` + `qa_edit_drift_strip.png`):**
+  - **Pixel-Locked vs. Normalized Silhouette `IoU` & 10-Band `Z`-Calipers:** Distinguishes pose/camera shift (`pixel_locked_silhouette_iou < 0.80` `FAIL`) from body-proportion warping across height bands (`Z = 10%..93%`).
+  - **Backdrop Cyclorama Shift (`background_delta_e`):** Flags unmasked `I2I` passes that tint or darken the neutral studio backdrop (`dE > 10.0` `FAIL`).
+  - **Collateral Foreground Mutation (`foreground_mutated_pct` vs `--max-mutated-pct`) & Structural Edge Correlation (`structural_edge_correlation`):** Measures `%` of foreground pixels with `CIE L*a*b* Delta-E > 6.0` plus Sobel structural crease retention (`>= 0.75` proves folds/anatomy stayed locked during an intentional color swap; `< 0.52` warns that anatomy reshaped). When collateral mutation exceeds `--max-mutated-pct`, composite/mask only the target region over `Anchor_0` or lower denoising strength.
+
+---
+
+## 6. Lens 5 — Pre-3D Multiview Turnaround Alignment & Asymmetry Optics (`turnaround`)
+
+Run immediately after Stage 3 turnaround slicing (`01_front.png`, `02_left.png`, `03_back.png`) **before** spending credits on `Tripo H3.1 MV` or `Hunyuan 3D v3.6 MV`:
+
+```powershell
+python scripts\data_optics.py turnaround --front 01_front.png --side 02_left.png --back 03_back.png --out-dir "output\optics_turn_<slug>" --strict
+```
+
+- **Metrics Verified (`artcraft_optics_report.json` + `qa_turnaround_optics_strip.png`):**
+  - **Crown & Foot-Sole Baseline Spread (`height_span_spread_pct`, `sole_baseline_spread_pct`):** Flags misaligned view scales/baselines (`> 4.5–6.0%` `FAIL`) that cause smeared double-chins and ankles in multiview-to-3D.
+  - **`Front` vs. Horizontally-Mirrored `Back` Silhouette `IoU` (`front_vs_mirrored_back_iou`):** Because an orthographic `180° Back` silhouette is the horizontal mirror reflection of `0° Front`, `IoU < 0.72` (`FAIL`) or Red/Cyan blobs on Panel 4 catch the classic AI turnaround bug where asymmetric hats, scabbards, or hip pouches were drawn on the wrong side of the back view.
+  - **Vertical `Z`-Elevation Landmark & Chroma Lock:** Cross-correlates `100`-bin vertical `CIE L*a*b*` profiles across views to catch belts, collars, or coat hems shifting vertically (`>= 6% Z` warn) across angles.

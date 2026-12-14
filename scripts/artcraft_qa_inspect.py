@@ -1,9 +1,8 @@
 """
-GameAssetPipeline — Agent Data Optics for ArtCraft (`MaterialCraft`, `TextureCraft`, `VectorCraft`)
+GameAssetPipeline — Data Optics (2D PBR, 3D UV-Seam, Vector HUD, I2I Edit-Drift & Multiview Turnaround)
 
-Provides deterministic numerical "forensic lenses" + diagnostic contact strips over outputs cooked
-by the installed ArtCraft suite (without forking upstream `storytold/*` binaries or breaking
-`artcraft-launcher` auto-updates):
+Provides deterministic numerical "forensic lenses" + diagnostic contact strips over 2D/PBR/Vector
+assets and diffusion I2I / turnaround edits (without forking upstream `storytold/*` binaries):
 
   1. `--mode material` (`MaterialCraft` `outputs_export` folder):
      - Full per-channel distribution (`min`, `max`, `mean`, `std_dev`, `p05`, `p95`, `clipped_pct`)
@@ -23,17 +22,34 @@ by the installed ArtCraft suite (without forking upstream `storytold/*` binaries
        (catching 0% dead Curvature/AO generator layers or >88% flooded masks).
      - Outputs `qa_texture_optics_strip.png`.
 
-  3. `--mode vector` (`VectorCraft` `render_preview` / `file.export.png` icon, badge, or HUD asset):
+  3. `--mode vector` (`VectorCraft` `export` transparent PNG icon, badge, or HUD asset):
      - Exact pixel ink bounding box, artboard edge clipping (`clipped_edges`), and center-of-mass balance.
      - WCAG foreground-vs-backdrop contrast ratios over both dark HUD and light parchment/map backdrops.
      - True area-integrated GPU mip downsample audit (`512px -> 64px -> 32px -> 24px`) measuring silhouette
        crispness (catching thin 1pt strokes turning into faint grey fuzz) and counter-hole survival.
      - Outputs `qa_vector_optics_strip.png` (ink bounds + 1:1 & 6x pixel-grid HUD previews on dark & light).
 
+  4. `--mode edit_drift` (2D `Before <-> After` I2I Diffusion / PhotoCraft Edit Guardrail):
+     - Compares `Edit_N` (`--after`) back against `Anchor_0` (`--before`) to stop telephone-game drift.
+     - Measures pixel-locked & normalized Silhouette `IoU`, 10-band Z-caliper width drift, exterior
+       cyclorama `CIE L*a*b*` Delta-E shift, `%` of foreground mutated (`Delta-E > 6`), and Sobel
+       structural-edge correlation (distinguishing intentional color swaps from hallucinated anatomy).
+     - Outputs `qa_edit_drift_strip.png` (Before | After + Edit BBox | Red/Cyan Drift | Delta-E Heatmap).
+
+  5. `--mode turnaround` (Multiview `01_front` / `02_left` / `03_back` Pre-3D Alignment Guardrail):
+     - Audits head-top & foot-sole baseline lock across views before paying for Tripo MV / Hunyuan MV.
+     - Checks `Front (0 deg)` vs. horizontally mirrored `Back (180 deg)` Silhouette `IoU` to catch
+       flipped asymmetric hats/pouches/weapons on back views.
+     - Cross-correlates per-elevation (`Z = 0..100%`) `CIE L*a*b*` profiles to catch vertical belt/hem
+       landmark drift and cross-view palette shifts.
+     - Outputs `qa_turnaround_optics_strip.png`.
+
 Usage:
   python scripts/artcraft_qa_inspect.py --mode material --dir output/mat_cobble --out-dir output/qa_cobble
   python scripts/artcraft_qa_inspect.py --mode texture --dir output/tex_shield --mesh shield.glb --mask wear_mask.png
   python scripts/artcraft_qa_inspect.py --mode vector --input icon_camp.png --out-dir output/qa_icon_camp
+  python scripts/artcraft_qa_inspect.py --mode edit_drift --before living.png --after undead.png --out-dir output/qa_drift
+  python scripts/artcraft_qa_inspect.py --mode turnaround --front 01_front.png --side 02_left.png --back 03_back.png
 """
 
 from __future__ import annotations
@@ -1192,17 +1208,610 @@ def run_vector_optics(input_path: Path, out_dir: Path) -> VectorOpticsReport:
 
 
 # ---------------------------------------------------------------------------
+# 4. 2D Image Edit-Drift & Multiview Turnaround Data Optics
+# ---------------------------------------------------------------------------
+def _srgb_to_lab_d65(srgb: np.ndarray) -> np.ndarray:
+    """Convert (..., 3) float32 sRGB [0..1] array to perceptual CIE L*a*b* (D65)."""
+    lin = srgb_to_linear(np.clip(srgb, 0.0, 1.0))
+    x = lin[..., 0] * 0.4124564 + lin[..., 1] * 0.3575761 + lin[..., 2] * 0.1804375
+    y = lin[..., 0] * 0.2126729 + lin[..., 1] * 0.7151522 + lin[..., 2] * 0.0721750
+    z = lin[..., 0] * 0.0193339 + lin[..., 1] * 0.1191920 + lin[..., 2] * 0.9503041
+    xr, yr, zr = x / 0.95047, y / 1.00000, z / 1.08883
+    eps = 216.0 / 24389.0
+    kap = 24389.0 / 27.0
+    fx = np.where(xr > eps, np.cbrt(np.maximum(xr, 0.0)), (kap * xr + 16.0) / 116.0)
+    fy = np.where(yr > eps, np.cbrt(np.maximum(yr, 0.0)), (kap * yr + 16.0) / 116.0)
+    fz = np.where(zr > eps, np.cbrt(np.maximum(zr, 0.0)), (kap * zr + 16.0) / 116.0)
+    return np.stack([116.0 * fy - 16.0, 500.0 * (fx - fy), 200.0 * (fy - fz)], axis=-1).astype(np.float32)
+
+
+def _load_2d_srgb_rgba(path: Path, max_dim: int = 1024) -> np.ndarray:
+    pil = Image.open(path).convert("RGBA")
+    w, h = pil.size
+    if max(w, h) > max_dim:
+        sc = max_dim / float(max(w, h))
+        pil = pil.resize((max(32, int(round(w * sc))), max(32, int(round(h * sc)))), Image.Resampling.LANCZOS)
+    return np.array(pil, dtype=np.float32) / 255.0
+
+
+def _segment_2d_subject_mask(rgba: np.ndarray) -> np.ndarray:
+    """Segment subject foreground on either transparent RGBA cutouts or opaque studio cycloramas."""
+    h, w, _ = rgba.shape
+    alpha = rgba[:, :, 3]
+    if float(alpha.min()) < 0.15 and float(alpha.max()) > 0.70 and float(np.mean(alpha < 0.25)) > 0.03:
+        fg = alpha >= 0.35
+        cleaned = ndimage.binary_opening(fg, iterations=1)
+        return cleaned if np.any(cleaned) else fg
+
+    rgb = rgba[:, :, :3]
+    lum = 0.2126 * rgb[:, :, 0] + 0.7152 * rgb[:, :, 1] + 0.0722 * rgb[:, :, 2]
+    gx = ndimage.sobel(lum, axis=1) * 0.125
+    gy = ndimage.sobel(lum, axis=0) * 0.125
+    grad = np.hypot(gx, gy)
+
+    bx = max(3, int(round(w * 0.035)))
+    by = max(3, int(round(h * 0.025)))
+    side_strip = np.concatenate([rgb[:, :bx, :], rgb[:, w - bx :, :]], axis=1)
+    bg_row = ndimage.uniform_filter1d(np.median(side_strip, axis=1), size=11, axis=0, mode="nearest")[:, None, :]
+    dist = np.linalg.norm(rgb - bg_row, axis=2)
+
+    border = np.zeros((h, w), dtype=bool)
+    border[:by, :] = True
+    border[h - by :, :] = True
+    border[:, :bx] = True
+    border[:, w - bx :] = True
+    tol = max(0.055, min(0.20, float(np.percentile(dist[border], 90)) * 2.35))
+
+    walkable = (dist <= tol) & (grad <= 0.090)
+    seed = np.zeros((h, w), dtype=bool)
+    seed[0, :] = walkable[0, :]
+    seed[-1, :] = walkable[-1, :]
+    seed[:, 0] = walkable[:, 0]
+    seed[:, -1] = walkable[:, -1]
+    ext = ndimage.binary_propagation(seed, mask=walkable)
+    flat_pocket = (dist <= tol * 0.68) & ndimage.binary_erosion(grad <= 0.022, iterations=1)
+    fg = ~(ext | flat_pocket)
+    cleaned = ndimage.binary_opening(fg, iterations=1)
+    return cleaned if int(np.sum(cleaned)) >= 32 else fg
+
+
+def _fg_bbox_2d(mask: np.ndarray) -> tuple[int, int, int, int]:
+    ys, xs = np.where(mask)
+    if len(ys) == 0:
+        return 0, 0, mask.shape[1] - 1, mask.shape[0] - 1
+    return int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max())
+
+
+def _magma_heatmap_rgb(norm_val: np.ndarray) -> np.ndarray:
+    """Map [0..1] float32 scalar field to a crisp Dark-Navy -> Teal -> Gold -> Crimson/White heatmap."""
+    t = np.clip(norm_val, 0.0, 1.0)
+    stops_t = np.array([0.0, 0.25, 0.55, 0.82, 1.0], dtype=np.float32)
+    stops_rgb = np.array([
+        [0.08, 0.09, 0.14],
+        [0.10, 0.52, 0.68],
+        [0.95, 0.76, 0.18],
+        [0.95, 0.24, 0.22],
+        [1.00, 0.96, 0.92],
+    ], dtype=np.float32)
+    out = np.empty((*t.shape, 3), dtype=np.float32)
+    for ch in range(3):
+        out[..., ch] = np.interp(t, stops_t, stops_rgb[:, ch])
+    return out
+
+
+@dataclass
+class EditDriftOpticsReport:
+    status: str
+    mode: str
+    before_path: str
+    after_path: str
+    resolution: list[int]
+    pixel_locked_silhouette_iou: float
+    normalized_silhouette_iou: float
+    height_scale_drift_pct: float
+    center_shift_pct_xy: list[float]
+    worst_caliper_z_pct: int
+    worst_caliper_drift_pct: float
+    background_delta_e: float
+    foreground_mean_delta_e: float
+    foreground_p95_delta_e: float
+    foreground_mutated_pct: float
+    edit_region_bbox_norm: list[float]
+    structural_edge_correlation: float
+    flags: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+    contact_sheet_path: str = ""
+
+
+def run_edit_drift_optics(
+    before_path: Path,
+    after_path: Path,
+    out_dir: Path,
+    max_mutated_pct: float = 100.0,
+) -> EditDriftOpticsReport:
+    """Measure pixel-locked pose/proportion drift, background tint shift, and Delta-E mutation between Before & After."""
+    bef = _load_2d_srgb_rgba(before_path, max_dim=1024)
+    h, w, _ = bef.shape
+    aft_pil = Image.open(after_path).convert("RGBA")
+    if aft_pil.size != (w, h):
+        aft_pil = aft_pil.resize((w, h), Image.Resampling.LANCZOS)
+    aft = np.array(aft_pil, dtype=np.float32) / 255.0
+
+    m_bef = _segment_2d_subject_mask(bef)
+    m_aft = _segment_2d_subject_mask(aft)
+
+    inter_px = int(np.sum(m_bef & m_aft))
+    union_px = max(1, int(np.sum(m_bef | m_aft)))
+    raw_iou = inter_px / union_px
+
+    bx0, by0, bx1, by1 = _fg_bbox_2d(m_bef)
+    ax0, ay0, ax1, ay1 = _fg_bbox_2d(m_aft)
+    bh_fg = max(1, by1 - by0 + 1)
+    ah_fg = max(1, ay1 - ay0 + 1)
+    bw_fg = max(1, bx1 - bx0 + 1)
+    aw_fg = max(1, ax1 - ax0 + 1)
+
+    height_drift_pct = 100.0 * (ah_fg - bh_fg) / float(bh_fg)
+    cx_shift_pct = 100.0 * (0.5 * (ax0 + ax1) - 0.5 * (bx0 + bx1)) / float(w)
+    cy_shift_pct = 100.0 * (0.5 * (ay0 + ay1) - 0.5 * (by0 + by1)) / float(h)
+
+    # Height-normalized silhouette IoU & 10-band Z-calipers (separating framing shift from proportion warping)
+    norm_h = 384
+    norm_w = 384
+    fit_h = min(336, max(120, int((norm_w - 40) / max(bw_fg / bh_fg, aw_fg / ah_fg, 0.20))))
+
+    def _norm_mask(m: np.ndarray, bb: tuple[int, int, int, int]) -> np.ndarray:
+        x0, y0, x1, y1 = bb
+        crop = Image.fromarray((m[y0 : y1 + 1, x0 : x1 + 1].astype(np.uint8) * 255))
+        tw = max(2, min(norm_w - 8, int(round((x1 - x0 + 1) * (fit_h / max(1, y1 - y0 + 1))))))
+        res = np.array(crop.resize((tw, fit_h), Image.Resampling.BILINEAR)) >= 128
+        canvas_m = np.zeros((norm_h, norm_w), dtype=bool)
+        yt = (norm_h - fit_h) // 2
+        xl = (norm_w - tw) // 2
+        canvas_m[yt : yt + fit_h, xl : xl + tw] = res
+        return canvas_m
+
+    nm_bef = _norm_mask(m_bef, (bx0, by0, bx1, by1))
+    nm_aft = _norm_mask(m_aft, (ax0, ay0, ax1, ay1))
+    norm_iou = int(np.sum(nm_bef & nm_aft)) / max(1, int(np.sum(nm_bef | nm_aft)))
+
+    yt_n = (norm_h - fit_h) // 2
+    worst_z = 50
+    worst_z_err = 0.0
+    caliper_rows: list[tuple[int, int, float]] = []
+    for zp in (10, 20, 30, 40, 50, 58, 66, 74, 84, 93):
+        yc = int(round((yt_n + fit_h - 1) - (zp / 100.0) * (fit_h - 1)))
+        r0, r1 = max(yt_n, yc - 3), min(yt_n + fit_h, yc + 4)
+        wb = float(np.mean(np.sum(nm_bef[r0:r1, :], axis=1))) / float(fit_h)
+        wa = float(np.mean(np.sum(nm_aft[r0:r1, :], axis=1))) / float(fit_h)
+        err = 100.0 * (wa - wb) / max(wb, 0.025) if (wb > 0.01 or wa > 0.01) else 0.0
+        caliper_rows.append((zp, yc, err))
+        if wb >= 0.04 and abs(err) > abs(worst_z_err):
+            worst_z_err = err
+            worst_z = zp
+
+    # CIE L*a*b* Delta-E76 across foreground vs exterior background
+    lab_bef = _srgb_to_lab_d65(bef[:, :, :3])
+    lab_aft = _srgb_to_lab_d65(aft[:, :, :3])
+    delta_e = np.linalg.norm(lab_aft - lab_bef, axis=2)
+
+    bg_shared = (~m_bef) & (~m_aft)
+    fg_shared = m_bef & m_aft
+    fg_union = m_bef | m_aft
+    bg_de = float(np.median(delta_e[bg_shared])) if np.any(bg_shared) else 0.0
+    fg_mean_de = float(np.mean(delta_e[fg_union])) if np.any(fg_union) else 0.0
+    fg_p95_de = float(np.percentile(delta_e[fg_union], 95)) if np.any(fg_union) else 0.0
+    mutated_mask = fg_union & (delta_e > 6.0)
+    mutated_pct = 100.0 * float(np.sum(mutated_mask)) / max(1, int(np.sum(fg_union)))
+
+    strong_mut = fg_union & (delta_e > 10.0)
+    if int(np.sum(strong_mut)) >= 16:
+        mx0, my0, mx1, my1 = _fg_bbox_2d(strong_mut)
+        edit_bbox_norm = [round(mx0 / w, 3), round(my0 / h, 3), round(mx1 / w, 3), round(my1 / h, 3)]
+    else:
+        edit_bbox_norm = [0.0, 0.0, 0.0, 0.0]
+
+    # Sobel structural edge correlation (stays high on intentional color swaps, drops on anatomy hallucination)
+    lum_b = 0.2126 * bef[:, :, 0] + 0.7152 * bef[:, :, 1] + 0.0722 * bef[:, :, 2]
+    lum_a = 0.2126 * aft[:, :, 0] + 0.7152 * aft[:, :, 1] + 0.0722 * aft[:, :, 2]
+    eb = ndimage.gaussian_filter(np.hypot(ndimage.sobel(lum_b, 1), ndimage.sobel(lum_b, 0)), sigma=1.2)
+    ea = ndimage.gaussian_filter(np.hypot(ndimage.sobel(lum_a, 1), ndimage.sobel(lum_a, 0)), sigma=1.2)
+    interior = ndimage.binary_erosion(fg_shared, iterations=3)
+    if int(np.sum(interior)) >= 64 and float(np.std(eb[interior])) > 1e-4 and float(np.std(ea[interior])) > 1e-4:
+        edge_corr = float(np.corrcoef(eb[interior], ea[interior])[0, 1])
+        if math.isnan(edge_corr):
+            edge_corr = 0.0
+    else:
+        edge_corr = 1.0
+
+    flags: list[str] = []
+    warns: list[str] = []
+    if raw_iou < 0.80:
+        flags.append(f"PIXEL_LOCK_BROKEN_SILHOUETTE_DRIFT (pixel-locked IoU {raw_iou * 100:.1f}% < 80%)")
+    elif raw_iou < 0.92:
+        warns.append(f"MODERATE_POSE_OR_SILHOUETTE_DRIFT (pixel-locked IoU {raw_iou * 100:.1f}%)")
+
+    if abs(height_drift_pct) > 6.0:
+        flags.append(f"SUBJECT_SCALE_HEIGHT_DRIFT ({height_drift_pct:+.1f}% height change)")
+    elif abs(height_drift_pct) > 2.5:
+        warns.append(f"MINOR_HEIGHT_SCALE_DRIFT ({height_drift_pct:+.1f}%)")
+
+    if abs(worst_z_err) > 16.0:
+        warns.append(f"PROPORTION_CALIPER_DRIFT_AT_Z{worst_z} ({worst_z_err:+.1f}% width shift)")
+
+    if bg_de > 10.0:
+        flags.append(f"BACKGROUND_CYCLORAMA_SHIFT (backdrop median dE {bg_de:.1f} > 10.0)")
+    elif bg_de > 4.5:
+        warns.append(f"MINOR_BACKGROUND_TINT_DRIFT (backdrop median dE {bg_de:.1f})")
+
+    if mutated_pct > max_mutated_pct:
+        flags.append(
+            f"COLLATERAL_MUTATION_EXCEEDED ({mutated_pct:.1f}% foreground changed > budget {max_mutated_pct:.1f}%; mask edit to target region)"
+        )
+    elif mutated_pct < 1.0 and fg_p95_de < 4.0:
+        warns.append("NEAR_ZERO_EDIT_DELTA (mutated < 1.0% of foreground; prompt/denoise had minimal effect)")
+
+    if edge_corr < 0.52:
+        warns.append(f"LOW_STRUCTURAL_CREASE_RETENTION (edge corr {edge_corr:.2f}; folds/anatomy reshaped)")
+
+    status = "FAIL" if flags else ("WARN" if warns else "PASS")
+    rep = EditDriftOpticsReport(
+        status=status,
+        mode="edit_drift",
+        before_path=str(before_path),
+        after_path=str(after_path),
+        resolution=[w, h],
+        pixel_locked_silhouette_iou=round(raw_iou, 4),
+        normalized_silhouette_iou=round(norm_iou, 4),
+        height_scale_drift_pct=round(height_drift_pct, 2),
+        center_shift_pct_xy=[round(cx_shift_pct, 2), round(cy_shift_pct, 2)],
+        worst_caliper_z_pct=worst_z,
+        worst_caliper_drift_pct=round(worst_z_err, 1),
+        background_delta_e=round(bg_de, 2),
+        foreground_mean_delta_e=round(fg_mean_de, 2),
+        foreground_p95_delta_e=round(fg_p95_de, 2),
+        foreground_mutated_pct=round(mutated_pct, 2),
+        edit_region_bbox_norm=edit_bbox_norm,
+        structural_edge_correlation=round(edge_corr, 4),
+        flags=flags,
+        warnings=warns,
+    )
+
+    # Render 4-Panel `qa_edit_drift_strip.png`
+    pw = 384
+    ph = max(384, min(576, int(round(pw * (h / max(1, w))))))
+    bh_hdr = 56
+    canvas = Image.new("RGB", (pw * 4, bh_hdr + ph), (18, 20, 24))
+    draw = ImageDraw.Draw(canvas)
+
+    def _to_panel_rgb(rgba_arr: np.ndarray) -> Image.Image:
+        a = rgba_arr[:, :, 3:4]
+        bg = np.array([0.14, 0.15, 0.18], dtype=np.float32)[None, None, :]
+        comp = np.clip(rgba_arr[:, :, :3] * a + bg * (1.0 - a), 0.0, 1.0)
+        return Image.fromarray((comp * 255.0).astype(np.uint8)).resize((pw, ph), Image.Resampling.BILINEAR)
+
+    p1 = _to_panel_rgb(bef)
+    d1 = ImageDraw.Draw(p1)
+    d1.rectangle((bx0 * pw / w, by0 * ph / h, bx1 * pw / w, by1 * ph / h), outline=(90, 210, 130), width=1)
+    d1.text((10, 8), "1. ANCHOR (BEFORE)", fill=(240, 244, 250))
+    canvas.paste(p1, (0, bh_hdr))
+
+    p2 = _to_panel_rgb(aft)
+    d2 = ImageDraw.Draw(p2)
+    if edit_bbox_norm[2] > edit_bbox_norm[0]:
+        d2.rectangle(
+            (edit_bbox_norm[0] * pw, edit_bbox_norm[1] * ph, edit_bbox_norm[2] * pw, edit_bbox_norm[3] * ph),
+            outline=(250, 195, 55),
+            width=2,
+        )
+    d2.text((10, 8), f"2. EDITED (MUTATED {mutated_pct:.1f}%)", fill=(240, 244, 250))
+    canvas.paste(p2, (pw, bh_hdr))
+
+    # Panel 3: Pixel-Locked Silhouette Diff (Grey = Locked, Red = Added/Expanded, Cyan = Lost/Shrunk)
+    diff_rgb = np.full((h, w, 3), [28, 31, 37], dtype=np.uint8)
+    diff_rgb[m_bef & m_aft] = [196, 204, 216]
+    diff_rgb[m_aft & (~m_bef)] = [245, 62, 62]
+    diff_rgb[m_bef & (~m_aft)] = [36, 202, 246]
+    p3 = Image.fromarray(diff_rgb).resize((pw, ph), Image.Resampling.NEAREST)
+    d3 = ImageDraw.Draw(p3)
+    d3.text((10, 8), f"3. POSE LOCK IOU: {raw_iou * 100:.1f}% (RED=+ CYAN=-)", fill=(240, 244, 250))
+    d3.text((10, ph - 22), f"H DRIFT: {height_drift_pct:+.1f}% | WORST Z{worst_z}: {worst_z_err:+.1f}%", fill=(215, 222, 232))
+    canvas.paste(p3, (pw * 2, bh_hdr))
+
+    # Panel 4: CIE L*a*b* Delta-E Mutation Heatmap
+    heat_rgb = (_magma_heatmap_rgb(delta_e / 32.0) * 255.0).astype(np.uint8)
+    p4 = Image.fromarray(heat_rgb).resize((pw, ph), Image.Resampling.BILINEAR)
+    d4 = ImageDraw.Draw(p4)
+    d4.text((10, 8), f"4. LAB DELTA-E (FG {fg_mean_de:.1f} | BG {bg_de:.1f})", fill=(245, 246, 250))
+    d4.text((10, ph - 22), f"EDGE STRUCTURE CORR: {edge_corr:.2f}", fill=(235, 240, 248))
+    canvas.paste(p4, (pw * 3, bh_hdr))
+
+    st_col = (60, 230, 110) if status == "PASS" else ((245, 195, 55) if status == "WARN" else (245, 80, 80))
+    draw.text(
+        (14, 8),
+        f"DATA OPTICS (2D EDIT DRIFT): {status} | POSE IOU: {raw_iou * 100:.1f}% | FG MUTATED: {mutated_pct:.1f}% | EDGE CORR: {edge_corr:.2f} | BG dE: {bg_de:.1f}",
+        fill=st_col,
+    )
+    draw.text(
+        (14, 29),
+        f"FLAGS: {len(flags)} ({'; '.join(flags[:2]) or 'NONE'}) | WARNINGS: {len(warns)}",
+        fill=(210, 218, 228),
+    )
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_png = out_dir / "qa_edit_drift_strip.png"
+    canvas.save(out_png)
+    rep.contact_sheet_path = str(out_png)
+    (out_dir / "artcraft_optics_report.json").write_text(json.dumps(asdict(rep), indent=2), encoding="utf-8")
+    return rep
+
+
+@dataclass
+class TurnaroundOpticsReport:
+    status: str
+    mode: str
+    views_evaluated: list[str]
+    height_span_spread_pct: float
+    sole_baseline_spread_pct: float
+    crown_top_spread_pct: float
+    front_vs_mirrored_back_iou: float | None
+    vertical_landmark_shift_pct: float
+    cross_view_chroma_delta_ab: float
+    flags: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+    contact_sheet_path: str = ""
+
+
+def run_turnaround_optics(
+    front_path: Path,
+    side_path: Path,
+    out_dir: Path,
+    back_path: Path | None = None,
+) -> TurnaroundOpticsReport:
+    """
+    Audit multiview turnaround consistency (`01_front`, `02_left`, optional `03_back`) BEFORE spending
+    credits on Tripo H3.1 MV / Hunyuan 3D MV: checks baseline/crown height lock, Front-vs-Mirrored-Back
+    asymmetry inversion (catching flipped hats/pouches), and vertical Z-band landmark drift.
+    """
+    view_inputs: list[tuple[str, Path]] = [("FRONT", front_path), ("SIDE", side_path)]
+    if back_path is not None:
+        view_inputs.append(("BACK", back_path))
+
+    loaded_views: dict[str, tuple[np.ndarray, np.ndarray, tuple[int, int, int, int]]] = {}
+    base_rgba = _load_2d_srgb_rgba(front_path, max_dim=768)
+    th, tw, _ = base_rgba.shape
+
+    heights_norm: list[float] = []
+    soles_norm: list[float] = []
+    crowns_norm: list[float] = []
+    z_profiles_l: dict[str, np.ndarray] = {}
+    z_profiles_ab: dict[str, np.ndarray] = {}
+
+    for v_name, v_path in view_inputs:
+        pil = Image.open(v_path).convert("RGBA")
+        if pil.size != (tw, th):
+            pil = pil.resize((tw, th), Image.Resampling.LANCZOS)
+        rgba = np.array(pil, dtype=np.float32) / 255.0
+        fg = _segment_2d_subject_mask(rgba)
+        bb = _fg_bbox_2d(fg)
+        loaded_views[v_name] = (rgba, fg, bb)
+
+        x0, y0, x1, y1 = bb
+        crowns_norm.append(100.0 * y0 / float(th))
+        soles_norm.append(100.0 * y1 / float(th))
+        heights_norm.append(100.0 * (y1 - y0 + 1) / float(th))
+
+        # Build 100-bin vertical Z profile (from sole=0 to crown=99) of median CIE L*a*b*
+        lab = _srgb_to_lab_d65(rgba[:, :, :3])
+        prof_l = np.zeros(100, dtype=np.float32)
+        prof_ab = np.zeros((100, 2), dtype=np.float32)
+        fh = max(1, y1 - y0 + 1)
+        for zb in range(100):
+            r_hi = y1 - int(round((zb / 100.0) * (fh - 1)))
+            r_lo = max(y0, r_hi - max(1, fh // 80))
+            r_hi = min(y1 + 1, r_hi + max(1, fh // 80))
+            band_m = fg[r_lo:r_hi, :]
+            if np.any(band_m):
+                vals = lab[r_lo:r_hi, :][band_m]
+                prof_l[zb] = float(np.median(vals[:, 0]))
+                prof_ab[zb, 0] = float(np.median(vals[:, 1]))
+                prof_ab[zb, 1] = float(np.median(vals[:, 2]))
+        z_profiles_l[v_name] = prof_l
+        z_profiles_ab[v_name] = prof_ab
+
+    height_spread = max(heights_norm) - min(heights_norm)
+    sole_spread = max(soles_norm) - min(soles_norm)
+    crown_spread = max(crowns_norm) - min(crowns_norm)
+
+    # Front vs Horizontally-Mirrored Back Silhouette IoU (catches asymmetric hat/pouch/weapon mirror flips!)
+    fb_iou: float | None = None
+    fb_diff_panel: Image.Image | None = None
+    pw = 360
+    ph = max(384, min(540, int(round(pw * (th / max(1, tw))))))
+
+    if "BACK" in loaded_views:
+        _, fg_f, bb_f = loaded_views["FRONT"]
+        _, fg_b, bb_b = loaded_views["BACK"]
+        fit_h = 320
+        fw_f = max(2, min(pw - 16, int(round((bb_f[2] - bb_f[0] + 1) * (fit_h / max(1, bb_f[3] - bb_f[1] + 1))))))
+        fw_b = max(2, min(pw - 16, int(round((bb_b[2] - bb_b[0] + 1) * (fit_h / max(1, bb_b[3] - bb_b[1] + 1))))))
+
+        cf = np.array(
+            Image.fromarray((fg_f[bb_f[1] : bb_f[3] + 1, bb_f[0] : bb_f[2] + 1].astype(np.uint8) * 255)).resize(
+                (fw_f, fit_h), Image.Resampling.BILINEAR
+            )
+        ) >= 128
+        # Mirror Back horizontally so left/right world features align with Front!
+        cb_mir = np.array(
+            Image.fromarray((fg_b[bb_b[1] : bb_b[3] + 1, bb_b[0] : bb_b[2] + 1][:, ::-1].astype(np.uint8) * 255)).resize(
+                (fw_b, fit_h), Image.Resampling.BILINEAR
+            )
+        ) >= 128
+
+        mf_c = np.zeros((ph, pw), dtype=bool)
+        mb_c = np.zeros((ph, pw), dtype=bool)
+        yt = (ph - fit_h) // 2
+        mf_c[yt : yt + fit_h, (pw - fw_f) // 2 : (pw - fw_f) // 2 + fw_f] = cf
+        mb_c[yt : yt + fit_h, (pw - fw_b) // 2 : (pw - fw_b) // 2 + fw_b] = cb_mir
+        fb_iou = int(np.sum(mf_c & mb_c)) / max(1, int(np.sum(mf_c | mb_c)))
+
+        diff_arr = np.full((ph, pw, 3), [28, 31, 37], dtype=np.uint8)
+        diff_arr[mf_c & mb_c] = [196, 204, 216]
+        diff_arr[mb_c & (~mf_c)] = [245, 62, 62]   # Red = Back sticks out where Front didn't (flipped pouch/hat?)
+        diff_arr[mf_c & (~mb_c)] = [36, 202, 246]  # Cyan = Front feature missing on Mirrored Back
+        fb_diff_panel = Image.fromarray(diff_arr)
+        dfb = ImageDraw.Draw(fb_diff_panel)
+        dfb.text((10, 8), f"FRONT vs MIRROR-BACK IOU: {fb_iou * 100:.1f}%", fill=(240, 244, 250))
+        dfb.text((10, ph - 22), "CATCHES SWAPPED ASYMMETRIC PROPS/HATS", fill=(210, 218, 228))
+
+    # Estimate vertical landmark shift (lag -12..+12% Z maximizing vertical L*/chroma gradient correlation)
+    f_grad_z = np.abs(np.gradient(z_profiles_l["FRONT"])) + np.linalg.norm(np.gradient(z_profiles_ab["FRONT"], axis=0), axis=1)
+    max_shift_pct = 0.0
+    max_chroma_dab = 0.0
+    for other_k in [k for k in loaded_views if k != "FRONT"]:
+        o_grad_z = np.abs(np.gradient(z_profiles_l[other_k])) + np.linalg.norm(np.gradient(z_profiles_ab[other_k], axis=0), axis=1)
+        best_lag = 0
+        best_score = -1e9
+        # Focus on interior body landmarks Z=12%..88% (exclude extreme toe/crown tips)
+        ref_seg = f_grad_z[12:88]
+        for lag in range(-10, 11):
+            o_seg = o_grad_z[12 + lag : 88 + lag]
+            sc = float(np.dot(ref_seg, o_seg)) - abs(lag) * 0.02 * float(np.dot(ref_seg, ref_seg) + 1e-5)
+            if sc > best_score:
+                best_score = sc
+                best_lag = lag
+        if abs(best_lag) > abs(max_shift_pct):
+            max_shift_pct = float(best_lag)
+        dab = float(np.hypot(
+            np.median(z_profiles_ab[other_k][:, 0]) - np.median(z_profiles_ab["FRONT"][:, 0]),
+            np.median(z_profiles_ab[other_k][:, 1]) - np.median(z_profiles_ab["FRONT"][:, 1]),
+        ))
+        max_chroma_dab = max(max_chroma_dab, dab)
+
+    flags: list[str] = []
+    warns: list[str] = []
+    if height_spread > 6.0 or sole_spread > 4.5:
+        flags.append(
+            f"TURNAROUND_BASELINE_OR_SCALE_MISMATCH (height spread {height_spread:.1f}%, sole spread {sole_spread:.1f}%; re-slice with slice_turnaround_upscale.py)"
+        )
+    elif height_spread > 2.5 or sole_spread > 2.0:
+        warns.append(f"MINOR_TURNAROUND_BASELINE_DRIFT (height spread {height_spread:.1f}%, sole spread {sole_spread:.1f}%)")
+
+    if fb_iou is not None:
+        if fb_iou < 0.72:
+            flags.append(
+                f"FRONT_BACK_ASYMMETRY_FLIP_SUSPECT (Front vs Mirrored-Back IoU {fb_iou * 100:.1f}% < 72%; check swapped hat/weapon/pouch side)"
+            )
+        elif fb_iou < 0.83:
+            warns.append(f"FRONT_BACK_SILHOUETTE_DRIFT (Front vs Mirrored-Back IoU {fb_iou * 100:.1f}%)")
+
+    if abs(max_shift_pct) >= 6.0:
+        warns.append(f"VERTICAL_LANDMARK_BELT_OR_HEM_SHIFT ({max_shift_pct:+.0f}% Z offset across views)")
+    if max_chroma_dab > 14.0:
+        warns.append(f"CROSS_VIEW_PALETTE_CHROMA_SHIFT (CIE LAB dAB {max_chroma_dab:.1f})")
+
+    status = "FAIL" if flags else ("WARN" if warns else "PASS")
+    rep = TurnaroundOpticsReport(
+        status=status,
+        mode="turnaround",
+        views_evaluated=[v for v, _ in view_inputs],
+        height_span_spread_pct=round(height_spread, 2),
+        sole_baseline_spread_pct=round(sole_spread, 2),
+        crown_top_spread_pct=round(crown_spread, 2),
+        front_vs_mirrored_back_iou=round(fb_iou, 4) if fb_iou is not None else None,
+        vertical_landmark_shift_pct=round(max_shift_pct, 1),
+        cross_view_chroma_delta_ab=round(max_chroma_dab, 2),
+        flags=flags,
+        warnings=warns,
+    )
+
+    # Assemble `qa_turnaround_optics_strip.png`
+    n_cols = len(view_inputs) + (1 if fb_diff_panel is not None else 0)
+    bh_hdr = 56
+    canvas = Image.new("RGB", (pw * n_cols, bh_hdr + ph), (18, 20, 24))
+    draw = ImageDraw.Draw(canvas)
+
+    _, _, bb_front = loaded_views["FRONT"]
+    y_crown_px = int(round(bb_front[1] * ph / float(th)))
+    y_sole_px = int(round(bb_front[3] * ph / float(th)))
+
+    for idx, (v_name, _) in enumerate(view_inputs):
+        rgba, _, bb = loaded_views[v_name]
+        a = rgba[:, :, 3:4]
+        bg = np.array([0.14, 0.15, 0.18], dtype=np.float32)[None, None, :]
+        comp = np.clip(rgba[:, :, :3] * a + bg * (1.0 - a), 0.0, 1.0)
+        p_img = Image.fromarray((comp * 255.0).astype(np.uint8)).resize((pw, ph), Image.Resampling.BILINEAR)
+        dp = ImageDraw.Draw(p_img)
+        # Draw Front reference crown & sole green laser lines + Z=25/50/75% guides across every view!
+        dp.line((0, y_crown_px, pw, y_crown_px), fill=(70, 235, 130), width=1)
+        dp.line((0, y_sole_px, pw, y_sole_px), fill=(70, 235, 130), width=1)
+        for zf in (0.25, 0.50, 0.75):
+            yg = int(round(y_sole_px - zf * (y_sole_px - y_crown_px)))
+            for xg in range(0, pw, 12):
+                dp.line((xg, yg, min(pw, xg + 6), yg), fill=(110, 125, 145), width=1)
+        # Draw this view's actual top/bottom ticks in amber if drifted
+        vy0 = int(round(bb[1] * ph / float(th)))
+        vy1 = int(round(bb[3] * ph / float(th)))
+        if abs(vy0 - y_crown_px) > 3 or abs(vy1 - y_sole_px) > 3:
+            dp.line((0, vy0, pw, vy0), fill=(250, 180, 50), width=1)
+            dp.line((0, vy1, pw, vy1), fill=(250, 180, 50), width=1)
+        dp.text((10, 8), f"{v_name} (H: {100.0 * (bb[3] - bb[1] + 1) / th:.1f}%)", fill=(240, 244, 250))
+        canvas.paste(p_img, (idx * pw, bh_hdr))
+
+    if fb_diff_panel is not None:
+        canvas.paste(fb_diff_panel, (len(view_inputs) * pw, bh_hdr))
+
+    st_col = (60, 230, 110) if status == "PASS" else ((245, 195, 55) if status == "WARN" else (245, 80, 80))
+    fb_str = f"{fb_iou * 100:.1f}%" if fb_iou is not None else "N/A"
+    draw.text(
+        (14, 8),
+        f"DATA OPTICS (TURNAROUND): {status} | H SPREAD: {height_spread:.1f}% | SOLE SPREAD: {sole_spread:.1f}% | F/B MIRROR IOU: {fb_str} | Z SHIFT: {max_shift_pct:+.0f}%",
+        fill=st_col,
+    )
+    draw.text(
+        (14, 29),
+        f"FLAGS: {len(flags)} ({'; '.join(flags[:2]) or 'NONE'}) | WARNINGS: {len(warns)}",
+        fill=(210, 218, 228),
+    )
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_png = out_dir / "qa_turnaround_optics_strip.png"
+    canvas.save(out_png)
+    rep.contact_sheet_path = str(out_png)
+    (out_dir / "artcraft_optics_report.json").write_text(json.dumps(asdict(rep), indent=2), encoding="utf-8")
+    return rep
+
+
+# ---------------------------------------------------------------------------
 # CLI Entry Point
 # ---------------------------------------------------------------------------
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Agent Data Optics for MaterialCraft, TextureCraft, and VectorCraft")
-    parser.add_argument("--mode", required=True, choices=["material", "texture", "vector"], help="ArtCraft inspection lens")
+    parser = argparse.ArgumentParser(
+        description="Data Optics for MaterialCraft, TextureCraft, VectorCraft, 2D I2I Edit-Drift, and Multiview Turnarounds"
+    )
+    parser.add_argument(
+        "--mode",
+        required=True,
+        choices=["material", "texture", "vector", "edit_drift", "turnaround"],
+        help="Data Optics inspection lens",
+    )
     parser.add_argument("--dir", "--input-dir", dest="dir", default="", help="Folder of exported PBR maps (for --mode material or --mode texture)")
     parser.add_argument("--mesh", default="", help="3D mesh path (.glb/.fbx/.obj) for --mode texture active-UV & seam-normal optics")
     parser.add_argument("--material", default="", help="Optional material / Texture Set name filter for multi-material meshes (auto-detected when omitted)")
     parser.add_argument("--mask", default="", help="Optional exported layer mask PNG (from TextureCraft `mask.export`)")
     parser.add_argument("--input", default="", help="Input rendered PNG icon/artboard (for --mode vector)")
-    parser.add_argument("--out-dir", default="", help="Output directory for artcraft_optics_report.json and diagnostic strip PNG")
+    parser.add_argument("--before", default="", help="Anchor/Before 2D image path (for --mode edit_drift)")
+    parser.add_argument("--after", default="", help="Edited/After 2D image path (for --mode edit_drift)")
+    parser.add_argument(
+        "--max-mutated-pct",
+        type=float,
+        default=100.0,
+        help="Optional max allowed percent of foreground with CIE LAB dE > 6 before flagging collateral drift (e.g. 35 for localized edits)",
+    )
+    parser.add_argument("--front", default="", help="Front 0-deg image path (for --mode turnaround)")
+    parser.add_argument("--side", default="", help="Left/Right 90-deg image path (for --mode turnaround)")
+    parser.add_argument("--back", default="", help="Optional Back 180-deg image path (for --mode turnaround)")
+    parser.add_argument("--out-dir", default="", help="Output directory for JSON report and diagnostic strip PNG")
     parser.add_argument("--strict", action="store_true", help="Exit with code 1 when status == FAIL")
     args = parser.parse_args()
 
@@ -1224,7 +1833,7 @@ def main() -> int:
         out_dir = Path(args.out_dir).resolve() if args.out_dir else (Path.cwd() / "output" / f"optics_tex_{mesh_p.stem}").resolve()
         rep = run_texture_optics(in_dir, mesh_p, out_dir, mask_p, material_filter=args.material)
 
-    else:
+    elif args.mode == "vector":
         if not args.input:
             sys.stderr.write("ERROR: --mode vector requires --input <rendered_icon.png>\n")
             return 2
@@ -1232,7 +1841,26 @@ def main() -> int:
         out_dir = Path(args.out_dir).resolve() if args.out_dir else (Path.cwd() / "output" / f"optics_vec_{in_p.stem}").resolve()
         rep = run_vector_optics(in_p, out_dir)
 
-    print(f"\n=== ARTCRAFT DATA OPTICS ({args.mode.upper()}) ===")
+    elif args.mode == "edit_drift":
+        if not args.before or not args.after:
+            sys.stderr.write("ERROR: --mode edit_drift requires --before <anchor.png> and --after <edited.png>\n")
+            return 2
+        bef_p = Path(args.before).resolve()
+        aft_p = Path(args.after).resolve()
+        out_dir = Path(args.out_dir).resolve() if args.out_dir else (Path.cwd() / "output" / f"optics_drift_{aft_p.stem}").resolve()
+        rep = run_edit_drift_optics(bef_p, aft_p, out_dir, max_mutated_pct=float(args.max_mutated_pct))
+
+    else:
+        if not args.front or not args.side:
+            sys.stderr.write("ERROR: --mode turnaround requires --front <01_front.png> and --side <02_left.png>\n")
+            return 2
+        front_p = Path(args.front).resolve()
+        side_p = Path(args.side).resolve()
+        back_p = Path(args.back).resolve() if args.back else None
+        out_dir = Path(args.out_dir).resolve() if args.out_dir else (Path.cwd() / "output" / f"optics_turn_{front_p.stem}").resolve()
+        rep = run_turnaround_optics(front_p, side_p, out_dir, back_p)
+
+    print(f"\n=== DATA OPTICS ({args.mode.upper()}) ===")
     print(json.dumps(asdict(rep), indent=2))
     if args.strict and rep.status == "FAIL":
         return 1

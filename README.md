@@ -1,6 +1,6 @@
 # GameAssetPipeline
 
-Reusable 3D art, PBR polish, game SFX mastering, and Unreal Engine 5.9 production skills & scripts — forged in production on **Chess Cascade** and structured to drop into any game project.
+Reusable 3D art, PBR polish, **Data Optics** (deterministic multi-buffer & pixel metrology for AI agents), game SFX mastering, and Unreal Engine 5.9 production skills & scripts — forged in production and structured to drop into any game project.
 
 ## Contents
 
@@ -9,17 +9,18 @@ GameAssetPipeline/
 ├── README.md
 ├── .env.example                          # API key template (FAL_KEY, ELEVENLABS_API_KEY)
 ├── skills/
-│   ├── ue-3d-asset-pipeline/SKILL.md          # Multi-view turnarounds, fal.ai/ComfyUI 3D, Blender 5.3, UE 5.9 import
-│   ├── artcraft-data-optics/SKILL.md          # Post-cook numerical metrology for MaterialCraft, TextureCraft & VectorCraft
+│   ├── ue-3d-asset-pipeline/SKILL.md          # Multi-view turnarounds, fal.ai/ComfyUI 3D, Blender 5.3, UE 5.9 import & Data Optics
+│   ├── artcraft-data-optics/SKILL.md          # Data Optics for MaterialCraft, TextureCraft, VectorCraft, 2D I2I Edit-Drift & Turnarounds
 │   ├── ue-modular-seams-and-metahuman/SKILL.md # UE 5.6-5.9 modular character, MetaHuman BlendableBody, outfit & glTF seam runbook
 │   └── game-sfx-pipeline/SKILL.md             # ElevenLabs v3 PCM, atomic prompts, RMS mastering & listening QA
 ├── scripts/
+│   ├── data_optics.py                    # Unified Data Optics CLI router across all 7 2D, ArtCraft, Blender 3D & UE 5.9 GPU lenses
 │   ├── run_flux3_character.py            # Local RTX 4090 FLUX.3 Klein 2K Front & 1-page turnaround generator
 │   ├── slice_turnaround_upscale.py       # Stage 3 cyclorama turnaround slicer, 4x-UltraSharp upscaler & baseline QA
 │   ├── run_fal_3d.py                     # Paid fal.ai 3D runner (Tripo H3.1 MV, Hunyuan 3.6 MV, Rodin, Meshy)
-│   ├── mesh_qa_inspect.py                # Gate 1: Headless Blender 5.3 topology Z-slices, PBR mud QA & Clay/Normal/PBR AOV sheet
-│   ├── ue_gpu_asset_qa.py                # Gate 2: Zero-compile UE 5.9 float32 G-Buffer, pinhole, HDR & GPU motion validator
-│   ├── artcraft_qa_inspect.py            # ArtCraft Data Optics: seamless tile-wrap, 3D UV-seam normal & 24px HUD icon QA
+│   ├── mesh_qa_inspect.py                # Data Optics (`mesh` / Gate 1): Blender 5.3 topology, PBR mud, AOVs & 2D Ref IoU/Z-calipers
+│   ├── ue_gpu_asset_qa.py                # Data Optics (`ue_gpu` / Gate 2): UE 5.9 D3D12 float32 G-Buffer, pinhole, HDR & GPU motion
+│   ├── artcraft_qa_inspect.py            # Data Optics (`material`/`texture`/`vector`/`edit_drift`/`turnaround`)
 │   ├── sfx_qa_master.py                  # Role-based active-RMS mastering, onset trim & de-harshing
 │   └── run_blender.ps1                   # Blender 5.3 OptiX launcher (keeps optix7cache.db out of repo root)
 └── rules/
@@ -65,22 +66,38 @@ Copy-Item ".\rules\*" "<YourGame>\.agents\rules\" -Force
 | `rodin` | Hyper3D Rodin v2.5 | `$0.40` | Budget delighted PBR |
 | `meshy` | Meshy 7.1 | `$1.20` | 4K geometry comparison |
 
+## Data Optics — Unified 7-Lens Deterministic Agent Verification (`scripts/data_optics.py`)
+
+Vision models squint at single PNG screenshots and rationalize away subtle seams, baked lighting mud, `I2I` pose drift, or UE5 fallback shaders. **Data Optics** pairs uncamouflaged multi-angle/multi-buffer contact sheets with deterministic floating-point metrology across 7 lenses:
+
+| Lens (`data_optics.py <lens>`) | Target Stage | Key Failure Modes Caught |
+| :--- | :--- | :--- |
+| **`edit_drift`** | 2D `I2I` (`FLUX.3` / `PhotoCraft`) | Telephone-game pose/scale drift (`IoU`), cyclorama tint shift, collateral `CIE L*a*b*` mutation outside target region |
+| **`turnaround`** | Pre-3D Multiview (`01_front..03_back`) | Crown/sole baseline mismatch, flipped asymmetric props/hats (`Front` vs `Mirrored-Back` `IoU`), vertical belt/hem drift |
+| **`material`** | `MaterialCraft` PBR exports | `3x3` periodic tile-wrap cliffs, Lumen coal/snow albedo traps, dead/crushed height & roughness channels |
+| **`texture`** | `TextureCraft` 3D bakes & masks | `< 4 px` UV mip-bleed gutters, unfolded Darboux 3D UV-seam normal jumps (`+Y` vs `-Y`), dead `0%` / flooded `>88%` masks |
+| **`vector`** | `VectorCraft` UI / map icons | Artboard edge clipping, Dark-HUD & Light-Parchment WCAG contrast, `64/32/24 px` fuzz & counter-hole collapse |
+| **`mesh`** *(Gate 1)* | Blender 5.3 3D + 2D Ref Match | Floating trash, webbed thighs, baked-AO albedo mud, Raw Clay/Normal AOVs, and `--ref-front/side/back` `IoU` + `Z`-calipers |
+| **`ue_gpu`** *(Gate 2)* | UE 5.9 D3D12 Headless / MCP | `WorldGridMaterial` / `DefaultTexture` checkerboards, float32 depth pinholes/cracks, HDR clipping, frozen VAT/anim or skinning spikes |
+
 ```powershell
-# Dry-run cost check (zero spend):
+# Dry-run fal.ai cost check (zero spend):
 python scripts\run_fal_3d.py --image front.jpg --left left.jpg --back back.jpg --slug hero_prop --models tripo_mv --dry-run
 
-# Gate 1 — Pre-UE headless Blender 5.3 topology, PBR mud & 3-row Clay/Normal/PBR AOV audit:
-python scripts\mesh_qa_inspect.py --input polished_hero.glb --mode auto --out-dir output\qa_hero --strict
+# 2D I2I Edit-Drift & Pre-3D Turnaround Optics:
+python scripts\data_optics.py edit_drift --before living.png --after wounded.png --max-mutated-pct 35 --strict
+python scripts\data_optics.py turnaround --front 01_front.png --side 02_left.png --back 03_back.png --strict
 
-# Gate 2 — Post-import headless UE 5.9 D3D12 G-Buffer, pinhole & animated GPU motion audit:
-python scripts\ue_gpu_asset_qa.py --uproject "<Game>.uproject" --asset "/Game/Chars/SK_Hero" --anim "/Game/Anims/AS_Walk" --out-dir output\ue_qa_hero --strict
+# ArtCraft 2D/3D/Vector Optics:
+python scripts\data_optics.py material --dir output\mat_export --out-dir output\optics_mat --strict
+python scripts\data_optics.py texture --dir output\tex_export --mesh hero.glb --out-dir output\optics_tex --strict
+python scripts\data_optics.py vector --input output\map_pin.png --out-dir output\optics_vec --strict
 
-# ArtCraft Data Optics — MaterialCraft tile-wrap, TextureCraft 3D UV-seam normals, VectorCraft 24px HUD QA:
-python scripts\artcraft_qa_inspect.py --mode material --dir output\mat_export --out-dir output\optics_mat --strict
-python scripts\artcraft_qa_inspect.py --mode texture --dir output\tex_export --mesh hero.glb --out-dir output\optics_tex --strict
-python scripts\artcraft_qa_inspect.py --mode vector --input output\map_pin.png --out-dir output\optics_vec --strict
+# 3D Gate 1 (Blender 5.3 + 2D Reference IoU/Z-Calipers) & Gate 2 (UE 5.9 D3D12 G-Buffer & Motion):
+python scripts\data_optics.py mesh --input polished_hero.glb --ref-front 01_front.png --ref-side 02_left.png --out-dir output\qa_hero --strict
+python scripts\data_optics.py ue_gpu --uproject "<Game>.uproject" --asset "/Game/Chars/SK_Hero" --anim "/Game/Anims/AS_Walk" --out-dir output\ue_qa_hero --strict
 ```
 
 ## Optional Companion MCP Suite (ArtCraft + Data Optics)
 
-If you use the open-source **ArtCraft** desktop suite (`VectorCraft`, `MaterialCraft`, `TextureCraft`, `PhotoCraft`), each app ships a headless `*-cli` binary with a built-in `mcp` stdio server. Pair them with `skills/artcraft-data-optics/SKILL.md` (`scripts/artcraft_qa_inspect.py`) for deterministic post-cook verification across procedural tileable PBR (`MaterialCraft`), 3D active-UV & seam-normal baking (`TextureCraft`), and multi-scale HUD/minimap icons (`VectorCraft`).
+If you use the open-source **ArtCraft** desktop suite (`VectorCraft`, `MaterialCraft`, `TextureCraft`, `PhotoCraft`), each app ships a headless `*-cli` binary with a built-in `mcp` stdio server. Pair them with `skills/artcraft-data-optics/SKILL.md` (`scripts/data_optics.py`) for deterministic post-cook verification across procedural tileable PBR (`MaterialCraft`), 3D active-UV & seam-normal baking (`TextureCraft`), multi-scale HUD/minimap icons (`VectorCraft`), and layered/diffusion edits (`PhotoCraft` / `FLUX.3`).
