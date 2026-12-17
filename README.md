@@ -20,6 +20,10 @@ GameAssetPipeline/
 │   ├── run_fal_3d.py                     # Paid fal.ai 3D runner (Tripo H3.1 MV, Hunyuan 3.6 MV, Rodin, Meshy)
 │   ├── mesh_qa_inspect.py                # Data Optics (`mesh` / Gate 1): Blender 5.3 topology, PBR mud, AOVs & 2D Ref IoU/Z-calipers
 │   ├── ue_gpu_asset_qa.py                # Data Optics (`ue_gpu` / Gate 2): UE 5.9 D3D12 float32 G-Buffer, pinhole, HDR & GPU motion
+│   ├── ue_export_metahuman_ref.py        # UE 5.9 headless MetaHuman CombinedSkelMesh + bone landmark exporter
+│   ├── prep_metahuman_garment.py         # Blender 5.3 open-shell garment prep, 5-slice arm fit, PBR bake & MetaHuman weights
+│   ├── ue_package_metahuman_outfit.py    # UE 5.9 Option B packager (UChaosClothAsset + UChaosOutfitAsset + WardrobeItem)
+│   ├── ue_verify_metahuman_outfit.py     # UE 5.9 multi-build ResizeOutfitTemplate + PhysicsPainter Gate 2 D3D12 verifier
 │   ├── artcraft_qa_inspect.py            # Data Optics (`material`/`texture`/`vector`/`ui`/`edit_drift`/`turnaround`)
 │   ├── sfx_qa_master.py                  # Role-based active-RMS mastering, onset trim & de-harshing
 │   └── run_blender.ps1                   # Blender 5.3 OptiX launcher (keeps optix7cache.db out of repo root)
