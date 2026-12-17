@@ -141,12 +141,30 @@ def discover_pbr_maps(folder: Path) -> dict[str, Path]:
         ("emissive", ("emissive", "emission", "_emit")),
     ]
 
+    suffix_exact: list[tuple[str, tuple[str, ...]]] = [
+        ("baseColor", ("_bc", "_d", "_c")),
+        ("normal", ("_n",)),
+        ("orm", ("_orm", "_mr")),
+        ("roughness", ("_r",)),
+        ("metallic", ("_m",)),
+        ("ambientOcclusion", ("_ao",)),
+    ]
+
     for f in files:
         stem = f.stem.lower()
+        if stem.startswith("qa_") or stem.startswith("_tmp_"):
+            continue
+        matched = False
         for key, tokens in patterns:
             if key not in found and any(tok in stem for tok in tokens):
                 found[key] = f
+                matched = True
                 break
+        if not matched:
+            for key, sfx_tuple in suffix_exact:
+                if key not in found and any(stem.endswith(sfx) for sfx in sfx_tuple):
+                    found[key] = f
+                    break
     return found
 
 

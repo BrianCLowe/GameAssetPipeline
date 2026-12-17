@@ -256,6 +256,8 @@ class MeshQAReport:
     largest_island_tri_fraction: float
     floating_trash_island_count: int
     non_manifold_edge_ratio: float
+    inconsistent_winding_edge_ratio: float
+    open_boundary_edge_count: int
     degenerate_triangle_count: int
     radial_outward_normal_score: float
     unbeveled_sharp_edge_ratio: float
@@ -426,6 +428,8 @@ def compute_welded_islands_and_topology(
     # Edge manifold & sharp-edge bevel audit
     total_edges = max(1, len(bm.edges))
     non_manifold_edges = 0
+    open_boundary_edges = 0
+    inconsistent_winding_edges = 0
     interior_edges = 0
     unbeveled_sharp_edges = 0
     sharp_rad = math.radians(55.0)
@@ -436,8 +440,12 @@ def compute_welded_islands_and_topology(
         n_lf = len(lf)
         if n_lf > 2 or n_lf == 0:
             non_manifold_edges += 1
+        elif n_lf == 1:
+            open_boundary_edges += 1
         elif n_lf == 2:
             interior_edges += 1
+            if not e.is_contiguous:
+                inconsistent_winding_edges += 1
             f0, f1 = lf[0], lf[1]
             if f0.normal.length_squared > 1e-10 and f1.normal.length_squared > 1e-10:
                 angle = f0.normal.angle(f1.normal, 0.0)
@@ -477,6 +485,8 @@ def compute_welded_islands_and_topology(
         "largest_island_tri_fraction": round(largest_frac, 4),
         "floating_trash_island_count": trash_count,
         "non_manifold_edge_ratio": round(non_manifold_edges / total_edges, 5),
+        "inconsistent_winding_edge_ratio": round(inconsistent_winding_edges / max(1, interior_edges), 5),
+        "open_boundary_edge_count": open_boundary_edges,
         "degenerate_triangle_count": degen_tris,
         "radial_outward_normal_score": round(outward_score, 4),
         "unbeveled_sharp_edge_ratio": round(unbeveled_sharp_edges / max(1, interior_edges), 4),
@@ -1303,55 +1313,70 @@ def _load_image_srgb_rgba_top_down(path: Path, max_dim: int = 768) -> np.ndarray
     return rgba
 
 
-def _extract_reference_fg_mask(srgb_rgba: np.ndarray) -> np.ndarray:
+def _extract_reference_fg_mask(srgb_rgba: np.ndarray, strip_white_mannequin: bool = False) -> np.ndarray:
     """Extract foreground mask from either transparent RGBA PNGs or opaque cyclorama/studio portraits."""
     h, w, _ = srgb_rgba.shape
     alpha = srgb_rgba[:, :, 3]
+    rgb = srgb_rgba[:, :, :3]
+    lum = 0.2126 * rgb[:, :, 0] + 0.7152 * rgb[:, :, 1] + 0.0722 * rgb[:, :, 2]
+
     if float(np.min(alpha)) < 0.15 and float(np.max(alpha)) > 0.70 and float(np.mean(alpha < 0.25)) > 0.03:
         fg = alpha >= 0.35
         cleaned = _morph_dilate4(_morph_erode4(fg))
-        return cleaned if np.any(cleaned) else fg
+        out_fg = cleaned if np.any(cleaned) else fg
+    else:
+        grad = _sobel_mag(lum)
 
-    rgb = srgb_rgba[:, :, :3]
-    lum = 0.2126 * rgb[:, :, 0] + 0.7152 * rgb[:, :, 1] + 0.0722 * rgb[:, :, 2]
-    grad = _sobel_mag(lum)
+        bx = max(2, int(round(w * 0.035)))
+        by = max(2, int(round(h * 0.025)))
+        side_strip = np.concatenate([rgb[:, :bx, :], rgb[:, w - bx :, :]], axis=1)
+        bg_row = np.median(side_strip, axis=1, keepdims=True)  # (H, 1, 3)
+        # Smooth row backdrop vertically with a 9-row window
+        pad_bg = np.pad(bg_row, ((4, 4), (0, 0), (0, 0)), mode="edge")
+        bg_row_smooth = sum(pad_bg[i : i + h] for i in range(9)) / 9.0
 
-    bx = max(2, int(round(w * 0.035)))
-    by = max(2, int(round(h * 0.025)))
-    side_strip = np.concatenate([rgb[:, :bx, :], rgb[:, w - bx :, :]], axis=1)
-    bg_row = np.median(side_strip, axis=1, keepdims=True)  # (H, 1, 3)
-    # Smooth row backdrop vertically with a 9-row window
-    pad_bg = np.pad(bg_row, ((4, 4), (0, 0), (0, 0)), mode="edge")
-    bg_row_smooth = sum(pad_bg[i : i + h] for i in range(9)) / 9.0
+        dist = np.linalg.norm(rgb - bg_row_smooth, axis=2)
+        border_mask = np.zeros((h, w), dtype=bool)
+        border_mask[:by, :] = True
+        border_mask[h - by :, :] = True
+        border_mask[:, :bx] = True
+        border_mask[:, w - bx :] = True
+        b_p90 = float(np.percentile(dist[border_mask], 90)) if np.any(border_mask) else 0.03
+        tol = max(0.055, min(0.20, b_p90 * 2.35))
 
-    dist = np.linalg.norm(rgb - bg_row_smooth, axis=2)
-    border_mask = np.zeros((h, w), dtype=bool)
-    border_mask[:by, :] = True
-    border_mask[h - by :, :] = True
-    border_mask[:, :bx] = True
-    border_mask[:, w - bx :] = True
-    b_p90 = float(np.percentile(dist[border_mask], 90)) if np.any(border_mask) else 0.03
-    tol = max(0.055, min(0.20, b_p90 * 2.35))
+        walkable = (dist <= tol) & (grad <= 0.090)
+        ext = np.zeros((h, w), dtype=bool)
+        ext[0, :] = walkable[0, :]
+        ext[-1, :] = walkable[-1, :]
+        ext[:, 0] = walkable[:, 0]
+        ext[:, -1] = walkable[:, -1]
 
-    walkable = (dist <= tol) & (grad <= 0.090)
-    ext = np.zeros((h, w), dtype=bool)
-    ext[0, :] = walkable[0, :]
-    ext[-1, :] = walkable[-1, :]
-    ext[:, 0] = walkable[:, 0]
-    ext[:, -1] = walkable[:, -1]
+        max_iters = h + w
+        for _ in range(max_iters):
+            nxt = _morph_dilate4(ext) & walkable
+            if np.array_equal(nxt, ext):
+                break
+            ext = nxt
 
-    max_iters = h + w
-    for _ in range(max_iters):
-        nxt = _morph_dilate4(ext) & walkable
-        if np.array_equal(nxt, ext):
-            break
-        ext = nxt
+        # Punch out enclosed completely flat cyclorama pockets (e.g., inside closed parrying rings or arm-hip loops)
+        flat_interior_bg = (dist <= tol * 0.68) & _morph_erode4(grad <= 0.022)
+        fg = ~(ext | flat_interior_bg)
+        cleaned = _morph_dilate4(_morph_erode4(fg))
+        out_fg = cleaned if int(np.sum(cleaned)) >= 32 else fg
 
-    # Punch out enclosed completely flat cyclorama pockets (e.g., inside closed parrying rings or arm-hip loops)
-    flat_interior_bg = (dist <= tol * 0.68) & _morph_erode4(grad <= 0.022)
-    fg = ~(ext | flat_interior_bg)
-    cleaned = _morph_dilate4(_morph_erode4(fg))
-    return cleaned if int(np.sum(cleaned)) >= 32 else fg
+    if strip_white_mannequin and int(np.sum(out_fg)) >= 64:
+        cmax = np.max(rgb, axis=2)
+        cmin = np.min(rgb, axis=2)
+        sat = np.where(cmax > 1e-4, (cmax - cmin) / cmax, 0.0)
+        mannequin_px = out_fg & (lum > 0.76) & (sat < 0.09)
+        m_frac = float(np.sum(mannequin_px)) / float(np.sum(out_fg))
+        if 0.03 <= m_frac <= 0.70:
+            g_only = out_fg & (~mannequin_px)
+            g_clean = _morph_dilate4(_morph_erode4(g_only))
+            if int(np.sum(g_clean)) >= 64:
+                out_fg = g_clean
+
+    return out_fg
 
 
 def _fg_bbox_and_aspect(mask: np.ndarray) -> tuple[int, int, int, int, float]:
@@ -1428,6 +1453,7 @@ def evaluate_reference_matching(
     front_axis: str = "-Y",
     use_ortho: bool = False,
     samples: int = 20,
+    strip_white_mannequin: bool = False,
 ) -> tuple[list[ReferenceViewMetric], Path | None]:
     """
     Render eye-level (elev=0 deg) telephoto (85mm) or orthographic Lit PBR + Shading Normal passes
@@ -1556,7 +1582,7 @@ def evaluate_reference_matching(
 
         mesh_mask_raw = pbr_rgba[:, :, 3] >= 0.35
         ref_rgba_raw = _load_image_srgb_rgba_top_down(ref_path, max_dim=768)
-        ref_mask_raw = _extract_reference_fg_mask(ref_rgba_raw)
+        ref_mask_raw = _extract_reference_fg_mask(ref_rgba_raw, strip_white_mannequin=strip_white_mannequin)
 
         rb0, rb1, rx0, rx1, ref_aspect = _fg_bbox_and_aspect(ref_mask_raw)
         mb0, mb1, mx0, mx1, mesh_aspect = _fg_bbox_and_aspect(mesh_mask_raw)
@@ -1827,15 +1853,27 @@ def evaluate_qa_rules(report: MeshQAReport) -> None:
         report.status = "FAIL"
         return
 
-    # Sole-to-Z=0 ground snap check
-    if abs(report.sole_z_offset_mm) > 25.0:
-        flags.append(f"SOLE_OFF_GROUND_Z ({report.sole_z_offset_mm:+.1f} mm; snap min Z to 0)")
-    elif abs(report.sole_z_offset_mm) > 5.0:
-        warns.append(f"SOLE_SLIGHT_Z_OFFSET ({report.sole_z_offset_mm:+.1f} mm)")
+    # Sole-to-Z=0 ground snap check (garments sit at skeletal bind height above Z=0)
+    if report.resolved_mode == "garment":
+        if report.bounds_min_m[2] < -0.025 or report.bounds_max_m[2] > 2.30:
+            flags.append(
+                f"GARMENT_METRIC_Z_BOUNDS_INVALID (Z=[{report.bounds_min_m[2]:.3f}..{report.bounds_max_m[2]:.3f}] m; expected skeletal bind elevation in 0..2.2 m)"
+            )
+    else:
+        if abs(report.sole_z_offset_mm) > 25.0:
+            flags.append(f"SOLE_OFF_GROUND_Z ({report.sole_z_offset_mm:+.1f} mm; snap min Z to 0)")
+        elif abs(report.sole_z_offset_mm) > 5.0:
+            warns.append(f"SOLE_SLIGHT_Z_OFFSET ({report.sole_z_offset_mm:+.1f} mm)")
 
     # Floating disconnected trash islands
     if report.floating_trash_island_count > 0:
         flags.append(f"FLOATING_TRASH_ISLANDS ({report.floating_trash_island_count} stray micro-islands)")
+
+    # Broken neighboring face winding contiguity (mixed flipped faces)
+    if report.inconsistent_winding_edge_ratio > 0.002:
+        flags.append(
+            f"BROKEN_FACE_WINDING_CONTIGUITY ({report.inconsistent_winding_edge_ratio * 100:.2f}% interior edges oppose neighbor winding)"
+        )
 
     # Inside-out inverted normals or heavy non-manifold geometry
     if report.radial_outward_normal_score < 0.62:
@@ -1874,6 +1912,18 @@ def evaluate_qa_rules(report: MeshQAReport) -> None:
         # At 73% height in A-pose, torso + left arm + right arm should yield >= 3 loops unless wearing a cape/poncho
         if chest == 1 and report.width_to_depth_ratio >= 1.45:
             flags.append("WEBBED_ARMPITS_OR_FUSED_SLEEVES_AT_73PCT_Z (single merged torso+arm cross-section loop)")
+
+    elif report.resolved_mode == "garment":
+        if report.open_boundary_edge_count < 12:
+            flags.append(
+                f"CLOSED_SOLID_GARMENT_SHELL ({report.open_boundary_edge_count} open boundary edges; expected open collar/cuff/hem loops)"
+            )
+        if report.non_manifold_edge_ratio > 0.002:
+            flags.append(
+                f"GARMENT_NON_MANIFOLD_EDGES ({report.non_manifold_edge_ratio * 100:.2f}% > 0.20%; check double-wall collapse)"
+            )
+        if report.bilateral_x_symmetry_ratio < 0.72:
+            warns.append(f"GARMENT_X_ASYMMETRY (symmetry ratio {report.bilateral_x_symmetry_ratio:.2f})")
 
     elif report.resolved_mode == "hard_surface":
         if report.unbeveled_sharp_edge_ratio > 0.30:
@@ -1934,7 +1984,7 @@ def parse_cli_args() -> argparse.Namespace:
     parser.add_argument("--input", required=True, help="Path to .glb, .gltf, .fbx, .obj, or .blend asset")
     parser.add_argument(
         "--mode",
-        choices=["auto", "biped", "prop", "hard_surface"],
+        choices=["auto", "biped", "garment", "prop", "hard_surface"],
         default="auto",
         help="Asset inspection profile (default: auto)",
     )
@@ -2069,6 +2119,7 @@ def main() -> int:
             front_axis=args.front_axis,
             use_ortho=bool(args.ref_ortho),
             samples=max(8, args.samples),
+            strip_white_mannequin=(resolved_mode == "garment"),
         )
         report.reference_views = ref_metrics
         if ref_sheet:

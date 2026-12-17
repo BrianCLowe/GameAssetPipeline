@@ -46,7 +46,7 @@ def import_skm(fbx_path: Path, dest_path: str, asset_name: str, skel: unreal.Ske
     opt.mesh_type_to_import = unreal.FBXImportType.FBXIT_SKELETAL_MESH
     opt.skeleton = skel
     opt.skeletal_mesh_import_data.normal_import_method = unreal.FBXNormalImportMethod.FBXNIM_IMPORT_NORMALS
-    opt.skeletal_mesh_import_data.import_mesh_lo_ds = False
+    opt.skeletal_mesh_import_data.import_mesh_lods = False
 
     task = unreal.AssetImportTask()
     task.filename = str(fbx_path)
@@ -110,14 +110,16 @@ def create_dual_wired_cloth_material(
         mat_name, dest_path, unreal.Material, unreal.MaterialFactoryNew()
     )
     mat.set_editor_property("two_sided", True)
-    mat.set_editor_property("used_with_skeletal_mesh", True)
-    for usage_prop in ("used_with_clothing", "used_with_chaos_cloth"):
+    MEL = unreal.MaterialEditingLibrary
+    for usage_flag in (
+        unreal.MaterialUsage.MATUSAGE_SKELETAL_MESH,
+        unreal.MaterialUsage.MATUSAGE_CLOTHING,
+        unreal.MaterialUsage.MATUSAGE_MORPH_TARGETS,
+    ):
         try:
-            mat.set_editor_property(usage_prop, True)
+            MEL.set_base_material_usage(mat, usage_flag, True)
         except Exception:
             pass
-
-    MEL = unreal.MaterialEditingLibrary
 
     s_bc = MEL.create_material_expression(mat, unreal.MaterialExpressionTextureSample, -420, -240)
     s_bc.texture = t_bc
@@ -131,29 +133,29 @@ def create_dual_wired_cloth_material(
     s_n.texture = t_n
     s_n.sampler_type = unreal.MaterialSamplerType.SAMPLERTYPE_NORMAL
 
-    # Classic root pins (works when r.Substrate=0)
-    MEL.connect_material_property(s_bc, "RGB", unreal.MaterialProperty.MP_BASE_COLOR)
-    MEL.connect_material_property(s_orm, "B", unreal.MaterialProperty.MP_METALLIC)
-    MEL.connect_material_property(s_orm, "G", unreal.MaterialProperty.MP_ROUGHNESS)
-    MEL.connect_material_property(s_orm, "R", unreal.MaterialProperty.MP_AMBIENT_OCCLUSION)
-    MEL.connect_material_property(s_n, "RGB", unreal.MaterialProperty.MP_NORMAL)
+    c_spec = MEL.create_material_expression(mat, unreal.MaterialExpressionConstant, -420, 180)
+    # Matte woven peasant wool: Specular <= 0.025 keeps F0 = 0.002 << 0.02 (and UE5 EnvBRDF F90 = 4*Spec <= 0.10),
+    # eliminating 85-90 deg grazing-angle chrome Fresnel glare under Lumen Hardware Ray-Traced reflections!
+    c_spec.set_editor_property("r", 0.025)
 
-    # Substrate MP_FRONT_MATERIAL wiring (works when r.Substrate=1 in UE 5.9)
-    try:
-        slab = MEL.create_material_expression(mat, unreal.MaterialExpressionSubstrateSlabBSDF, -120, -80)
-        MEL.connect_material_expressions(s_bc, "RGB", slab, "DiffuseAlbedo")
-        MEL.connect_material_expressions(s_orm, "G", slab, "Roughness")
-        # Substrate F0/Metalness or Fuzz; wire Metallic -> F0/Specular? Let's check pins safely
-        for pin_name in ("F0", "Metalness", "Metallic"):
-            try:
-                MEL.connect_material_expressions(s_orm, "B", slab, pin_name)
-                break
-            except Exception:
-                pass
-        MEL.connect_material_expressions(s_n, "RGB", slab, "Normal")
-        MEL.connect_material_property(slab, "BSDF", unreal.MaterialProperty.MP_FRONT_MATERIAL)
-    except Exception as exc:
-        log(f"Substrate wiring fallback note: {exc}")
+    use_substrate = unreal.SystemLibrary.get_console_variable_int_value("r.Substrate") != 0
+    if not use_substrate:
+        MEL.connect_material_property(s_bc, "RGB", unreal.MaterialProperty.MP_BASE_COLOR)
+        MEL.connect_material_property(s_orm, "B", unreal.MaterialProperty.MP_METALLIC)
+        MEL.connect_material_property(c_spec, "", unreal.MaterialProperty.MP_SPECULAR)
+        MEL.connect_material_property(s_orm, "G", unreal.MaterialProperty.MP_ROUGHNESS)
+        MEL.connect_material_property(s_orm, "R", unreal.MaterialProperty.MP_AMBIENT_OCCLUSION)
+        MEL.connect_material_property(s_n, "RGB", unreal.MaterialProperty.MP_NORMAL)
+    else:
+        ssm = MEL.create_material_expression(mat, unreal.MaterialExpressionSubstrateShadingModels, -120, -80)
+        MEL.connect_material_expressions(s_bc, "RGB", ssm, "BaseColor")
+        MEL.connect_material_expressions(s_orm, "B", ssm, "Metallic")
+        MEL.connect_material_expressions(c_spec, "", ssm, "Specular")
+        MEL.connect_material_expressions(s_orm, "G", ssm, "Roughness")
+        MEL.connect_material_expressions(s_n, "RGB", ssm, "Normal")
+        ok_front = MEL.connect_material_property(ssm, "", unreal.MaterialProperty.MP_FRONT_MATERIAL)
+        MEL.connect_material_property(s_orm, "R", unreal.MaterialProperty.MP_AMBIENT_OCCLUSION)
+        log(f"Substrate MP_FRONT_MATERIAL connected: {ok_front}")
 
     MEL.recompile_material(mat)
     unreal.EditorAssetLibrary.save_loaded_asset(mat)
@@ -250,6 +252,15 @@ def main() -> None:
     if phys_ref:
         df_sub.set_node_properties(ca_df, "SetPhysicsAsset", {"PhysicsAsset": phys_ref.get_path_name()})
     unreal.DataflowBlueprintLibrary.regenerate_asset_from_dataflow(ca_asset)
+    # Apply PhysicsPainter "Dress" cloth region segmentation (collar/bodice/sleeve kinematic hold + swaying skirt)
+    # BEFORE building OA_<Slug> so resized outfits inherit clean MaxDistance cloth weights!
+    try:
+        pp_agent = unreal.get_editor_subsystem(unreal.PhysicsPainterAgentSubsystem)
+        if pp_agent:
+            regions = pp_agent.auto_segment_garment_cloth(ca_asset, "Dress")
+            log(f"PhysicsPainter auto_segment_garment_cloth('Dress') -> {regions} regions on {ca_asset.get_name()}")
+    except Exception as exc:
+        log(f"PhysicsPainter cloth segmentation note: {exc}")
     unreal.EditorAssetLibrary.save_loaded_asset(ca_asset)
     log(f"Created & regenerated ChaosClothAsset: {ca_asset.get_path_name()}")
 

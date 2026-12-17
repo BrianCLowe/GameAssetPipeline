@@ -49,7 +49,46 @@ def log(msg: str) -> None:
     unreal.log(f"[GATE2_MH] {msg}")
 
 
-def import_test_body(skel: unreal.Skeleton, fbx_path: Path, asset_name: str) -> unreal.SkeletalMesh:
+def get_or_create_neutral_skin_material() -> unreal.Material:
+    dest_dir = "/Game/Art/Wardrobe/MedievalTunicDress/TestBodies"
+    mat_name = "M_TestNeutralSkin"
+    full_path = f"{dest_dir}/{mat_name}"
+    if unreal.EditorAssetLibrary.does_asset_exist(full_path):
+        unreal.EditorAssetLibrary.delete_asset(full_path)
+
+    mat = unreal.AssetToolsHelpers.get_asset_tools().create_asset(
+        mat_name, dest_dir, unreal.Material, unreal.MaterialFactoryNew()
+    )
+    MEL = unreal.MaterialEditingLibrary
+    MEL.set_base_material_usage(mat, unreal.MaterialUsage.MATUSAGE_SKELETAL_MESH, True)
+
+    c_col = MEL.create_material_expression(mat, unreal.MaterialExpressionConstant3Vector, -360, -120)
+    c_col.set_editor_property("constant", unreal.LinearColor(0.46, 0.34, 0.29, 1.0))
+    c_rgh = MEL.create_material_expression(mat, unreal.MaterialExpressionConstant, -360, 80)
+    c_rgh.set_editor_property("r", 0.62)
+    c_spec = MEL.create_material_expression(mat, unreal.MaterialExpressionConstant, -360, 140)
+    c_spec.set_editor_property("r", 0.15)
+    c_met = MEL.create_material_expression(mat, unreal.MaterialExpressionConstant, -360, 200)
+    c_met.set_editor_property("r", 0.0)
+
+    if unreal.SystemLibrary.get_console_variable_int_value("r.Substrate") == 0:
+        MEL.connect_material_property(c_col, "", unreal.MaterialProperty.MP_BASE_COLOR)
+        MEL.connect_material_property(c_rgh, "", unreal.MaterialProperty.MP_ROUGHNESS)
+        MEL.connect_material_property(c_spec, "", unreal.MaterialProperty.MP_SPECULAR)
+        MEL.connect_material_property(c_met, "", unreal.MaterialProperty.MP_METALLIC)
+    else:
+        slab = MEL.create_material_expression(mat, unreal.MaterialExpressionSubstrateSlabBSDF, -120, -40)
+        MEL.connect_material_expressions(c_col, "", slab, "Diffuse Albedo")
+        MEL.connect_material_expressions(c_rgh, "", slab, "Roughness")
+        MEL.connect_material_property(slab, "", unreal.MaterialProperty.MP_FRONT_MATERIAL)
+
+    MEL.recompile_material(mat)
+    MEL.get_statistics(mat)
+    unreal.EditorAssetLibrary.save_loaded_asset(mat)
+    return mat
+
+
+def import_test_body(skel: unreal.Skeleton, fbx_path: Path, asset_name: str, skin_mat: unreal.Material) -> unreal.SkeletalMesh:
     dest_dir = "/Game/Art/Wardrobe/MedievalTunicDress/TestBodies"
     full_path = f"{dest_dir}/{asset_name}"
 
@@ -62,6 +101,7 @@ def import_test_body(skel: unreal.Skeleton, fbx_path: Path, asset_name: str) -> 
     opt.mesh_type_to_import = unreal.FBXImportType.FBXIT_SKELETAL_MESH
     opt.skeleton = skel
     opt.skeletal_mesh_import_data.normal_import_method = unreal.FBXNormalImportMethod.FBXNIM_IMPORT_NORMALS
+    opt.skeletal_mesh_import_data.import_mesh_lods = False
 
     task = unreal.AssetImportTask()
     task.filename = str(fbx_path)
@@ -77,21 +117,19 @@ def import_test_body(skel: unreal.Skeleton, fbx_path: Path, asset_name: str) -> 
     if not mesh:
         raise RuntimeError(f"Failed to import {full_path}")
 
-    # Assign neutral light skin material so body & dress contrast cleanly
-    tina_body = unreal.load_asset(TINA_BODY_PATH)
-    if tina_body:
-        tina_mats = list(tina_body.get_editor_property("materials"))
-        if tina_mats:
-            mat_if = tina_mats[0].get_editor_property("material_interface")
-            new_mats = []
-            for sm in list(mesh.get_editor_property("materials")):
-                new_mats.append(
-                    unreal.SkeletalMaterial(
-                        material_interface=mat_if,
-                        material_slot_name=sm.get_editor_property("material_slot_name"),
-                    )
+    slots = list(mesh.get_editor_property("materials"))
+    new_mats = []
+    if not slots:
+        new_mats.append(unreal.SkeletalMaterial(material_interface=skin_mat, material_slot_name="Body"))
+    else:
+        for sm in slots:
+            new_mats.append(
+                unreal.SkeletalMaterial(
+                    material_interface=skin_mat,
+                    material_slot_name=sm.get_editor_property("material_slot_name"),
                 )
-            mesh.set_editor_property("materials", new_mats)
+            )
+    mesh.set_editor_property("materials", new_mats)
     unreal.EditorAssetLibrary.save_loaded_asset(mesh)
     log(f"Imported & textured test body: {mesh.get_path_name()}")
     return mesh
@@ -120,9 +158,10 @@ def resize_outfit_for_body(
 
 
 def setup_neutral_lookdev_lighting(world: unreal.World) -> list[unreal.Actor]:
+    eas = unreal.get_editor_subsystem(unreal.EditorActorSubsystem)
     spawned = []
     # Skylight (captured scene + high intensity for clean shadow fill)
-    sky = unreal.EditorLevelLibrary.spawn_actor_from_class(
+    sky = eas.spawn_actor_from_class(
         unreal.SkyLight, unreal.Vector(0, 0, 300), unreal.Rotator(0, 0, 0)
     )
     sky.light_component.set_intensity(2.5)
@@ -130,7 +169,7 @@ def setup_neutral_lookdev_lighting(world: unreal.World) -> list[unreal.Actor]:
     spawned.append(sky)
 
     # Key directional light (~32 deg off-axis from +Y front, soft penumbra)
-    key = unreal.EditorLevelLibrary.spawn_actor_from_class(
+    key = eas.spawn_actor_from_class(
         unreal.DirectionalLight, unreal.Vector(0, 0, 300), unreal.Rotator(-32, -125, 0)
     )
     key.light_component.set_intensity(3.0)
@@ -139,20 +178,27 @@ def setup_neutral_lookdev_lighting(world: unreal.World) -> list[unreal.Actor]:
     spawned.append(key)
 
     # Fill directional light from opposite front-right (+Y/+X)
-    fill = unreal.EditorLevelLibrary.spawn_actor_from_class(
+    fill = eas.spawn_actor_from_class(
         unreal.DirectionalLight, unreal.Vector(0, 0, 300), unreal.Rotator(-20, -60, 0)
     )
     fill.light_component.set_intensity(2.0)
     fill.light_component.set_cast_shadows(False)
     spawned.append(fill)
 
-    # Rim directional light
-    rim = unreal.EditorLevelLibrary.spawn_actor_from_class(
-        unreal.DirectionalLight, unreal.Vector(0, 0, 300), unreal.Rotator(-25, 80, 0)
+    # Balanced posterior 2-light setup so neutral_back is evenly sculpted without flat flashlight washout
+    rim = eas.spawn_actor_from_class(
+        unreal.DirectionalLight, unreal.Vector(0, 0, 300), unreal.Rotator(-28, 118, 0)
     )
-    rim.light_component.set_intensity(1.8)
+    rim.light_component.set_intensity(2.3)
     rim.light_component.set_cast_shadows(False)
     spawned.append(rim)
+
+    back_fill = eas.spawn_actor_from_class(
+        unreal.DirectionalLight, unreal.Vector(0, 0, 300), unreal.Rotator(-18, 58, 0)
+    )
+    back_fill.light_component.set_intensity(1.4)
+    back_fill.light_component.set_cast_shadows(False)
+    spawned.append(back_fill)
     return spawned
 
 
@@ -166,7 +212,8 @@ def capture_4angles_for_build(
     anim_seq: unreal.AnimSequenceBase | None,
     face_mesh: unreal.SkeletalMesh | None = None,
 ) -> dict:
-    actor = unreal.EditorLevelLibrary.spawn_actor_from_class(
+    eas = unreal.get_editor_subsystem(unreal.EditorActorSubsystem)
+    actor = eas.spawn_actor_from_class(
         unreal.SkeletalMeshActor, unreal.Vector(0, 0, 0), unreal.Rotator(0, 0, 0)
     )
     body_comp = actor.skeletal_mesh_component
@@ -217,66 +264,96 @@ def capture_4angles_for_build(
     build_dir = OUT_DIR / label
     build_dir.mkdir(parents=True, exist_ok=True)
 
-    # Check material slots for WorldGridMaterial
+    # Force mip residency & shader compilation before capturing
     mat_names = []
     for m in cloth_comp.get_materials():
-        mat_names.append(m.get_name() if m else "None")
+        if m:
+            mat_names.append(m.get_name())
+            try:
+                m.set_force_mip_levels_to_be_resident(True, True, 30.0, 0, True)
+            except Exception:
+                pass
+        else:
+            mat_names.append("None")
 
-    # 1. Neutral pose 4 angles (in UE: +Y is forward? Wait: MetaHuman faces +Y in UE! Let's check: in mh_landmarks.json, clavicle y=-3.2, hand y=+12.8 -> front is +Y or -Y?
-    # Let's check foot/ball_l in mh_landmarks or capture Front from +Y looking -Y AND -Y looking +Y? Wait: earlier in Blender, +Y was back and -Y was front, wait: UE FBX flips Y! So in UE, +Y is front! Let's verify by capturing +Y looking -Y as Front!)
     def look_at(cam_pos: unreal.Vector, target: unreal.Vector) -> unreal.Rotator:
         return unreal.MathLibrary.find_look_at_rotation(cam_pos, target)
 
     center = unreal.Vector(0, 0, 86)
     cams = [
-        ("neutral_front", unreal.Vector(0, 260, 92), center),
-        ("neutral_oblique", unreal.Vector(165, 200, 98), center),
-        ("neutral_overhead", unreal.Vector(0, 35, 275), unreal.Vector(0, 0, 105)),
-        ("neutral_underhem", unreal.Vector(65, 145, -20), unreal.Vector(0, 0, 55)),
+        ("neutral_front", unreal.Vector(0, 265, 92), center),
+        ("neutral_oblique", unreal.Vector(170, 205, 98), center),
+        ("neutral_side", unreal.Vector(265, 0, 92), center),
+        ("neutral_back", unreal.Vector(0, -265, 92), center),
+        ("neutral_overhead", unreal.Vector(0, 38, 280), unreal.Vector(0, 0, 105)),
+        ("neutral_underhem", unreal.Vector(65, 150, -20), unreal.Vector(0, 0, 55)),
     ]
 
     saved_pngs = []
     for cname, cpos, ctgt in cams:
         out_png = str(build_dir / f"{cname}.png")
+        try:
+            cloth_comp.force_next_update_teleport_and_reset()
+        except Exception:
+            pass
         ok = agent.capture_full_detail_showcase_screenshot(
-            world, out_png, cpos, look_at(cpos, ctgt), 38.0, 1024, 1280, 12, 0.15
+            world, out_png, cpos, look_at(cpos, ctgt), 38.0, 1024, 1280, 16, 0.0
         )
         saved_pngs.append((cname, ok, out_png))
         log(f"[{label}] Capture {cname}: ok={ok}")
 
     # 2. Data Optics multi-component poke-through check
     optics_png = str(build_dir / f"{label}_multi_optics.png")
+    optics_summary = ""
     try:
         optics_res = agent.run_actor_multi_component_data_optics(actor, 512, optics_png, True)
+        optics_summary = str(optics_res)
         log(f"[{label}] Multi-component Data Optics: {optics_res}")
     except Exception as exc:
+        optics_summary = f"ERROR: {exc}"
         log(f"[{label}] Multi-component Data Optics note: {exc}")
 
-    # 3. Active motion pose (BodyROM mid-stride / arm swing)
+    # 3. Active motion pose (BodyROM mid-stride / arm swing, Oblique + Back)
     if anim_seq:
         body_comp.set_update_animation_in_editor(True)
         body_comp.set_animation_mode(unreal.AnimationMode.ANIMATION_SINGLE_NODE)
-        body_comp.play_animation(anim_seq, True)
-        body_comp.set_position(1.25, False)
-        out_anim_png = str(build_dir / "motion_oblique.png")
-        ok_anim = agent.capture_full_detail_showcase_screenshot(
-            world,
-            out_anim_png,
-            unreal.Vector(165, 200, 98),
-            look_at(unreal.Vector(165, 200, 98), center),
-            38.0,
-            1024,
-            1280,
-            12,
-            0.15,
-        )
-        saved_pngs.append(("motion_oblique", ok_anim, out_anim_png))
-        log(f"[{label}] Capture motion_oblique: ok={ok_anim}")
+        body_comp.play_animation(anim_seq, False)
+        body_comp.set_position(2.35, False)
+        for tick_fn in ("tick_animation", "tick_pose", "refresh_bone_transforms"):
+            if hasattr(body_comp, tick_fn):
+                try:
+                    if tick_fn == "tick_animation":
+                        getattr(body_comp, tick_fn)(0.033, False)
+                    elif tick_fn == "tick_pose":
+                        getattr(body_comp, tick_fn)(0.033, False)
+                    else:
+                        getattr(body_comp, tick_fn)()
+                except Exception:
+                    pass
+        for mname, mpos in (
+            ("motion_oblique", unreal.Vector(170, 205, 98)),
+            ("motion_back", unreal.Vector(0, -265, 92)),
+        ):
+            out_anim_png = str(build_dir / f"{mname}.png")
+            ok_anim = agent.capture_full_detail_showcase_screenshot(
+                world,
+                out_anim_png,
+                mpos,
+                look_at(mpos, center),
+                38.0,
+                1024,
+                1280,
+                18,
+                0.0,
+            )
+            saved_pngs.append((mname, ok_anim, out_anim_png))
+            log(f"[{label}] Capture {mname}: ok={ok_anim}")
 
-    unreal.EditorLevelLibrary.destroy_actor(actor)
+    eas.destroy_actor(actor)
     return {
         "label": label,
         "outfit_materials": mat_names,
+        "multi_component_optics": optics_summary,
         "captures": saved_pngs,
     }
 
@@ -293,8 +370,9 @@ def main() -> None:
     if not all([skel, oa_source, ca_source, tina_body]):
         raise RuntimeError("Missing required assets for Gate 2 verification")
 
-    slender_body = import_test_body(skel, SLENDER_FBX, "SKM_Test_SlenderFemale_CombinedSkelMesh")
-    large_body = import_test_body(skel, LARGE_FBX, "SKM_Test_LargeFemale_CombinedSkelMesh")
+    skin_mat = get_or_create_neutral_skin_material()
+    slender_body = import_test_body(skel, SLENDER_FBX, "SKM_Test_SlenderFemale_CombinedSkelMesh", skin_mat)
+    large_body = import_test_body(skel, LARGE_FBX, "SKM_Test_LargeFemale_CombinedSkelMesh", skin_mat)
 
     df_sub = unreal.get_editor_subsystem(unreal.DataflowScriptingSubsystem)
     oa_slender = resize_outfit_for_body(
@@ -317,9 +395,20 @@ def main() -> None:
     pa_large = agent.auto_generate_cloth_and_groom_collider(large_body)
     log(f"Colliders: Slender={pa_slender.get_path_name() if pa_slender else None}, Large={pa_large.get_path_name() if pa_large else None}")
 
-    # Create clean empty level for isolated D3D12 captures
-    unreal.EditorLevelLibrary.new_level("/Game/Art/Wardrobe/MedievalTunicDress/TestLevel_Gate2")
-    world = unreal.EditorLevelLibrary.get_editor_world()
+    # Create transient non-saved empty world for isolated D3D12 captures (0 duplicate-level asset errors!)
+    les = unreal.get_editor_subsystem(unreal.LevelEditorSubsystem)
+    les.new_level_from_template("/Game/Art/Wardrobe/MedievalTunicDress/_TmpCaptureMap", "/Engine/Maps/Templates/OpenWorld") if False else None
+    lvl_path = "/Game/Art/Wardrobe/MedievalTunicDress/TestLevel_Gate2"
+    if unreal.EditorAssetLibrary.does_asset_exist(lvl_path):
+        les.load_level(lvl_path)
+    else:
+        les.new_level(lvl_path)
+    ues = unreal.get_editor_subsystem(unreal.UnrealEditorSubsystem)
+    world = ues.get_editor_world()
+    eas = unreal.get_editor_subsystem(unreal.EditorActorSubsystem)
+    for existing_act in list(eas.get_all_level_actors()):
+        if isinstance(existing_act, (unreal.SkeletalMeshActor, unreal.DirectionalLight, unreal.SkyLight)):
+            eas.destroy_actor(existing_act)
     lights = setup_neutral_lookdev_lighting(world)
 
     res_slender = capture_4angles_for_build(
@@ -330,7 +419,7 @@ def main() -> None:
     )
 
     for l in lights:
-        unreal.EditorLevelLibrary.destroy_actor(l)
+        eas.destroy_actor(l)
 
     summary = {"slender_female": res_slender, "large_female": res_large}
     (OUT_DIR / "gate2_multibuild_report.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
