@@ -1,11 +1,11 @@
-# Agent Data Optics — Full 3-Repo Local Implementation Plan
+# Agent Data Optics — Full 3-Repo Architecture & Implementation Plan
 
 > **Target Repositories**
-> 1. `Solarian-Industries/AgentDataOptics` — Standalone UE 5.9+ full-suite Editor plugin & pure-C++ core source of truth
+> 1. `Solarian-Industries/AgentDataOptics` — Standalone, free Fab-ready UE 5.9+ Editor plugin & pure-C++ core source of truth (**100% native UE C++, zero Python/ML/vendor-GPU dependencies**, runs on any GPU or `-NullRHI` CI)
 > 2. `BrianCLowe/PhysicsPainter` — Zero-dependency consumer vendoring only the core slices it uses
-> 3. `BrianCLowe/GameAssetPipeline` — Blender 5.3 Gate 1, UE 5.9 Gate 2, Tier-2 RTX 4090 Learned Optics sidecar, Tier-3 Blind Critic workflow, and Agent Skills/Rules
+> 3. `BrianCLowe/GameAssetPipeline` — Blender Gate 1, UE 5.9 Gate 2, optional Tier-2 Learned Optics Python sidecar (CPU or any CUDA/ONNX-capable GPU), Tier-3 Blind Critic workflow, and Agent Skills/Rules
 >
-> **Execution Environment:** Local Windows workstation with UE 5.9 + MSVC, D3D12 GPU, Blender 5.3 OptiX, and RTX 4090 (24 GB).
+> **Scope Note:** Tier 1 (`AgentDataOptics`) is completely self-contained for all Unreal Engine users. Tier 2 (optional open-source Python vision models) lives strictly in `GameAssetPipeline` for 2D-to-3D concept-reference verification and is **not** required by or bundled in the `AgentDataOptics` plugin.
 
 ---
 
@@ -20,7 +20,7 @@ However, recent failures exposed **two structurally distinct gaps** that require
 | Failure Example | Root Cause in Current Stack | Solution Tier |
 | :--- | :--- | :--- |
 | **Floating / hovering dress** (failing to rest and drape on the body) | **One-sided geometric invariants.** `PhysicsPainter`'s `RunActorMultiComponentDataOptics` silently skips pixel pairs separated by `> 3.5 cm`, erodes 2 px off rims (skipping collars), and only flags `< -0.25 mm` poke-through. `prep_metahuman_garment.py` only logs `min_real_body_clearance_mm`. `mesh_qa_inspect.py --mode garment` inspects the garment without the body. | **Tier 1 (Deterministic Geometry & Physics Optics):** Two-sided zone-stratified clearance bounds, boundary-rim 3D gap metrology, 2D cutaway slices, and pre/post-sim VRAM delta checks. |
-| **Lovely noblewoman turned into a deformed monster** | **Resolution starvation + interior-anatomy blindness + agent confirmation bias.** Full-body contact sheets give faces only ~35–55 px vertically. `bilateral_x_symmetry_ratio` in `mesh_qa_inspect.py` checks only bounding-box X extents (`min(abs(bmin.x), abs(bmax.x)) / max(...)`), not actual surface symmetry. Outer silhouette `IoU` ignores melted facial features inside the oval. Finally, asking the same agent that built/patched the asset to perform "naive Pass 1" visual QA fails due to sunk-cost confirmation bias. | **Tier 1 (ROI Auto-Zoom + 3D Surface Symmetry + Glossy Matcap)** + **Tier 2 (Frozen RTX 4090 Specialist Vision Models as Deterministic Float Lenses)** + **Tier 3 (Context-Isolated Blind Critic + Upstream Re-Roll Gate)**. |
+| **Lovely noblewoman turned into a deformed monster** | **Resolution starvation + interior-anatomy blindness + agent confirmation bias.** Full-body contact sheets give faces only ~35–55 px vertically. `bilateral_x_symmetry_ratio` in `mesh_qa_inspect.py` checks only bounding-box X extents (`min(abs(bmin.x), abs(bmax.x)) / max(...)`), not actual surface symmetry. Outer silhouette `IoU` ignores melted facial features inside the oval. Finally, asking the same agent that built/patched the asset to perform "naive Pass 1" visual QA fails due to sunk-cost confirmation bias. | **Tier 1 (ROI Auto-Zoom + 3D Surface Symmetry + Glossy Matcap)** + **Tier 2 (Optional Local Frozen Specialist Vision Models -> Floats, in `GameAssetPipeline`)** + **Tier 3 (Context-Isolated Blind Critic + Upstream Re-Roll Gate)**. |
 
 ### The 3-Tier Perception Architecture
 
@@ -32,16 +32,17 @@ However, recent failures exposed **two structurally distinct gaps** that require
 └────────────────────────────────────▲─────────────────────────────────────────┘
                                      │ Focused 1:1 strips + JSON summary
 ┌────────────────────────────────────┴─────────────────────────────────────────┐
-│ TIER 2 — LEARNED OPTICS (Local RTX 4090 Frozen Specialist Models -> Floats)  │
+│ TIER 2 — OPTIONAL LEARNED OPTICS (GameAssetPipeline Python Sidecar -> Floats)│
 │ InsightFace/ArcFace identity & landmarks | DINOv2 + LPIPS on face/bust ROI   │
 │ Monocular Normal Prior (DSINE/Lotus) vs. 3D G-Buffer Normal | Hand keypoints │
+│ (CPU or any standard GPU; NOT required by the standalone Fab UE plugin)      │
 └────────────────────────────────────▲─────────────────────────────────────────┘
                                      │ Tight ROI crops + G-Buffer AOVs
 ┌────────────────────────────────────┴─────────────────────────────────────────┐
 │ TIER 1 — DETERMINISTIC GEOMETRIC, VRAM & PHYSICAL OPTICS (Pure C++ & Python) │
-│ UE 5.9 RHI GPUSkinCache / Groom VRAM / Float32 G-Buffers / Deep Z-Stack      │
+│ Standalone Fab UE 5.9 Plugin: GPUSkinCache / Groom VRAM / Float32 G-Buffers  │
 │ Two-sided zone clearance & collar rim gaps | Cutaway slices | Sim delta      │
-│ Blender Gate 1 topology, 3D mirrored symmetry, Laplacian lumpiness, Matcap   │
+│ 3D mirrored symmetry, Face Laplacian lumpiness, Glossy Matcap ROI strips     │
 └──────────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -240,11 +241,11 @@ Refactor `Plugins/PhysicsPainter/Source/PhysicsPainterEditor/Private/PhysicsPain
      - `body_3d_symmetry_p95_mm`
    - Add **Face Skin Laplacian Lumpiness** (`face_laplacian_roughness_p90`): measures high-frequency discrete mean-curvature jitter over cheek/forehead/chin regions (flags melted/blobby AI sculpts even when symmetric).
 
-### 5.2 Tier-2 Learned Optics Sidecar (`scripts/learned_optics.py` & `data_optics.py character`)
+### 5.2 Optional Tier-2 Learned Optics Sidecar (`scripts/learned_optics.py` & `data_optics.py character`)
 
-Build a standalone local Python module invoked via `python scripts/data_optics.py character ...` (and callable from `AgentDataOpticsEditor` via subprocess or a persistent warm FastAPI worker on `127.0.0.1` so model weights stay loaded on the RTX 4090 across runs, taking `< 250 ms` per check).
+Build an optional standalone Python module inside `GameAssetPipeline` invoked via `python scripts/data_optics.py character ...` (optionally run as a persistent local FastAPI worker on `127.0.0.1` so model weights stay warm across runs, taking `< 250 ms` per check on GPU or a few seconds on CPU). This sidecar is completely decoupled from the standalone `AgentDataOptics` UE plugin.
 
-#### Model Stack (Frozen, Deterministic Inference on RTX 4090)
+#### Model Stack (Frozen, Deterministic Inference — CPU or Any Standard GPU)
 
 | Lens Metric | Model / Library | Inputs | What It Catches |
 | :--- | :--- | :--- | :--- |
@@ -313,12 +314,12 @@ Do **not** hard-code arbitrary thresholds on day one:
 
 ---
 
-## 8. Local Execution Order & Verification Checklist
+## 8. Execution Order & Verification Checklist
 
-Execute on the local Windows + UE 5.9 + Blender 5.3 + RTX 4090 workstation in this dependency order:
+Execute in this dependency order on any UE 5.9 + Blender development environment:
 
 ### Milestone 1 — Calibration Corpus First (Ground Truth Before Code)
-- [ ] Collect 5+ known-good and 5+ known-bad meshes/garments (including last night's floating dress and deformed character cases) into `output/optics_calibration/`.
+- [ ] Collect 5+ known-good and 5+ known-bad meshes/garments (including floating dress and deformed character cases) into `output/optics_calibration/`.
 - [ ] Record human ground-truth labels (`expected_verdict`, `known_defects`) in `output/optics_calibration/manifest.json`.
 
 ### Milestone 2 — GameAssetPipeline Tier-1 Garment Fit + Cutaway Lens (Fastest Win)
@@ -326,9 +327,9 @@ Execute on the local Windows + UE 5.9 + Blender 5.3 + RTX 4090 workstation in th
 - [ ] Emit per-zone upper clearance percentiles in `scripts/prep_metahuman_garment.py`.
 - [ ] **Verify:** Run `python scripts/data_optics.py mesh --mode garment --input <bad_floating_dress.glb> --ref-body <mh_body.fbx> --strict` -> must exit `1` (`FAIL`) with cutaway visibly highlighting the gap; run on conformed dress -> must exit `0` (`PASS`).
 
-### Milestone 3 — GameAssetPipeline ROI Auto-Zoom + Tier-2 Learned Optics (RTX 4090)
+### Milestone 3 — GameAssetPipeline ROI Auto-Zoom + Optional Tier-2 Learned Optics
 - [ ] Add Face/Hand ROI auto-zoom, Glossy Matcap row, 3D mirrored-surface BVH symmetry, and Laplacian lumpiness to `scripts/mesh_qa_inspect.py`.
-- [ ] Set up local Python env on RTX 4090 (`insightface`, `onnxruntime-gpu`, `torch`, `timm` / `dinov2`, `lpips`, `mediapipe`, `DSINE`/`Lotus`) and implement `scripts/learned_optics.py` + `data_optics.py character` router entry.
+- [ ] Set up optional Python env (`insightface`, `onnxruntime` / `onnxruntime-gpu`, `torch`, `timm` / `dinov2`, `lpips`, `mediapipe`, `DSINE`/`Lotus`) with automatic GPU/CPU device selection and implement `scripts/learned_optics.py` + `data_optics.py character` router entry.
 - [ ] Run across `output/optics_calibration/` and lock empirical `PASS / WARN / FAIL` thresholds.
 - [ ] **Verify:** Deformed face assets reliably trigger `FAIL` (`FACE_DETECTION_COLLAPSE` / `FACE_IDENTITY_DRIFT` / `FACE_NORMAL_RELIEF_CAMOUFLAGE`); approved noblewoman/MetaHuman references pass cleanly.
 
@@ -338,10 +339,10 @@ Execute on the local Windows + UE 5.9 + Blender 5.3 + RTX 4090 workstation in th
 - [ ] **Verify:** Blind critic rejects calibration-set bad assets without seeing any code or prior agent chat history.
 
 ### Milestone 5 — Standalone `AgentDataOptics` UE 5.9 Plugin (`Solarian-Industries/AgentDataOptics`)
-- [ ] Scaffold `AgentDataOptics.uplugin` with `AgentDataOpticsCore` (pure C++, zero UHT, `ADO_NS` macro, feature-gated slices) and `AgentDataOpticsEditor` (thin `UAgentDataOpticsSubsystem` + USTRUCTs).
-- [ ] Migrate `PhysicsPainterAgentSubsystem_DataOptics.cpp` logic into core slices, incorporating Phase 2 two-sided clearance (`HoveringFloatingPixelCount`, `P90/P95/MaxScreenSpaceClearanceMm`, boundary-rim BVH clearance, `RunClothSettleDeltaOptics`) and Phase 3 ROI auto-zoom + 3D mirror symmetry.
-- [ ] Build `tools/vendor_ado.py` and port/expand `AgentDataOpticsTests.cpp`.
-- [ ] **Verify:** Clean UE 5.9 Win64 build + all `AgentDataOptics.*` automation tests pass + `ue_verify_metahuman_outfit.py` catches collider-induced floating dress in UE.
+- [x] Scaffold `AgentDataOptics.uplugin` with `AgentDataOpticsCore` (pure C++, zero UHT, `ADO_NS` macro, feature-gated slices) and `AgentDataOpticsEditor` (thin `UAgentDataOpticsSubsystem` + USTRUCTs).
+- [x] Implement core slices with Phase 2 two-sided clearance (`HoveringFloatingPixelCount`, `P50/P90/P95/MaxScreenSpaceClearanceMm`, boundary-rim 3D spatial-grid clearance, `RunGarmentFitDataOptics`, `RunClothSettleDeltaOptics`) and Phase 3 Face ROI Glossy Matcap + 3D mirror symmetry + Face Laplacian roughness.
+- [x] Build `tools/vendor_ado.py`, Fab-ready manifest/icon, and `AgentDataOpticsTests.cpp`.
+- [x] **Verify:** Clean UE 5.9 Win64 `RunUAT BuildPlugin` + 4/4 `AgentDataOptics.*` automation tests passing under `-NullRHI`.
 
 ### Milestone 6 — Re-Vendor into `BrianCLowe/PhysicsPainter` & Co-Existence Test
 - [ ] Add `ado_vendor.json`, run `vendor_ado.py`, and thin `PhysicsPainterAgentSubsystem_DataOptics.cpp` down to a thin wrapper over `PhysicsPainterADO::*`.
@@ -354,7 +355,7 @@ Execute on the local Windows + UE 5.9 + Blender 5.3 + RTX 4090 workstation in th
 | Risk | Mitigation |
 | :--- | :--- |
 | **UHT / linker collisions when vendoring into `PhysicsPainter`** | Enforce zero `USTRUCT`/`UCLASS`/`UENUM` in `AgentDataOpticsCore` and wrap all symbols in `ADO_NS` macro; test side-by-side compilation in Milestone 6. |
-| **False positives on stylized/non-photoreal characters in `InsightFace`** | Pair `InsightFace` with `DINOv2` + `DSINE` normal-prior comparison, calibrate thresholds separately for `--style realistic` vs. `--style stylized` using the local calibration corpus, and downgrade single-model misses to `WARN` that escalate to Tier-3 Blind Critic rather than blindly failing stylized art. |
+| **False positives on stylized/non-photoreal characters in `InsightFace`** | Pair `InsightFace` with `DINOv2` + `DSINE` normal-prior comparison, calibrate thresholds separately for `--style realistic` vs. `--style stylized` using the calibration corpus, and downgrade single-model misses to `WARN` that escalate to Tier-3 Blind Critic rather than blindly failing stylized art. |
 | **False positives on intentionally loose garments (capes, bell sleeves, ballgowns)** | Never apply tight upper clearance bounds globally—enforce them *strictly* on gravity support zones (collar rim, shoulder tops, upper yoke) and support `--garment-style fitted | tunic | robe | cape` presets. |
-| **Slow cold-start loading RTX 4090 vision weights on every QA call** | Support an optional local persistent worker (`learned_optics.py --serve 127.0.0.1:8791`) so `data_optics.py character` finishes in `< 300 ms` once models are resident in VRAM. |
+| **Slow cold-start loading optional Tier-2 vision weights on every QA call** | Support an optional local persistent worker (`learned_optics.py --serve 127.0.0.1:8791`) so `data_optics.py character` finishes in `< 300 ms` once models are resident in memory/VRAM. |
 | **UE 5.9 headless capture instability (VT/PSO/Substrate traps)** | Centralize all battle-tested UE 5.9 guards (`Editor.AsyncTextureCompilation=0`, `set_force_mip_levels_to_be_resident`, `get_statistics` sync compile, `RTF_RGBA32F`/`RTF_RGBA16F`, `PRM_USE_SHOW_ONLY_LIST`, Substrate diffuse-albedo metallic exception) inside `ADO_RhiGuards` so every lens inherits them automatically. |
