@@ -344,9 +344,10 @@ Execute in this dependency order on any UE 5.9 + Blender development environment
 - [x] Build `tools/vendor_ado.py`, Fab-ready manifest/icon, and `AgentDataOpticsTests.cpp`.
 - [x] **Verify:** Clean UE 5.9 Win64 `RunUAT BuildPlugin` + 4/4 `AgentDataOptics.*` automation tests passing under `-NullRHI`.
 
-### Milestone 6 — Re-Vendor into `BrianCLowe/PhysicsPainter` & Co-Existence Test
-- [ ] Add `ado_vendor.json`, run `vendor_ado.py`, and thin `PhysicsPainterAgentSubsystem_DataOptics.cpp` down to a thin wrapper over `PhysicsPainterADO::*`.
-- [ ] **Verify:** Test A (`PhysicsPainter` standalone, zero `AgentDataOptics` dep) and Test B (`PhysicsPainter` + `AgentDataOptics` enabled together in one UE 5.9 project) both compile cleanly and pass all automation tests.
+### Milestone 6 — Re-Vendor into `Solarian-Industries/PhysicsDirector` & Co-Existence Test
+- [x] Renamed & migrated `BrianCLowe/PhysicsPainter` -> `Solarian-Industries/PhysicsDirector` (complete UE `[CoreRedirects]`, 3 plugin modules, host project, skills/docs).
+- [x] Added `Plugins/PhysicsDirector/ado_vendor.json`, ran `vendor_ado.py --namespace PhysicsDirectorADO --slices core,multicomp,garment,contour,groom,destructible`, and wired `UPhysicsDirectorAgentSubsystem` to delegate `CaptureFullDetailShowcaseScreenshot`, `InspectGroomDataOptics`, `RunGarmentFitDataOptics`, `RunClothSettleDeltaOptics`, plus hover/3D-mirror-symmetry metrics on `RunActorMultiComponentDataOptics` & `RunContourAndSymmetryDataOptics` to `PhysicsDirectorADO::*` (`vendor_ado.py --check` green).
+- [x] **Verify:** Test A (`PhysicsDirector` standalone, zero `AgentDataOptics` dep: 0 warnings/errors, 4/4 `PhysicsDirector.DataOptics.*` automation tests pass under `-NullRHI`) and Test B (`PhysicsDirector` + standalone `AgentDataOptics` enabled together in one UE 5.9 project: 0 UHT/symbol/linker collisions, 8/8 combined `AgentDataOptics+PhysicsDirector.DataOptics` automation tests pass in the same UE 5.9 process).
 
 ---
 
