@@ -16,6 +16,7 @@ GameAssetPipeline/
 ├── scripts/
 │   ├── data_optics.py                    # Unified Data Optics CLI router across all 8 2D, UI, ArtCraft, Blender 3D & UE 5.9 GPU lenses
 │   ├── run_flux3_character.py            # Local RTX 4090 FLUX.3 Klein 2K Front & 1-page turnaround generator
+│   ├── run_tatami_pbr.py                 # Local RTX 4090 Comfy Tatami seamless PBR generator + Data Optics + MaterialCraft handoff
 │   ├── slice_turnaround_upscale.py       # Stage 3 cyclorama turnaround slicer, 4x-UltraSharp upscaler & baseline QA
 │   ├── run_fal_3d.py                     # Paid fal.ai 3D runner (Tripo H3.1 MV, Hunyuan 3.6 MV, Rodin, Meshy)
 │   ├── mesh_qa_inspect.py                # Data Optics (`mesh` / Gate 1): Blender 5.3 topology, PBR mud, AOVs & 2D Ref IoU/Z-calipers
@@ -98,7 +99,8 @@ python scripts\run_fal_3d.py --image front.jpg --left left.jpg --back back.jpg -
 python scripts\data_optics.py edit_drift --before living.png --after wounded.png --max-mutated-pct 35 --strict
 python scripts\data_optics.py turnaround --front 01_front.png --side 02_left.png --back 03_back.png --strict
 
-# ArtCraft 2D/3D/Vector Optics:
+# ArtCraft 2D/3D/Vector Optics & Local Comfy Tatami PBR:
+python scripts\run_tatami_pbr.py --slug castle_stone --size 2048 --auto-start-comfy --pack-orm --prompt "Seamless tileable texture, flat top-down orthographic view of weathered medieval castle ashlar limestone..."
 python scripts\data_optics.py material --dir output\mat_export --out-dir output\optics_mat --strict
 python scripts\data_optics.py texture --dir output\tex_export --mesh hero.glb --out-dir output\optics_tex --strict
 python scripts\data_optics.py vector --input output\map_pin.png --out-dir output\optics_vec --strict

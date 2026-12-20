@@ -50,6 +50,19 @@ Gives AI agents deterministic numerical "magnifying lenses" over cooked **Materi
    - **Dead / Clipped Channels & Macro Blotching:** Flags `std_dev < 0.015` flat roughness, crushed/pegged height maps, blank flat normal maps, and high $4 \times 4$ low-pass macro variance (`MACRO_TILING_BLOTCH_BASECOLOR`).
 5. **Visual Exit Check:** Open `qa_material_optics_strip.png` (Panel 1 renders a **$3 \times 3$ seamless wrap grid** alongside Roughness and Normal/Height) and run Two-Pass visual validation.
 
+### Comfy Tatami → Data Optics → `MaterialCraft` `bitmap_import` Pipeline (`scripts/run_tatami_pbr.py`)
+For rich organic surfaces (woven wool, brocade, leather, weathered ashlar stone, mossy bark), generate a seamless 1K/2K base material set locally on RTX 4090 via **Comfy Tatami** (5-LoRA 1-step `qwen_image_edit_2509_int8_convrot` + Marigold V2 VAEs + native `SeamlessTiling`/`SeamlessTilingVAE`) and feed it into MaterialCraft for parametric weathering, colorways, roughness tuning, and metallic masks:
+```powershell
+# Text-to-Material (FLUX.3 Klein SeamlessTiling -> /free VRAM -> Tatami 5-LoRA PBR -> Data Optics):
+python scripts\run_tatami_pbr.py --slug medieval_wool --size 1024 --auto-start-comfy --pack-orm --prompt "Seamless tileable texture, flat top-down orthographic view of ..."
+# Image-to-Material (from any concept swatch / photo crop):
+python scripts\run_tatami_pbr.py --slug castle_stone --image swatch.png --auto-start-comfy --normal-convention directx
+```
+- **Verified Conventions & Gotchas:**
+  - **Normal Map Handedness:** Comfy Tatami outputs native **OpenGL (`+Y` up)** normals (`corr_y_gl ≈ +0.83` vs. 16-bit height gradients). Keep `--normal-convention native` for Blender / glTF / MaterialCraft (`normalFormat: 0`, `normalYFlip: true`), or pass `--normal-convention directx` (or `FlipGreenChannel = True`) for direct UE 5.9 import.
+  - **No Metallic Map:** Tatami outputs 5 maps (`baseColor`, `normal`, `roughness`, `height` 16-bit, `ambientOcclusion`) and omits `metallic`. Import all 5 into MaterialCraft via `bitmap_import` (paths in `materialcraft_handoff.json`), wire `bitmap` nodes into a `pbr` graph (`colour_space: 0` sRGB for `baseColor`, `colour_space: 1` Linear for data maps), add `hsl` (colorways) + `levels` on roughness (opens tight matte fabric spread like wool `std=0.013 -> 0.025+`), author `metallic` (`uniform 0.0` or mask), export via `outputs_export(pattern="$(graph)_$(usage)")`, and re-run `data_optics.py material --strict`.
+  - **24 GB RTX 4090 VRAM Guard:** `run_tatami_pbr.py` calls `POST /free` between Stage A (FLUX.3 Klein) and Stage B (Tatami ~21 GB) automatically — never run Tatami concurrently with a warm `learned_optics` server.
+
 ---
 
 ## 3. Lens 2 — `TextureCraft` 3D UV-Island, Seam-Normal & Mask Optics (`--mode texture`)
