@@ -8,7 +8,8 @@ G-Buffer and HDR render targets (`SCS_SceneDepth`, `SCS_Normal`, `SCS_BaseColor`
 
 Requires ZERO custom C++ plugin compilation (works in any stock Epic Launcher UE 5.9 project via
 `UKismetRenderingLibrary`), and automatically upgrades to include D3D12 `GPUSkinCache` VRAM
-triangle-fold & edge-stretch metrics when `PhysicsPainter` is enabled in the host project.
+triangle-fold, edge-stretch, and modular Body<->Face seam metrics when `AgentDataOptics` or
+`PhysicsDirector` is enabled in the host project.
 
 Catches silent post-import GPU defects that CPU asset checks and single PNG screenshots miss:
   - `WorldGridMaterial` grey checkerboard fallbacks (missing Substrate root pins, Nanite/Skeletal/ISM usage flags, broken Fab parents)
@@ -205,6 +206,8 @@ class UEGpuAssetQAReport:
     bounds_extent_cm: list[float] = field(default_factory=list)
     views: list[ViewGbufferMetric] = field(default_factory=list)
     motion: MotionGpuMetric | None = None
+    data_optics_vram_stamp: dict[str, Any] | None = None
+    modular_seam_audit: dict[str, Any] | None = None
     physics_painter_vram_stamp: dict[str, Any] | None = None
     flags: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
@@ -931,26 +934,83 @@ def inspect_ue_asset(
                     max_detached_needle_pixels=max_needles,
                 )
 
-        # 5. Optional Automatic PhysicsPainter VRAM Validation Hook (When Plugin Is Active)
-        pp_stamp: dict[str, Any] | None = None
-        if target_skel_comp is not None and hasattr(unreal, "PhysicsPainterAgentSubsystem"):
+        # 5. Optional Automatic AgentDataOptics / PhysicsDirector C++ VRAM & Modular Seam Hook (Zero-Plugin Safe!)
+        ado_stamp: dict[str, Any] | None = None
+        seam_audit: dict[str, Any] | None = None
+        optics_sub = None
+        optics_provider = None
+        for sub_name in ("AgentDataOpticsSubsystem", "PhysicsDirectorAgentSubsystem", "PhysicsPainterAgentSubsystem"):
+            if hasattr(unreal, sub_name):
+                try:
+                    cand_sub = unreal.get_editor_subsystem(getattr(unreal, sub_name))
+                    if cand_sub is not None:
+                        optics_sub = cand_sub
+                        optics_provider = sub_name
+                        break
+                except Exception:
+                    pass
+
+        target_prim_comp = target_skel_comp
+        if target_prim_comp is None and target_actor is not None:
+            mesh_comps = target_actor.get_components_by_class(unreal.MeshComponent)
+            if mesh_comps:
+                target_prim_comp = mesh_comps[0]
+
+        if optics_sub is not None and target_prim_comp is not None:
             try:
-                pp_sub = unreal.get_editor_subsystem(unreal.PhysicsPainterAgentSubsystem)
-                if pp_sub and hasattr(pp_sub, "validate_actual_rendered_mesh"):
-                    v_res = pp_sub.validate_actual_rendered_mesh(
+                v_res = None
+                if hasattr(optics_sub, "run_mesh_data_optics"):
+                    v_res = optics_sub.run_mesh_data_optics(
+                        target_prim_comp,
+                        box_origin,
+                        unreal.Vector(0.0, 1.0, 0.0),
+                        radius_cm,
+                    )
+                elif target_skel_comp is not None and hasattr(optics_sub, "validate_actual_rendered_mesh"):
+                    v_res = optics_sub.validate_actual_rendered_mesh(
                         target_skel_comp,
                         box_origin,
                         unreal.Vector(0.0, 1.0, 0.0),
                         radius_cm,
                     )
-                    pp_stamp = {
+                if v_res is not None:
+                    ado_stamp = {
+                        "provider": optics_provider,
                         "read_gpu_skincache_vram": bool(getattr(v_res, "read_actual_gpu_skin_cache_vram", False)),
                         "folded_or_inverted_tris": int(getattr(v_res, "gpu_folded_or_inverted_triangle_count", 0)),
                         "max_edge_stretch_ratio": round(float(getattr(v_res, "gpu_max_edge_stretch_ratio", 1.0)), 4),
                         "gbuffer_pinholes": int(getattr(v_res, "gbuffer_background_pinhole_pixel_count", 0)),
                     }
             except Exception:
-                pp_stamp = None
+                ado_stamp = None
+
+            # Optional modular Body <-> Face multi-LOD seam differential check for MetaHuman / modular Blueprints
+            if target_actor is not None and hasattr(optics_sub, "run_modular_seam_differential_optics"):
+                try:
+                    body_c = face_c = None
+                    for skc in target_actor.get_components_by_class(unreal.SkeletalMeshComponent):
+                        nm = skc.get_name().lower()
+                        if nm == "body":
+                            body_c = skc
+                        elif nm == "face":
+                            face_c = skc
+                    if body_c is not None and face_c is not None:
+                        seam_png = (out_path / "ue_gpu_modular_seam_diff.png").as_posix()
+                        s_res = optics_sub.run_modular_seam_differential_optics(body_c, face_c, 384, seam_png, True)
+                        seam_audit = {
+                            "provider": optics_provider,
+                            "passed": bool(getattr(s_res, "passed", True)),
+                            "primary_seam_cause": str(getattr(s_res, "primary_seam_cause", "NONE")),
+                            "failure_codes": list(getattr(s_res, "failure_codes", [])),
+                            "vram_position_gap_p95_mm": round(float(getattr(s_res, "vram_position_gap_p95_mm", 0.0)), 4),
+                            "vram_normal_divergence_p95_deg": round(float(getattr(s_res, "vram_normal_divergence_p95_deg", 0.0)), 3),
+                            "worst_lod_normal_divergence_p95_deg": round(float(getattr(s_res, "worst_lod_normal_divergence_p95_deg", 0.0)), 3),
+                            "background_crack_pixels": int(getattr(s_res, "background_crack_pixel_count", 0)),
+                            "contact_shadow_contrib_p95": round(float(getattr(s_res, "contact_shadow_contribution_p95", 0.0)), 4),
+                            "diagnostic_strip_png": seam_png,
+                        }
+                except Exception:
+                    seam_audit = None
 
         # 6. Evaluate Pass / Warn / Fail Rules
         rep = UEGpuAssetQAReport(
@@ -964,7 +1024,9 @@ def inspect_ue_asset(
             bounds_extent_cm=[round(float(box_extent.x), 2), round(float(box_extent.y), 2), round(float(box_extent.z), 2)],
             views=view_metrics,
             motion=motion_metric,
-            physics_painter_vram_stamp=pp_stamp,
+            data_optics_vram_stamp=ado_stamp,
+            modular_seam_audit=seam_audit,
+            physics_painter_vram_stamp=ado_stamp,
         )
 
         if fallback_slots:
@@ -1015,8 +1077,16 @@ def inspect_ue_asset(
                     f"ANIMATED_SKINNING_NEEDLE_SPIKES ({motion_metric.max_detached_needle_pixels} detached px)"
                 )
 
-        if pp_stamp and pp_stamp.get("folded_or_inverted_tris", 0) > 25:
-            rep.warnings.append(f"VRAM_FOLDED_TRIANGLES ({pp_stamp['folded_or_inverted_tris']})")
+        if ado_stamp and ado_stamp.get("folded_or_inverted_tris", 0) > 25:
+            rep.warnings.append(f"VRAM_FOLDED_TRIANGLES ({ado_stamp['folded_or_inverted_tris']})")
+
+        if seam_audit and not seam_audit.get("passed", True):
+            rep.warnings.append(
+                f"MODULAR_SEAM_DEFECT ({seam_audit.get('primary_seam_cause', 'UNKNOWN')}: "
+                f"gapP95={seam_audit.get('vram_position_gap_p95_mm', 0.0):.2f}mm, "
+                f"worstLodNormP95={seam_audit.get('worst_lod_normal_divergence_p95_deg', 0.0):.1f}deg, "
+                f"cracks={seam_audit.get('background_crack_pixels', 0)})"
+            )
 
         rep.status = "FAIL" if rep.flags else ("WARN" if rep.warnings else "PASS")
 
