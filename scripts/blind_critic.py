@@ -61,11 +61,16 @@ DEFAULT_FAL_MODEL = "google/gemini-2.5-pro"
 ROUTE_SHIP = "SHIP"
 ROUTE_DOWN = "FIX_DOWNSTREAM"
 ROUTE_UP = "REJECT_UPSTREAM_REROLL"
-ROUTE_EXIT = {ROUTE_SHIP: 0, ROUTE_DOWN: 1, ROUTE_UP: 3}
+ROUTE_ESCALATE = "ESCALATE_BLIND_CRITIC"
 EXIT_NOT_FINAL = 4
+ROUTE_EXIT = {ROUTE_SHIP: 0, ROUTE_DOWN: 1, ROUTE_UP: 3, ROUTE_ESCALATE: EXIT_NOT_FINAL}
 
 NEXT_ACTION = {
     ROUTE_SHIP: "Ship: proceed to the next pipeline stage.",
+    ROUTE_ESCALATE: (
+        "ESCALATE: spawn a fresh zero-history Tier-3 blind critic on neutral 1:1 strips before shipping "
+        "(builder agent may never self-certify SHIP or waive unresolved suspects)."
+    ),
     ROUTE_DOWN: (
         "Fix programmatically in Blender/UE scripts (materials, UV gutters, colliders, garment conform, "
         "delighting), then re-run Gate 1/2 and a FRESH blind critic on a NEW packet."
@@ -333,8 +338,8 @@ _DOWNSTREAM = [
     (re.compile(r"UV_SEAM|SEAM_NORMAL|NORMAL_MAP_NOT_NON_COLOR|INSIDE_OUT_NORMALS|FACE_WINDING|BLANK_FLAT_NORMAL"),
      "normal / UV-seam / winding bug"),
     (re.compile(r"GUTTER|MIP_BLEED"), "UV mip gutter < 4 px"),
-    (re.compile(r"COLLIDER"), "collider capsule inflation / hover"),
-    (re.compile(r"FLOATING_GAP|HOVER|GARMENT_.*GAP|UPPER_CLEARANCE"), "garment floating / hovering gap (re-conform)"),
+    (re.compile(r"COLLIDER|FROZEN_RIGID_CLOTH"), "collider capsule inflation / frozen cloth sim"),
+    (re.compile(r"FLOATING_GAP|HOVER|GARMENT_.*(GAP|FLOATING)|UPPER_CLEARANCE"), "garment floating / hovering gap (re-conform)"),
     (re.compile(r"POKE|CLIPP|PENETRAT"), "garment clipping / poke-through"),
     (re.compile(r"BAKED_SHADOW_MUD|BAKED_AO|_MUD"), "baked shadow mud in albedo (delight)"),
     (re.compile(r"SOLE_OFF_GROUND|METRIC_SCALE|NOT_FACING|FLOATING_TRASH|NON_MANIFOLD|DEGENERATE"),
@@ -381,6 +386,7 @@ def route_failures(
 
     camo_fail = camo_any = False
     face_geom_any: list[str] = []
+    face_geom_fails: set[str] = set()
     for level, items in (("FAIL", fails), ("WARN", warns)):
         for tier, tok in items:
             if not tok:
@@ -395,15 +401,25 @@ def route_failures(
                 suspects.append(tag)
             elif cls == "face_geom":
                 face_geom_any.append(tok)
+                if level == "FAIL":
+                    face_geom_fails.add(tok)
                 suspects.append(tag)
             elif cls == "anatomy_suspect":
                 suspects.append(tag)
             elif level == "FAIL":
                 downstream.append(tag)
 
-    if camo_any and face_geom_any and (camo_fail or any(t for _, t in fails if _FACE_GEOM.search(t))):
+    if camo_any and face_geom_any and (camo_fail or bool(face_geom_fails)):
         up_hard.append(f"face_laplacian/asymmetry ({', '.join(sorted(set(face_geom_any)))}) + "
                        "FACE_NORMAL_RELIEF_CAMOUFLAGE: lumpy geometry hidden under projected albedo")
+    # Corroborated multi-signal Tier-1 face geometry collapse (e.g. skin lumpiness + 3D mirror asymmetry)
+    has_lump_fail = any("LUMP" in t or "LAPLACIAN" in t or "ROUGHNESS" in t for t in face_geom_fails)
+    has_asym_fail = any("ASYM" in t or "MIRROR" in t for t in face_geom_fails)
+    if has_lump_fail and has_asym_fail:
+        up_hard.append(
+            f"corroborated multi-signal Tier-1 face collapse ({', '.join(sorted(face_geom_fails))}): "
+            "simultaneous skin lumpiness and 3D facial asymmetry"
+        )
 
     critic_summary = None
     if critic_verdict:
@@ -434,6 +450,8 @@ def route_failures(
             downstream.append("tier3 critic reference REJECT: "
                               + str((critic_verdict.get("reference_fidelity") or {}).get("biggest_deviation", "")))
 
+    unresolved = [s for s in suspects if not s.startswith("tier3")] if critic_verdict is None else []
+
     if up_hard:
         route = ROUTE_UP
         reasons = ["UPSTREAM GENERATIVE COLLAPSE (dominates all downstream fixes):"] + up_hard
@@ -442,17 +460,21 @@ def route_failures(
     elif downstream:
         route = ROUTE_DOWN
         reasons = downstream
-    else:
+    elif critic_verdict is not None and critic_verdict.get("player_ship_verdict") == ROUTE_SHIP and not unresolved:
         route = ROUTE_SHIP
-        reasons = ["no FAIL-level Tier-1/2 flags"] + (["blind critic SHIP"] if critic_verdict else [])
+        reasons = ["no FAIL-level Tier-1/2 flags", "blind critic SHIP"]
+    else:
+        route = ROUTE_ESCALATE
+        reasons = []
+        if unresolved:
+            reasons.append(f"{len(unresolved)} unresolved upstream suspect(s) need a Tier-3 blind critic")
+        if critic_verdict is None:
+            reasons.append("NOT FINAL: no Tier-3 blind critic verdict - builder agent may not self-certify SHIP")
+        elif critic_verdict.get("player_ship_verdict") != ROUTE_SHIP:
+            reasons.append(f"critic did not clear SHIP ({critic_verdict.get('player_ship_verdict')})")
 
-    needs_critic = route != ROUTE_UP and critic_verdict is None
-    unresolved = [s for s in suspects if not s.startswith("tier3")] if critic_verdict is None else []
-    final = route != ROUTE_SHIP or (critic_verdict is not None and critic_verdict.get("player_ship_verdict") == ROUTE_SHIP)
-    if route == ROUTE_SHIP and critic_verdict is None:
-        reasons.append("NOT FINAL: no Tier-3 blind critic verdict - builder agent may not self-certify SHIP")
-    if unresolved:
-        reasons.append(f"{len(unresolved)} unresolved upstream suspect(s) need a blind critic")
+    needs_critic = (route == ROUTE_ESCALATE) or (route != ROUTE_UP and critic_verdict is None)
+    final = route in (ROUTE_UP, ROUTE_DOWN, ROUTE_SHIP)
     return {
         "route": route,
         "final": bool(final),
@@ -461,13 +483,58 @@ def route_failures(
         "upstream_suspects": suspects,
         "downstream": downstream,
         "critic": critic_summary,
-        "needs_blind_critic": bool(needs_critic or unresolved),
+        "needs_blind_critic": bool(needs_critic or (route != ROUTE_UP and unresolved)),
         "next_action": NEXT_ACTION[route],
     }
 
 
+def apply_fix_iteration_gate(
+    decision: dict[str, Any],
+    state_path: Path | None,
+    max_fix_iterations: int = 2,
+) -> dict[str, Any]:
+    """Deterministic 'Stop Polishing Garbage' iteration cap backed by a JSON state file."""
+    if state_path is None:
+        return decision
+    state: dict[str, Any] = {"downstream_fix_iterations": 0, "history": []}
+    if state_path.is_file():
+        try:
+            loaded = json.loads(state_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                state.update(loaded)
+        except Exception:
+            pass
+    prev_iters = int(state.get("downstream_fix_iterations", 0))
+    route = decision["route"]
+    if route == ROUTE_DOWN:
+        cur_iters = prev_iters + 1
+        state["downstream_fix_iterations"] = cur_iters
+        state.setdefault("history", []).append({"iteration": cur_iters, "downstream": list(decision.get("downstream", []))})
+        decision["fix_iteration"] = cur_iters
+        decision["max_fix_iterations"] = max_fix_iterations
+        if cur_iters > max_fix_iterations:
+            decision["route"] = ROUTE_UP
+            decision["final"] = True
+            decision["reasons"] = [
+                f"MAX FIX ITERATIONS EXCEEDED ({cur_iters} > {max_fix_iterations}): "
+                "Stop Polishing Garbage gate tripped - escalate upstream instead of another downstream patch."
+            ] + list(decision.get("reasons", []))
+            decision["next_action"] = NEXT_ACTION[ROUTE_UP]
+            decision["iteration_cap_tripped"] = True
+    elif route == ROUTE_SHIP:
+        state["downstream_fix_iterations"] = 0
+        decision["fix_iteration"] = 0
+        decision["max_fix_iterations"] = max_fix_iterations
+    else:
+        decision["fix_iteration"] = prev_iters
+        decision["max_fix_iterations"] = max_fix_iterations
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    state_path.write_text(json.dumps(state, indent=2), encoding="utf-8")
+    return decision
+
+
 def collect_report_flags(report: Any) -> tuple[list[str], list[str]]:
-    """Recursively collect FAIL ('flags') and WARN ('warnings'/'warns') entries from any report JSON."""
+    """Recursively collect FAIL ('flags'/'failure_code') and WARN ('warnings'/'warns') entries from any report JSON."""
     fails: list[str] = []
     warns: list[str] = []
 
@@ -481,6 +548,10 @@ def collect_report_flags(report: Any) -> tuple[list[str], list[str]]:
                         (warns if sev.startswith("WARN") else fails).append(leading_token(e))
                 elif kl in ("warnings", "warns", "warn_flags") and isinstance(v, list):
                     warns.extend(leading_token(e) for e in v)
+                elif kl in ("failure_code", "failurecode") and isinstance(v, str) and v.strip():
+                    tok = leading_token(v)
+                    if tok and tok not in ("NONE", "OK", "PASS"):
+                        fails.append(tok)
                 else:
                     walk(v)
         elif isinstance(o, list):
@@ -488,7 +559,7 @@ def collect_report_flags(report: Any) -> tuple[list[str], list[str]]:
                 walk(e)
 
     walk(report)
-    return [f for f in fails if f], [w for w in warns if w]
+    return list(dict.fromkeys(f for f in fails if f)), list(dict.fromkeys(w for w in warns if w))
 
 
 # ---------------------------------------------------------------------------------------------
@@ -987,10 +1058,12 @@ def route_cli(args: argparse.Namespace) -> int:
             print("ERROR: verdict failed validation:\n  " + "\n  ".join(errors), file=sys.stderr)
             return 2
     decision = route_failures(t1f, t2f, verdict, t1w, t2w, critic_min_confidence=args.critic_min_confidence)
+    state_path = Path(args.state_file) if getattr(args, "state_file", None) else None
+    decision = apply_fix_iteration_gate(decision, state_path, max_fix_iterations=int(getattr(args, "max_fix_iterations", 2)))
     print(json.dumps(decision, indent=2))
     if args.out:
         Path(args.out).write_text(json.dumps(decision, indent=2), encoding="utf-8")
-    if decision["route"] == ROUTE_SHIP and not decision["final"]:
+    if decision["route"] == ROUTE_ESCALATE or (decision["route"] == ROUTE_SHIP and not decision["final"]):
         return EXIT_NOT_FINAL
     return ROUTE_EXIT[decision["route"]]
 
@@ -1042,7 +1115,7 @@ def selftest() -> int:
                                "jawline": "jaw asymmetric, chin offset left", "skin_lumpiness": "matcap shows blobby lumps"}})
     cases = [
         ("clean + critic SHIP -> SHIP final", [], [], ship_v, (), (), ROUTE_SHIP, True),
-        ("clean, no critic -> SHIP not final", [], [], None, (), (), ROUTE_SHIP, False),
+        ("clean, no critic -> ESCALATE_BLIND_CRITIC (not final)", [], [], None, (), (), ROUTE_ESCALATE, False),
         ("WorldGrid -> FIX_DOWNSTREAM", ["WORLD_GRID_FALLBACK_MATERIAL (M_Dress)"], [], None, (), (), ROUTE_DOWN, True),
         ("view-prefixed WorldGrid -> FIX_DOWNSTREAM", ["FRONT_X0_UNCOMPILED_OR_WORLDGRID_FALLBACK_G_BUFFER (x)"], [],
          None, (), (), ROUTE_DOWN, True),
@@ -1058,9 +1131,13 @@ def selftest() -> int:
         ("hand collapse -> UPSTREAM", [], ["HAND_ANATOMY_COLLAPSE (3 fingers)"], None, (), (), ROUTE_UP, True),
         ("laplacian + camouflage -> UPSTREAM", ["FACE_LAPLACIAN_LUMPINESS (p90 0.031)"],
          ["FACE_NORMAL_RELIEF_CAMOUFLAGE (p90 41 deg)"], None, (), (), ROUTE_UP, True),
-        ("camouflage alone -> not final, needs critic", [], [], None, (), ["FACE_NORMAL_RELIEF_CAMOUFLAGE (WARN)"],
-         ROUTE_SHIP, False),
-        ("identity drift WARN only -> suspect", [], [], None, (), ["FACE_IDENTITY_DRIFT (cos 0.41)"], ROUTE_SHIP, False),
+        ("multi-signal Tier-1 face collapse (lumpiness + 3D asym) -> UPSTREAM",
+         ["FACE_SKIN_LUMPINESS (p90 3.2 mm)", "FACE_3D_MIRROR_ASYMMETRY (p95 7.5 mm)"], [], None, (), (),
+         ROUTE_UP, True),
+        ("camouflage alone -> ESCALATE_BLIND_CRITIC", [], [], None, (), ["FACE_NORMAL_RELIEF_CAMOUFLAGE (WARN)"],
+         ROUTE_ESCALATE, False),
+        ("identity drift WARN only -> ESCALATE_BLIND_CRITIC", [], [], None, (), ["FACE_IDENTITY_DRIFT (cos 0.41)"],
+         ROUTE_ESCALATE, False),
         ("critic REJECT_UPSTREAM_REROLL -> UPSTREAM", [], [], up_v, (), (), ROUTE_UP, True),
         ("critic FIX_DOWNSTREAM -> FIX_DOWNSTREAM", [], [], _sample_verdict(), (), (), ROUTE_DOWN, True),
         ("tier1 FAIL beats critic SHIP", ["SOLE_OFF_GROUND_Z (-489.6 mm)"], [], ship_v, (), (), ROUTE_DOWN, True),
@@ -1078,8 +1155,19 @@ def selftest() -> int:
     check("dict flag parse", leading_token({"flag": "face_detection_collapse", "severity": "FAIL"})
           == "FACE_DETECTION_COLLAPSE")
     f, w = collect_report_flags({"status": "FAIL", "flags": ["A_B (1)"], "warnings": ["C_D"],
+                                 "ue": {"FailureCode": "GARMENT_FLOATING_AND_POKE_THROUGH"},
                                  "face": {"flags": [{"code": "FACE_IDENTITY_DRIFT", "severity": "WARN"}]}})
-    check("recursive report flag collection", f == ["A_B"] and sorted(w) == ["C_D", "FACE_IDENTITY_DRIFT"], (f, w))
+    check("recursive report + UE FailureCode collection",
+          f == ["A_B", "GARMENT_FLOATING_AND_POKE_THROUGH"] and sorted(w) == ["C_D", "FACE_IDENTITY_DRIFT"], (f, w))
+
+    with tempfile.TemporaryDirectory() as td_iter:
+        st_path = Path(td_iter) / "qa_escalation_state.json"
+        d1 = apply_fix_iteration_gate(route_failures(["GARMENT_COLLAR_FLOATING_GAP"], [], None), st_path, 2)
+        d2 = apply_fix_iteration_gate(route_failures(["GARMENT_COLLAR_FLOATING_GAP"], [], None), st_path, 2)
+        d3 = apply_fix_iteration_gate(route_failures(["GARMENT_COLLAR_FLOATING_GAP"], [], None), st_path, 2)
+        check("max-2-iteration gate (1=DOWN, 2=DOWN, 3=UPSTREAM)",
+              d1["route"] == ROUTE_DOWN and d2["route"] == ROUTE_DOWN and d3["route"] == ROUTE_UP and d3.get("iteration_cap_tripped"),
+              (d1["route"], d2["route"], d3["route"]))
 
     print("Schema / semantic validation:")
     for name, v, want_valid in [
@@ -1208,6 +1296,8 @@ def main(argv: list[str] | None = None) -> int:
         rp.add_argument("--learned-report", action="append", help="Tier-2 learned_optics_report.json (repeatable).")
         rp.add_argument("--verdict", help="blind_critic_verdict.json")
         rp.add_argument("--critic-min-confidence", type=float, default=0.4)
+        rp.add_argument("--state-file", help="Optional JSON state file enforcing the max-fix-iterations cap across runs.")
+        rp.add_argument("--max-fix-iterations", type=int, default=2, help="Max consecutive FIX_DOWNSTREAM iterations before escalating upstream (default: 2).")
         rp.add_argument("--out", help="Also write the routing decision JSON here.")
         return route_cli(rp.parse_args(argv[1:]))
     if argv and argv[0] == "build":
