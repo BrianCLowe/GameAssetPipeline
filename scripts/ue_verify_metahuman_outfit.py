@@ -207,6 +207,14 @@ def setup_neutral_lookdev_lighting(world: unreal.World) -> list[unreal.Actor]:
     return spawned
 
 
+def _uget(obj, *names, default=None):
+    """Read a USTRUCT property across UE Python's b-prefix stripping (e.g. C++ bPassed -> Python passed)."""
+    for name in names:
+        if hasattr(obj, name):
+            return getattr(obj, name)
+    return default
+
+
 def capture_4angles_for_build(
     agent,
     world: unreal.World,
@@ -258,12 +266,12 @@ def capture_4angles_for_build(
         except Exception as exc:
             log(f"add_collision_source note: {exc}")
 
-    # Apply PhysicsDirector runtime subsystem if available (with legacy PhysicsPainter fallback)
+    # Apply PhysicsDirector runtime subsystem (UWorldSubsystem) if available
     try:
         rt_cls = getattr(unreal, "PhysicsDirectorRuntimeSubsystem", None) or getattr(
             unreal, "PhysicsPainterRuntimeSubsystem", None
         )
-        rt_sub = unreal.get_engine_subsystem(rt_cls) if rt_cls else None
+        rt_sub = world.get_subsystem(rt_cls) if (rt_cls and hasattr(world, "get_subsystem")) else None
         if rt_sub:
             rt_sub.apply_physics_to_actor(actor)
     except Exception as exc:
@@ -320,11 +328,12 @@ def capture_4angles_for_build(
     try:
         optics_res = agent.run_actor_multi_component_data_optics(actor, 512, optics_png, True)
         optics_summary = str(optics_res)
-        hover_px = int(getattr(optics_res, "total_hovering_floating_pixels", 0))
-        hover_p95 = float(getattr(optics_res, "worst_p95_hover_clearance_mm", 0.0))
-        poke_px = int(getattr(optics_res, "total_poke_through_pixels", 0))
+        hover_px = int(_uget(optics_res, "total_hovering_floating_pixels", default=0))
+        hover_p95 = float(_uget(optics_res, "worst_p95_hover_clearance_mm", default=0.0))
+        poke_px = int(_uget(optics_res, "total_screen_space_poke_through_pixels", "total_poke_through_pixels", default=0))
+        multi_ok = bool(_uget(optics_res, "success", "passed", "b_passed", default=True))
         multi_metrics = {
-            "passed": bool(getattr(optics_res, "b_passed", True)),
+            "passed": multi_ok and hover_px == 0 and poke_px == 0,
             "total_poke_through_pixels": poke_px,
             "total_hovering_floating_pixels": hover_px,
             "worst_p95_hover_clearance_mm": round(hover_p95, 2),
@@ -332,6 +341,10 @@ def capture_4angles_for_build(
         if hover_px > 0:
             build_flags.append(
                 f"UE_MULTI_COMP_HOVERING_GARMENT ({label}: {hover_px} hovering pixels, worst P95 {hover_p95:.1f} mm)"
+            )
+        if poke_px > 25:
+            build_flags.append(
+                f"UE_MULTI_COMP_POKE_THROUGH ({label}: {poke_px} screen-space poke-through pixels)"
             )
         log(f"[{label}] Multi-component Data Optics: {multi_metrics}")
     except Exception as exc:
@@ -346,19 +359,19 @@ def capture_4angles_for_build(
             fit_res = agent.run_garment_fit_data_optics(
                 body_comp, cloth_comp, fit_cutaway_png, 384, 18.0, 14.0, 22.0, 28.0, -1.0
             )
-            fit_passed = bool(getattr(fit_res, "b_passed", True))
-            fit_floating = bool(getattr(fit_res, "b_detected_floating_garment", False))
-            fit_code = str(getattr(fit_res, "failure_code", ""))
+            fit_passed = bool(_uget(fit_res, "passed", "b_passed", default=False))
+            fit_floating = bool(_uget(fit_res, "detected_floating_garment", "b_detected_floating_garment", default=False))
+            fit_code = str(_uget(fit_res, "failure_code", default=""))
             garment_fit_metrics = {
                 "passed": fit_passed,
                 "detected_floating_garment": fit_floating,
                 "failure_code": fit_code,
-                "collar_rim_gap_p90_mm": round(float(getattr(fit_res, "collar_rim_gap_p90_mm", 0.0)), 2),
-                "shoulder_support_p90_mm": round(float(getattr(fit_res, "shoulder_support_p90_mm", 0.0)), 2),
-                "upper_back_p90_mm": round(float(getattr(fit_res, "upper_back_p90_mm", 0.0)), 2),
-                "upper_chest_p90_mm": round(float(getattr(fit_res, "upper_chest_p90_mm", 0.0)), 2),
-                "total_poke_through_vertex_count": int(getattr(fit_res, "total_poke_through_vertex_count", 0)),
-                "total_support_hover_vertex_count": int(getattr(fit_res, "total_support_hover_vertex_count", 0)),
+                "collar_rim_gap_p90_mm": round(float(_uget(fit_res, "collar_rim_gap_p90_mm", default=0.0)), 2),
+                "shoulder_support_p90_mm": round(float(_uget(fit_res, "shoulder_support_p90_mm", default=0.0)), 2),
+                "upper_back_p90_mm": round(float(_uget(fit_res, "upper_back_p90_mm", default=0.0)), 2),
+                "upper_chest_p90_mm": round(float(_uget(fit_res, "upper_chest_p90_mm", default=0.0)), 2),
+                "total_poke_through_vertex_count": int(_uget(fit_res, "total_poke_through_vertex_count", default=0)),
+                "total_support_hover_vertex_count": int(_uget(fit_res, "total_support_hover_vertex_count", default=0)),
                 "cutaway_strip_png": fit_cutaway_png,
             }
             if not fit_passed:
@@ -376,25 +389,25 @@ def capture_4angles_for_build(
     if hasattr(agent, "run_cloth_settle_delta_optics"):
         try:
             settle_res = agent.run_cloth_settle_delta_optics(body_comp, cloth_comp, 30, 0.0166667, 8.0, 2.0)
-            s_passed = bool(getattr(settle_res, "b_passed", True))
-            s_infl = bool(getattr(settle_res, "b_detected_collider_inflation_hover", False))
-            s_frozen = bool(getattr(settle_res, "b_detected_frozen_rigid_cloth", False))
-            s_code = str(getattr(settle_res, "failure_code", ""))
+            s_passed = bool(_uget(settle_res, "passed", "b_passed", default=False))
+            s_infl = bool(_uget(settle_res, "detected_collider_inflation_hover", "b_detected_collider_inflation_hover", default=False))
+            s_frozen = bool(_uget(settle_res, "detected_frozen_rigid_cloth", "b_detected_frozen_rigid_cloth", default=False))
+            s_code = str(_uget(settle_res, "failure_code", default=""))
             settle_metrics = {
                 "passed": s_passed,
                 "detected_collider_inflation_hover": s_infl,
                 "detected_frozen_rigid_cloth": s_frozen,
                 "failure_code": s_code,
-                "pre_sim_support_p50_mm": round(float(getattr(settle_res, "pre_sim_support_clearance_p50_mm", 0.0)), 2),
-                "post_sim_support_p50_mm": round(float(getattr(settle_res, "post_sim_support_clearance_p50_mm", 0.0)), 2),
-                "support_zone_clearance_delta_mm": round(float(getattr(settle_res, "support_zone_clearance_delta_mm", 0.0)), 2),
-                "free_drape_sag_delta_mm": round(float(getattr(settle_res, "free_drape_sag_delta_mm", 0.0)), 2),
+                "pre_sim_support_p50_mm": round(float(_uget(settle_res, "pre_sim_support_clearance_p50_mm", default=0.0)), 2),
+                "post_sim_support_p50_mm": round(float(_uget(settle_res, "post_sim_support_clearance_p50_mm", default=0.0)), 2),
+                "support_zone_clearance_delta_mm": round(float(_uget(settle_res, "support_zone_clearance_delta_mm", default=0.0)), 2),
+                "free_drape_sag_delta_mm": round(float(_uget(settle_res, "free_drape_sag_delta_mm", default=0.0)), 2),
             }
             if s_infl:
                 build_flags.append(
                     f"COLLIDER_CAPSULE_INFLATION_HOVER ({label}: support delta +{settle_metrics['support_zone_clearance_delta_mm']} mm)"
                 )
-            elif not s_passed and s_code:
+            elif not s_passed and s_code and not s_frozen:
                 build_flags.append(f"{s_code} ({label})")
             if s_frozen:
                 build_warnings.append(

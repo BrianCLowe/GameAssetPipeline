@@ -344,6 +344,81 @@
       "known_defects": ["FACE_DETECTION_COLLAPSE"],
       "label_source": "construction",
       "evidence": "Raw Tripo H3.1 MV output of a dress on a FACELESS display mannequin: as a 'character' it has no facial anatomy. Raw mesh faces +X and has a 0.98 m tall scale/ground offset."
+    },
+    {
+      "id": "char_stylized_clean_pixar",
+      "category": "character",
+      "style": "stylized",
+      "asset": "output/optics_calibration/assets/stylized_chars/stylized_clean_pixar.glb",
+      "ref_face": "output/lyra_female_base/showcase_cycles_portrait.png",
+      "brief": "Stylized Pixar-proportioned young woman with enlarged eyes and slimmer chin",
+      "expected_verdict": "PASS",
+      "human_verdict": "UNLABELED",
+      "known_defects": [],
+      "label_source": "synthetic_construction",
+      "evidence": "1.22x larger eyes, 1.08x head scale, slimmer jawline — clean non-photoreal proportions that must pass --style stylized."
+    },
+    {
+      "id": "char_stylized_clean_anime",
+      "category": "character",
+      "style": "stylized",
+      "asset": "output/optics_calibration/assets/stylized_chars/stylized_clean_anime.glb",
+      "ref_face": "output/lyra_female_base/showcase_cycles_portrait.png",
+      "brief": "Stylized anime-proportioned young woman with large expressive eyes and V-chin",
+      "expected_verdict": "PASS",
+      "human_verdict": "UNLABELED",
+      "known_defects": [],
+      "label_source": "synthetic_construction",
+      "evidence": "1.34x larger eyes, 1.12x head scale, pointed V-chin — clean stylized proportions that must pass --style stylized."
+    },
+    {
+      "id": "char_stylized_clean_heroic",
+      "category": "character",
+      "style": "stylized",
+      "asset": "output/optics_calibration/assets/stylized_chars/stylized_clean_heroic.glb",
+      "ref_face": "output/lyra_female_base/showcase_cycles_portrait.png",
+      "brief": "Stylized RPG hero with bolder cheekbones and wider jaw",
+      "expected_verdict": "PASS",
+      "human_verdict": "UNLABELED",
+      "known_defects": [],
+      "label_source": "synthetic_construction",
+      "evidence": "1.10x eyes, bolder heroic jawline — clean stylized proportions that must pass --style stylized."
+    },
+    {
+      "id": "char_stylized_bad_monster",
+      "category": "character",
+      "style": "stylized",
+      "asset": "output/optics_calibration/assets/stylized_chars/stylized_bad_monster.glb",
+      "ref_face_from": "char_stylized_clean_pixar",
+      "expected_verdict": "FAIL",
+      "human_verdict": "UNLABELED",
+      "known_defects": ["FACE_3D_MIRROR_ASYMMETRY", "FACE_SKIN_LUMPINESS", "FACE_IDENTITY_DRIFT"],
+      "label_source": "synthetic_construction",
+      "evidence": "Stylized Pixar base warped into an 11 mm asymmetric blobby monster."
+    },
+    {
+      "id": "char_stylized_bad_melt",
+      "category": "character",
+      "style": "stylized",
+      "asset": "output/optics_calibration/assets/stylized_chars/stylized_bad_melt.glb",
+      "ref_face_from": "char_stylized_clean_pixar",
+      "expected_verdict": "FAIL",
+      "human_verdict": "UNLABELED",
+      "known_defects": ["FACE_3D_MIRROR_ASYMMETRY", "FACE_LANDMARK_ASYMMETRY", "FACE_IDENTITY_DRIFT"],
+      "label_source": "synthetic_construction",
+      "evidence": "Stylized Pixar base with 18 mm one-sided facial melt/sag."
+    },
+    {
+      "id": "char_stylized_bad_flat_mask",
+      "category": "character",
+      "style": "stylized",
+      "asset": "output/optics_calibration/assets/stylized_chars/stylized_bad_flat_mask.glb",
+      "ref_face_from": "char_stylized_clean_pixar",
+      "expected_verdict": "WARN",
+      "human_verdict": "UNLABELED",
+      "known_defects": ["FACE_NORMAL_RELIEF_CAMOUFLAGE"],
+      "label_source": "synthetic_construction",
+      "evidence": "Stylized Pixar base projected onto a flat shallow oval while keeping intact PBR textures. Under --style stylized, single-family DSINE miss (relief_ratio 0.258 < 0.55) intentionally downgrades to WARN -> escalates to Tier-3 Blind Critic per plan section 9."
     }
   ],
   "open_gaps": [

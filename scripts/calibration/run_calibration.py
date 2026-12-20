@@ -197,7 +197,14 @@ def main() -> int:
             lens_flags += [f.split(" ")[0] for f in mesh.get("flags", [])]
         if learned:
             lens_flags += [f.split(" ")[0] for f in learned.get("flags", [])]
-        correct = None if auto is None else ((auto == "FAIL") == (e["expected_verdict"] == "FAIL"))
+        if auto is None:
+            correct = None
+        elif e["expected_verdict"] == "FAIL":
+            correct = (auto == "FAIL")
+        elif e["expected_verdict"] == "WARN":
+            correct = (auto in ("WARN", "FAIL"))
+        else:
+            correct = (auto != "FAIL")
         rows.append({
             "id": e["id"], "category": e["category"], "expected": e["expected_verdict"], "label_source": e["label_source"],
             "auto": auto, "mesh_status": mesh_status, "learned_status": learned_status, "correct": correct,
