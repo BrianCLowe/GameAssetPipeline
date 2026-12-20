@@ -11,9 +11,15 @@ Whenever you encounter or plan a task whose output is **rendered, deformed, simu
 - 2D/3D asset generation, PBR map authoring, UV seams, or HUD/UI layout & contrast
 - Visual bug hunts where artifacts can hide in dark fabric, shadows, grazing angles, or multi-frame motion
 
-1. **Check Existing Coverage First:** Identify whether an existing Data Optics lens already measures the exact failure mode (e.g., `GameAssetPipeline` `data_optics.py` / `artcraft_qa_inspect.py` / `ue_gpu_asset_qa.py`, or `PhysicsPainter` `RunMeshDataOptics`, `RunAnimationDataOptics`, `RunActorMultiComponentDataOptics`, `RunContourAndSymmetryDataOptics`, `InspectGroomDataOptics`, `InspectDomainDataOptics`, `RenderDataOpticsDiagnosticStrip`).
+1. **Check Existing Coverage First:** Identify whether an existing Data Optics lens already measures the exact failure mode (e.g., `GameAssetPipeline` `data_optics.py` / `artcraft_qa_inspect.py` / `ue_gpu_asset_qa.py`, `learned_optics.py` / `data_optics.py character` (Tier-2 face/hand), `blind_critic.py` (Tier-3), or `PhysicsDirector` `UPhysicsDirectorAgentSubsystem` methods `RunMeshDataOptics`, `RunAnimationDataOptics`, `RunActorMultiComponentDataOptics`, `RunContourAndSymmetryDataOptics`, `RunGarmentFitDataOptics`, `InspectGroomDataOptics`, `InspectDomainDataOptics`, `RenderDataOpticsDiagnosticStrip`).
 2. **Proactively Offer Building Data Optics Support in Suggested Plans:** Whenever the task has a visual/rendered blind spot that existing lenses do not cover — or where a targeted new GPU buffer readback, AOV metric, or diagnostic heatmap strip would give sharper mathematical ground truth — **proactively propose building Data Optics support for it as an explicit option/step in your suggested plan**.
 3. **Keep Proposals Concrete and Lightweight:**
    - Name the **specific blind spot** CPU logs or lit beauty screenshots could miss.
    - Specify the **exact GPU buffer / VRAM / AOV metric and visual strip overlay** that makes it deterministically measurable.
    - Pair Data Optics with **Two-Pass Common-Sense Visual Validation** (`visual-sanity-validation.md`): Data Optics provides deterministic numerical proof and uncamouflaged AOV heatmaps, while Two-Pass visual scanning catches unexpected holistic anomalies.
+4. **Plan a Context-Isolated Final Verdict + Escalation Gate:** For characters, garments, and hero assets, plans must end with a Tier-3 blind critic run by someone other than the builder (`scripts/blind_critic.py` packet → fresh zero-history subagent or stateless API; the builder never self-certifies `SHIP`), then `blind_critic.py route` (exit `0` SHIP / `1` FIX_DOWNSTREAM / `3` REJECT_UPSTREAM_REROLL / `4` not final):
+
+   | Failure Class | Plan Step |
+   | :--- | :--- |
+   | **Downstream bug** (`WORLD_GRID_FALLBACK*`, UV-seam normal flip, mip gutter `< 4 px`, `COLLIDER_CAPSULE_INFLATION_HOVER`, `GARMENT_*_FLOATING_GAP` with intact mesh, `BAKED_SHADOW_MUD*`) | Fix programmatically; re-run Gate 1/2 + fresh critic. |
+   | **Upstream generative collapse** (`FACE_DETECTION_COLLAPSE`, `FACE_IDENTITY_DRIFT`, `HAND_ANATOMY_COLLAPSE`, face Laplacian + `FACE_NORMAL_RELIEF_CAMOUFLAGE`, critic `REJECT_UPSTREAM_REROLL`) — **dominates** | HARD STOP polishing; re-roll `tripo_mv` ↔ `hunyuan36_mv`, improve Stage-1/2 views, or MetaHuman head + garment-only. |

@@ -18,3 +18,12 @@ Whenever inspecting diagnostic or showcase screenshots, 3D asset turntables, AOV
 2. **Pass 2 — Target Feature Verification**:
    - Only *after* Pass 1 confirms nothing out-of-place exists anywhere in the frame, verify that the specific target asset, material variant, deformation, lighting mood, or HUD layout reads clearly and accurately.
    - If Pass 1 catches an unexpected artifact, **do not rationalize it away or mark the step done** — diagnose and fix it before completing the task.
+
+3. **Never Be Your Own Final Judge (Tier-3 Blind Critic)**:
+   - The agent that built or patched an asset must **not** issue its final visual verdict (sunk-cost confirmation bias). Before declaring a character/garment/hero asset done, hand focused `1:1` strips (max 4, never a shrunken mega-grid) to a context-isolated critic: `python scripts/blind_critic.py --brief "<art brief>" --ref-image 01_front.png --strip <strip.png> ...` → fresh **zero-history** subagent (only `prompt.md` + packet images) or stateless API (`--backend fal`) → `blind_critic.py ingest` → `blind_critic.py route`.
+   - **"Stop Polishing Garbage" Escalation Gate** (upstream collapse always dominates):
+
+     | Triggered Failure Class | Routing |
+     | :--- | :--- |
+     | **Downstream bug:** `WORLD_GRID_FALLBACK*`, UV-seam normal flip, mip gutter `< 4 px`, `COLLIDER_CAPSULE_INFLATION_HOVER`, `GARMENT_COLLAR/SHOULDER_FLOATING_GAP` (intact mesh), `BAKED_SHADOW_MUD*`, critic `FIX_DOWNSTREAM` | **Fix programmatically** in Blender/UE scripts, re-run Gate 1/2 + a fresh critic. |
+     | **Upstream generative collapse:** `FACE_DETECTION_COLLAPSE`, `FACE_IDENTITY_DRIFT`, `HAND_ANATOMY_COLLAPSE`, face Laplacian lumpiness + `FACE_NORMAL_RELIEF_CAMOUFLAGE`, critic `REJECT_UPSTREAM_REROLL` | **HARD STOP** — no smoothing/sculpt/warp passes. Re-roll (`tripo_mv` ↔ `hunyuan36_mv`), improve Stage-1/2 turnaround views, or swap to MetaHuman head + garment-only. |

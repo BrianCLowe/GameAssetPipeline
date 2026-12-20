@@ -1,30 +1,35 @@
 """
-GameAssetPipeline — UE 5.9 Multi-Build MetaHuman Outfit Resize & PhysicsPainter Gate 2 QA
+GameAssetPipeline — UE 5.9 Multi-Build MetaHuman Outfit Resize & PhysicsDirector Gate 2 QA
 
 Verifies a packaged resizable UChaosOutfitAsset (OA_<Slug>) across two distinct
 MetaHuman body builds:
-  1. Slender MetaHuman (Tina: SKM_MC_Tina_BodyMesh)
+  1. Slender MetaHuman (Tina: SKM_Test_SlenderFemale_CombinedSkelMesh)
   2. Synthesized Larger-Build Female MetaHuman (SKM_Test_LargeFemale_CombinedSkelMesh)
 
 Steps:
-  - Imports SKM_Test_LargeFemale_CombinedSkelMesh.fbx
+  - Imports SKM_Test_LargeFemale_CombinedSkelMesh.fbx & SKM_Test_Tina_CombinedSkelMesh.fbx
   - Resizes OA_<Slug> onto both builds via /ChaosOutfitAsset/ResizeOutfitTemplate
-  - Runs PhysicsPainter (auto_generate_cloth_and_groom_collider + auto_segment_garment_cloth "Dress")
+  - Runs PhysicsDirector (auto_generate_cloth_and_groom_collider + auto_segment_garment_cloth "Dress")
   - Spawns both actors with Body + UChaosClothComponent + BodyROM motion pose
-  - Runs PhysicsPainter Data Optics (run_actor_multi_component_data_optics)
-  - Captures 4-angle D3D12 GPU showcase screenshots (Front, Oblique, Overhead, Under-Hem)
-    and stitches per-build QA contact sheets via PIL (or saves individual PNGs).
+  - Runs PhysicsDirector Data Optics:
+      * run_actor_multi_component_data_optics (two-sided poke-through + hovering/floating clearance)
+      * run_garment_fit_data_optics (zone-stratified 3D collar/shoulder/back/chest fit + 4-panel Cutaway PNG)
+      * run_cloth_settle_delta_optics (pre-sim vs post-sim Chaos Cloth collider-inflation hover & frozen-cloth check)
+  - Captures 6-angle neutral + 2-angle BodyROM D3D12 GPU showcase screenshots.
+  - Enforces `--strict` (exit 1) on support-zone hovering, collider inflation hover, or poke-through.
 
 Run with:
   UnrealEditor-Cmd.exe "<Project>.uproject" -AllowCommandletRendering -NoSound -Unattended -NoSplash ^
       -DPCVars=Editor.AsyncTextureCompilation=0,r.TextureStreaming=0,r.Streaming.AllowFastForceResident=1 ^
-      -run=pythonscript -script="...ue_verify_metahuman_outfit.py"
+      -run=pythonscript -script="...ue_verify_metahuman_outfit.py --strict"
 """
 
 from __future__ import annotations
 
+import argparse
 import json
 import math
+import sys
 from pathlib import Path
 
 import unreal
@@ -203,7 +208,7 @@ def setup_neutral_lookdev_lighting(world: unreal.World) -> list[unreal.Actor]:
 
 
 def capture_4angles_for_build(
-    agent: unreal.PhysicsPainterAgentSubsystem,
+    agent,
     world: unreal.World,
     label: str,
     body_mesh: unreal.SkeletalMesh,
@@ -253,9 +258,12 @@ def capture_4angles_for_build(
         except Exception as exc:
             log(f"add_collision_source note: {exc}")
 
-    # Apply PhysicsPainter runtime subsystem if available
+    # Apply PhysicsDirector runtime subsystem if available (with legacy PhysicsPainter fallback)
     try:
-        rt_sub = unreal.get_engine_subsystem(unreal.PhysicsPainterRuntimeSubsystem)
+        rt_cls = getattr(unreal, "PhysicsDirectorRuntimeSubsystem", None) or getattr(
+            unreal, "PhysicsPainterRuntimeSubsystem", None
+        )
+        rt_sub = unreal.get_engine_subsystem(rt_cls) if rt_cls else None
         if rt_sub:
             rt_sub.apply_physics_to_actor(actor)
     except Exception as exc:
@@ -302,16 +310,100 @@ def capture_4angles_for_build(
         saved_pngs.append((cname, ok, out_png))
         log(f"[{label}] Capture {cname}: ok={ok}")
 
-    # 2. Data Optics multi-component poke-through check
+    # 2. Data Optics: Multi-Component (poke-through + hovering), Two-Sided Garment Fit Cutaway, & Cloth Settle Delta
+    build_flags: list[str] = []
+    build_warnings: list[str] = []
+
     optics_png = str(build_dir / f"{label}_multi_optics.png")
     optics_summary = ""
+    multi_metrics: dict = {}
     try:
         optics_res = agent.run_actor_multi_component_data_optics(actor, 512, optics_png, True)
         optics_summary = str(optics_res)
-        log(f"[{label}] Multi-component Data Optics: {optics_res}")
+        hover_px = int(getattr(optics_res, "total_hovering_floating_pixels", 0))
+        hover_p95 = float(getattr(optics_res, "worst_p95_hover_clearance_mm", 0.0))
+        poke_px = int(getattr(optics_res, "total_poke_through_pixels", 0))
+        multi_metrics = {
+            "passed": bool(getattr(optics_res, "b_passed", True)),
+            "total_poke_through_pixels": poke_px,
+            "total_hovering_floating_pixels": hover_px,
+            "worst_p95_hover_clearance_mm": round(hover_p95, 2),
+        }
+        if hover_px > 0:
+            build_flags.append(
+                f"UE_MULTI_COMP_HOVERING_GARMENT ({label}: {hover_px} hovering pixels, worst P95 {hover_p95:.1f} mm)"
+            )
+        log(f"[{label}] Multi-component Data Optics: {multi_metrics}")
     except Exception as exc:
         optics_summary = f"ERROR: {exc}"
         log(f"[{label}] Multi-component Data Optics note: {exc}")
+
+    # 2b. Two-sided 3D Garment Fit + Tailor's Cutaway (PhysicsDirectorADO::RunGarmentFitDataOptics)
+    fit_cutaway_png = str(build_dir / f"{label}_garment_fit_cutaway.png")
+    garment_fit_metrics: dict = {}
+    if hasattr(agent, "run_garment_fit_data_optics"):
+        try:
+            fit_res = agent.run_garment_fit_data_optics(
+                body_comp, cloth_comp, fit_cutaway_png, 384, 18.0, 14.0, 22.0, 28.0, -1.0
+            )
+            fit_passed = bool(getattr(fit_res, "b_passed", True))
+            fit_floating = bool(getattr(fit_res, "b_detected_floating_garment", False))
+            fit_code = str(getattr(fit_res, "failure_code", ""))
+            garment_fit_metrics = {
+                "passed": fit_passed,
+                "detected_floating_garment": fit_floating,
+                "failure_code": fit_code,
+                "collar_rim_gap_p90_mm": round(float(getattr(fit_res, "collar_rim_gap_p90_mm", 0.0)), 2),
+                "shoulder_support_p90_mm": round(float(getattr(fit_res, "shoulder_support_p90_mm", 0.0)), 2),
+                "upper_back_p90_mm": round(float(getattr(fit_res, "upper_back_p90_mm", 0.0)), 2),
+                "upper_chest_p90_mm": round(float(getattr(fit_res, "upper_chest_p90_mm", 0.0)), 2),
+                "total_poke_through_vertex_count": int(getattr(fit_res, "total_poke_through_vertex_count", 0)),
+                "total_support_hover_vertex_count": int(getattr(fit_res, "total_support_hover_vertex_count", 0)),
+                "cutaway_strip_png": fit_cutaway_png,
+            }
+            if not fit_passed:
+                build_flags.append(
+                    f"{fit_code or 'UE_GARMENT_FIT_FAIL'} ({label}: collar_p90={garment_fit_metrics['collar_rim_gap_p90_mm']}mm, "
+                    f"shoulder_p90={garment_fit_metrics['shoulder_support_p90_mm']}mm, poke_verts={garment_fit_metrics['total_poke_through_vertex_count']})"
+                )
+            log(f"[{label}] Garment Fit Data Optics: {garment_fit_metrics}")
+        except Exception as exc:
+            garment_fit_metrics = {"error": str(exc)}
+            log(f"[{label}] Garment Fit Data Optics note: {exc}")
+
+    # 2c. Pre-Sim vs Post-Sim Chaos Cloth Settle Delta (PhysicsDirectorADO::RunClothSettleDeltaOptics)
+    settle_metrics: dict = {}
+    if hasattr(agent, "run_cloth_settle_delta_optics"):
+        try:
+            settle_res = agent.run_cloth_settle_delta_optics(body_comp, cloth_comp, 30, 0.0166667, 8.0, 2.0)
+            s_passed = bool(getattr(settle_res, "b_passed", True))
+            s_infl = bool(getattr(settle_res, "b_detected_collider_inflation_hover", False))
+            s_frozen = bool(getattr(settle_res, "b_detected_frozen_rigid_cloth", False))
+            s_code = str(getattr(settle_res, "failure_code", ""))
+            settle_metrics = {
+                "passed": s_passed,
+                "detected_collider_inflation_hover": s_infl,
+                "detected_frozen_rigid_cloth": s_frozen,
+                "failure_code": s_code,
+                "pre_sim_support_p50_mm": round(float(getattr(settle_res, "pre_sim_support_clearance_p50_mm", 0.0)), 2),
+                "post_sim_support_p50_mm": round(float(getattr(settle_res, "post_sim_support_clearance_p50_mm", 0.0)), 2),
+                "support_zone_clearance_delta_mm": round(float(getattr(settle_res, "support_zone_clearance_delta_mm", 0.0)), 2),
+                "free_drape_sag_delta_mm": round(float(getattr(settle_res, "free_drape_sag_delta_mm", 0.0)), 2),
+            }
+            if s_infl:
+                build_flags.append(
+                    f"COLLIDER_CAPSULE_INFLATION_HOVER ({label}: support delta +{settle_metrics['support_zone_clearance_delta_mm']} mm)"
+                )
+            elif not s_passed and s_code:
+                build_flags.append(f"{s_code} ({label})")
+            if s_frozen:
+                build_warnings.append(
+                    f"FROZEN_RIGID_CLOTH_SIM ({label}: free-drape sag {settle_metrics['free_drape_sag_delta_mm']} mm < 2.0 mm)"
+                )
+            log(f"[{label}] Cloth Settle Delta Optics: {settle_metrics}")
+        except Exception as exc:
+            settle_metrics = {"error": str(exc)}
+            log(f"[{label}] Cloth Settle Delta Optics note: {exc}")
 
     # 3. Active motion pose (BodyROM mid-stride / arm swing, Oblique + Back)
     if anim_seq:
@@ -352,13 +444,27 @@ def capture_4angles_for_build(
     eas.destroy_actor(actor)
     return {
         "label": label,
+        "status": "FAIL" if build_flags else ("WARN" if build_warnings else "PASS"),
+        "flags": build_flags,
+        "warnings": build_warnings,
         "outfit_materials": mat_names,
         "multi_component_optics": optics_summary,
+        "multi_component_metrics": multi_metrics,
+        "garment_fit_metrics": garment_fit_metrics,
+        "cloth_settle_delta_metrics": settle_metrics,
         "captures": saved_pngs,
     }
 
 
+def parse_args() -> argparse.Namespace:
+    ap = argparse.ArgumentParser(description="UE 5.9 Multi-Build MetaHuman Outfit Gate 2 Verifier")
+    ap.add_argument("--strict", action="store_true", help="Exit with code 1 when any build triggers FAIL flags")
+    args, _ = ap.parse_known_args(sys.argv[1:])
+    return args
+
+
 def main() -> None:
+    cli_args = parse_args()
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     skel = unreal.load_asset(MH_SKEL_PATH)
     oa_source = unreal.load_asset(OA_PATH)
@@ -382,12 +488,17 @@ def main() -> None:
         df_sub, oa_source, large_body, "/Game/Art/Wardrobe/MedievalTunicDress/TestOutfits/OA_Resized_LargeFemale"
     )
 
-    agent = unreal.get_editor_subsystem(unreal.PhysicsPainterAgentSubsystem)
+    agent_cls = getattr(unreal, "PhysicsDirectorAgentSubsystem", None) or getattr(
+        unreal, "PhysicsPainterAgentSubsystem", None
+    )
+    if agent_cls is None:
+        raise RuntimeError("Neither PhysicsDirectorAgentSubsystem nor PhysicsPainterAgentSubsystem is loaded")
+    agent = unreal.get_editor_subsystem(agent_cls)
 
-    # PhysicsPainter: segment Dress Chaos Cloth + generate FKSphylElem body colliders for both builds
+    # PhysicsDirector: segment Dress Chaos Cloth + generate FKSphylElem body colliders for both builds
     try:
         seg_count = agent.auto_segment_garment_cloth(ca_source, "Dress")
-        log(f"PhysicsPainter auto_segment_garment_cloth('Dress') -> {seg_count} regions")
+        log(f"PhysicsDirector auto_segment_garment_cloth('Dress') -> {seg_count} regions")
     except Exception as exc:
         log(f"auto_segment_garment_cloth note: {exc}")
 
@@ -421,9 +532,20 @@ def main() -> None:
     for l in lights:
         eas.destroy_actor(l)
 
-    summary = {"slender_female": res_slender, "large_female": res_large}
+    all_flags = list(res_slender.get("flags", [])) + list(res_large.get("flags", []))
+    all_warnings = list(res_slender.get("warnings", [])) + list(res_large.get("warnings", []))
+    overall_status = "FAIL" if all_flags else ("WARN" if all_warnings else "PASS")
+    summary = {
+        "status": overall_status,
+        "flags": all_flags,
+        "warnings": all_warnings,
+        "slender_female": res_slender,
+        "large_female": res_large,
+    }
     (OUT_DIR / "gate2_multibuild_report.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
-    log(f"Gate 2 complete -> {OUT_DIR / 'gate2_multibuild_report.json'}")
+    log(f"Gate 2 complete (status={overall_status}, flags={len(all_flags)}) -> {OUT_DIR / 'gate2_multibuild_report.json'}")
+    if cli_args.strict and overall_status == "FAIL":
+        sys.exit(1)
 
 
 main()

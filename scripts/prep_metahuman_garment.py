@@ -36,6 +36,12 @@ from mathutils import Matrix, Quaternion, Vector
 from mathutils.bvhtree import BVHTree
 from mathutils.kdtree import KDTree
 
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+import garment_fit_optics as gfo  # noqa: E402
+
 HELPER_BONE_PATTERN = re.compile(
     r"(latissimus|_pec_|_fwd_|_bck_|_in_|_out_|_bulge_|corrective|twist_02|deltoid|triceps|biceps|quad|calf_twist)",
     re.IGNORECASE,
@@ -58,6 +64,12 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--ankle-hem-z-cm", type=float, default=9.4)
     ap.add_argument("--tex-size", type=int, default=2048)
     ap.add_argument("--yaw-deg", type=float, default=None, help="Optional explicit Z yaw override in degrees.")
+    ap.add_argument(
+        "--garment-style",
+        default="tunic",
+        choices=sorted(gfo.GARMENT_STYLE_PRESETS.keys()),
+        help="Two-sided fit optics bound preset recorded in garment_prep_report.json (default: tunic)",
+    )
     return ap.parse_args(argv)
 
 
@@ -633,6 +645,7 @@ def conform_collar_and_enforce_clearance(
     sleeve_clearance_mm: float,
     iters: int = 8,
     smooth_topology: bool = True,
+    fit_style: str = "tunic",
 ) -> dict:
     """
     1. Pulls hovering collar, V-slit neckline, clavicles, shoulders, and upper back INWARD
@@ -801,10 +814,19 @@ def conform_collar_and_enforce_clearance(
     bm.to_mesh(mesh_obj.data)
     bm.free()
     mesh_obj.data.update()
+    # Two-sided per-zone clearance percentiles (replaces the old single min-clearance scalar as the
+    # fit signal: a floating collar has a perfectly safe MIN but a huge collar-rim p95).
+    zone_fit = gfo.summarize_for_prep(
+        gfo.run_garment_fit_optics(
+            [mesh_obj], [real_body_obj], armature_obj=armature_obj, style=fit_style, out_dir=None, render_strip=False, max_samples=60000
+        )
+    )
     return {
         "pushed_verts": pushed_initial,
         "pulled_snug_verts": pulled_initial,
         "min_real_body_clearance_mm": round(min_real_signed * 1000.0, 2),
+        "collar_rim_p95_mm": zone_fit.get("collar_rim_p95_mm"),
+        "zone_fit": zone_fit,
     }
 
 
@@ -1961,8 +1983,9 @@ def main() -> None:
         sleeve_clearance_mm=args.sleeve_clearance_mm,
         iters=4,
         smooth_topology=False,
+        fit_style=args.garment_style,
     )
-    print(f"[PREP_HP_CLEARANCE] {hp_fit_stats}")
+    print(f"[PREP_HP_CLEARANCE] {json.dumps({k: v for k, v in hp_fit_stats.items() if k != 'zone_fit'})}")
 
     # 5. Build clean single-sided isotropic Render & Sim meshes
     render_obj = build_clean_open_garment_mesh(
@@ -2010,6 +2033,13 @@ def main() -> None:
     fit_strip = out_dir / "qa_body_fit_strip.png"
     render_6angle_body_fit_strip(render_obj, ref_body_obj, fit_strip)
 
+    # 7b. Two-sided Garment Fit Optics on the FINAL render mesh (zones, rims, cutaway + heatmap strip)
+    final_fit = gfo.run_garment_fit_optics(
+        [render_obj], [ref_body_obj], armature_obj=armature_obj, style=args.garment_style, out_dir=out_dir, render_strip=True, title=args.slug
+    )
+    final_fit_strip = final_fit.pop("strip_path", "")
+    print(f"[PREP_FINAL_FIT] status={final_fit.get('status')} collar_rim_p95={final_fit.get('collar_rim_p95_mm')} flags={final_fit.get('flags')}")
+
     # 8. Transfer MetaHuman skeleton weights & export Render + Sim FBX
     w_render = transfer_metahuman_weights(render_obj, ref_body_obj, armature_obj)
     w_sim = transfer_metahuman_weights(sim_obj, ref_body_obj, armature_obj)
@@ -2035,6 +2065,9 @@ def main() -> None:
         "shoulder_glide_stats": sh_glide_stats,
         "arm_dqs_stats": arm_stats,
         "hp_fit_stats": hp_fit_stats,
+        "final_fit_optics": gfo.summarize_for_prep(final_fit),
+        "garment_fit_strip": final_fit_strip,
+        "collar_rim_p95_mm": final_fit.get("collar_rim_p95_mm"),
         "uv_stats": uv_stats,
         "pbr_stats": pbr_stats,
         "weights_render": w_render,

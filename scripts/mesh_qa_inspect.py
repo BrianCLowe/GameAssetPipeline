@@ -93,6 +93,35 @@ import numpy as np  # noqa: E402
 from mathutils import Matrix, Vector  # noqa: E402
 from mathutils.bvhtree import BVHTree  # noqa: E402
 
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+import garment_fit_optics  # noqa: E402
+import character_roi_optics  # noqa: E402
+
+# Calibrated Tier-1 character thresholds — overridden by scripts/optics_thresholds.json ["mesh_tier1"].
+# Locked 2026-12-19 via scripts/calibration/run_calibration.py across 17 character corpus cases.
+TIER1_CHARACTER_THRESHOLDS = {
+    "face_3d_symmetry_p95_mm": {"warn": 2.0, "fail": 4.0},
+    "face_depth_mirror_p95_mm": {"warn": 2.0, "fail": 4.0},
+    "face_laplacian_roughness_p90": {"warn": 0.42, "fail": 0.48},
+    "face_laplacian_umbrella_p90_mm": {"warn": 0.42, "fail": 0.50},
+}
+
+
+def _load_tier1_thresholds() -> dict:
+    p = Path(_SCRIPTS_DIR) / "optics_thresholds.json"
+    th = {k: dict(v) for k, v in TIER1_CHARACTER_THRESHOLDS.items()}
+    try:
+        data = json.loads(p.read_text(encoding="utf-8")).get("mesh_tier1", {})
+        for k, v in data.items():
+            if isinstance(v, dict) and k in th:
+                th[k].update({kk: float(vv) for kk, vv in v.items() if kk in ("warn", "fail")})
+    except (OSError, ValueError):
+        pass
+    return th
+
 
 # ---------------------------------------------------------------------------
 # Minimal 5x7 Pure-NumPy Bitmap Font (Zero PIL Dependency Inside Blender!)
@@ -269,6 +298,19 @@ class MeshQAReport:
     warnings: list[str] = field(default_factory=list)
     aov_contact_sheet_path: str = ""
     reference_contact_sheet_path: str = ""
+    ref_body_path: str = ""
+    garment_fit: dict = field(default_factory=dict)
+    garment_fit_strip_path: str = ""
+    bbox_x_symmetry_ratio: float = 1.0  # legacy bounding-box-only ratio (== bilateral_x_symmetry_ratio)
+    face_3d_symmetry_p95_mm: float | None = None
+    body_3d_symmetry_p95_mm: float | None = None
+    face_laplacian_roughness_p90: float | None = None
+    face_laplacian_umbrella_p90_mm: float | None = None
+    face_depth_mirror_p95_mm: float | None = None
+    character_roi: dict = field(default_factory=dict)
+    face_roi_strip_path: str = ""
+    hand_roi_strip_path: str = ""
+    roi_dir: str = ""
 
 
 # ---------------------------------------------------------------------------
@@ -1925,6 +1967,32 @@ def evaluate_qa_rules(report: MeshQAReport) -> None:
         if report.bilateral_x_symmetry_ratio < 0.72:
             warns.append(f"GARMENT_X_ASYMMETRY (symmetry ratio {report.bilateral_x_symmetry_ratio:.2f})")
 
+    # Two-sided garment fit optics (--ref-body): support-zone hover, rim gaps, poke-through, drape sanity
+    if report.garment_fit:
+        flags.extend(report.garment_fit.get("flags", []))
+        warns.extend(report.garment_fit.get("warnings", []))
+
+    # Character ROI optics: true 3D mirrored-surface symmetry + curvature-invariant skin lumpiness
+    if report.character_roi.get("evaluated"):
+        th = _load_tier1_thresholds()
+        for key, token in (
+            ("face_3d_symmetry_p95_mm", "FACE_3D_MIRROR_ASYMMETRY"),
+            ("face_depth_mirror_p95_mm", "FACE_DEPTH_MIRROR_ASYMMETRY"),
+            ("face_laplacian_roughness_p90", "FACE_SKIN_LUMPINESS"),
+            ("face_laplacian_umbrella_p90_mm", "FACE_SKIN_LUMPINESS"),
+        ):
+            val = getattr(report, key)
+            if val is None or key not in th:
+                continue
+            t = th[key]
+            unit = " mm"
+            if val > t["fail"]:
+                flags.append(f"{token} ({key} {val:.2f}{unit} > {t['fail']:.2f}{unit})")
+            elif val > t["warn"]:
+                warns.append(f"{token} ({key} {val:.2f}{unit} > {t['warn']:.2f}{unit})")
+    elif report.resolved_mode == "biped" and report.character_roi and not report.character_roi.get("has_head", True):
+        warns.append("FACE_ROI_HEAD_NOT_FOUND (no head region located; face optics skipped)")
+
     elif report.resolved_mode == "hard_surface":
         if report.unbeveled_sharp_edge_ratio > 0.30:
             warns.append(
@@ -1997,6 +2065,25 @@ def parse_cli_args() -> argparse.Namespace:
     parser.add_argument("--samples", type=int, default=20, help="Cycles OptiX samples per AOV tile (default: 20)")
     parser.add_argument("--no-render", action="store_true", help="Skip 3-row AOV contact sheet render (JSON metrics only)")
     parser.add_argument("--strict", action="store_true", help="Exit with code 1 when status == FAIL")
+    parser.add_argument(
+        "--ref-body",
+        default="",
+        help="Reference character body (.fbx/.glb/.gltf/.obj/.blend) in the SAME bind space as the garment. "
+        "Enables two-sided zone-stratified garment clearance, 3D rim gaps & qa_garment_fit_optics_strip.png (implies --mode garment on auto).",
+    )
+    parser.add_argument("--body-landmarks", default="", help="Optional landmarks JSON (ue_export_metahuman_ref.py bones_cm) when --ref-body has no armature")
+    parser.add_argument(
+        "--roi",
+        default="auto",
+        choices=["auto", "on", "off"],
+        help="Face/hand ROI auto-zoom renders + 3D mirror symmetry + skin lumpiness (auto = on for biped)",
+    )
+    parser.add_argument(
+        "--garment-style",
+        default="fitted",
+        choices=sorted(garment_fit_optics.GARMENT_STYLE_PRESETS.keys()),
+        help="Clearance bound preset: support zones stay strict; ease/drape bounds relax for tunic/robe/cape (default: fitted)",
+    )
     return parser.parse_args(script_args)
 
 
@@ -2027,6 +2114,23 @@ def main() -> int:
     ]
     bone_count = sum(len(a.data.bones) for a in arm_objs)
 
+    # Optional reference body for two-sided garment fit optics (imported AFTER garment objects are captured)
+    body_objs: list[bpy.types.Object] = []
+    body_arm = None
+    ref_body_path: Path | None = None
+    if args.ref_body:
+        ref_body_path = Path(args.ref_body).resolve()
+        if not ref_body_path.is_file():
+            sys.stderr.write(f"ERROR: --ref-body not found: {ref_body_path}\n")
+            return 2
+        before = set(bpy.context.scene.objects)
+        import_asset(ref_body_path)
+        new_objs = [o for o in bpy.context.scene.objects if o not in before]
+        body_objs = [o for o in new_objs if o.type == "MESH"]
+        body_arm = next((o for o in new_objs if o.type == "ARMATURE"), None)
+        for o in new_objs:
+            o.hide_render = True  # keep AOV / reference renders garment-only
+
     bm_raw, max_uvs = build_combined_world_bmesh(mesh_objs)
     v_count = len(bm_raw.verts)
     t_count = len(bm_raw.faces)
@@ -2049,6 +2153,8 @@ def main() -> int:
     diag_m = max(size_vec.length, 1e-4)
 
     resolved_mode = args.mode
+    if resolved_mode == "auto" and body_objs:
+        resolved_mode = "garment"
     if resolved_mode == "auto":
         is_humanoid_proportions = (
             size_vec.z >= 1.25
@@ -2086,6 +2192,7 @@ def main() -> int:
         center_xy_offset_mm=round(center_xy_mm, 2),
         width_to_depth_ratio=round(w_to_d, 4),
         bilateral_x_symmetry_ratio=round(sym_x, 4),
+        bbox_x_symmetry_ratio=round(sym_x, 4),
         slice_loops=slices,
         pbr_slots=pbr_slots,
         baked_ao_mud_correlation=mud_corr,
@@ -2125,6 +2232,46 @@ def main() -> int:
         if ref_sheet:
             report.reference_contact_sheet_path = str(ref_sheet)
 
+    # Two-sided garment fit optics against the reference body (Phase 2 / Milestone 2)
+    if body_objs and len(mesh_objs) > 0 and t_count > 0:
+        lm_json = None
+        if args.body_landmarks:
+            lm_json = json.loads(Path(args.body_landmarks).read_text(encoding="utf-8"))
+        fit = garment_fit_optics.run_garment_fit_optics(
+            garment_objs=mesh_objs,
+            body_objs=body_objs,
+            armature_obj=body_arm,
+            landmarks_json=lm_json,
+            style=args.garment_style,
+            out_dir=out_dir,
+            render_strip=not args.no_render,
+            title=input_path.stem,
+        )
+        report.ref_body_path = str(ref_body_path)
+        report.garment_fit_strip_path = fit.pop("strip_path", "")
+        report.garment_fit = fit
+
+    # Tier-1 character ROI optics (Phase 3 / Milestone 3)
+    run_roi = args.roi == "on" or (args.roi == "auto" and resolved_mode == "biped")
+    if run_roi and len(mesh_objs) > 0 and t_count > 0:
+        cr = character_roi_optics.run_character_roi_optics(
+            mesh_objs=mesh_objs,
+            arm_objs=arm_objs,
+            out_dir=out_dir,
+            front_axis=args.front_axis,
+            render=not args.no_render,
+            samples=max(48, args.samples + 28),
+        )
+        report.face_3d_symmetry_p95_mm = cr.get("face_3d_symmetry_p95_mm")
+        report.body_3d_symmetry_p95_mm = cr.get("body_3d_symmetry_p95_mm")
+        report.face_laplacian_roughness_p90 = cr.get("face_laplacian_roughness_p90")
+        report.face_laplacian_umbrella_p90_mm = cr.get("face_laplacian_umbrella_p90_mm")
+        report.face_depth_mirror_p95_mm = cr.get("face_depth_mirror_p95_mm")
+        report.face_roi_strip_path = cr.pop("face_roi_strip_path", "") or ""
+        report.hand_roi_strip_path = cr.pop("hand_roi_strip_path", "") or ""
+        report.roi_dir = cr.get("roi_dir", "") or ""
+        report.character_roi = cr
+
     evaluate_qa_rules(report)
 
     if not args.no_render and len(mesh_objs) > 0 and t_count > 0:
@@ -2150,6 +2297,12 @@ def main() -> int:
         print(f"=== AOV SHEET: {report.aov_contact_sheet_path} ===")
     if report.reference_contact_sheet_path:
         print(f"=== REF MATCH SHEET: {report.reference_contact_sheet_path} ===")
+    if report.garment_fit_strip_path:
+        print(f"=== GARMENT FIT STRIP: {report.garment_fit_strip_path} ===")
+    if report.face_roi_strip_path:
+        print(f"=== FACE ROI STRIP: {report.face_roi_strip_path} ===")
+    if report.roi_dir:
+        print(f"=== ROI TILES (learned_optics --roi-dir): {report.roi_dir} ===")
 
     if args.strict and report.status == "FAIL":
         return 1
