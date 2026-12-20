@@ -63,6 +63,11 @@ unet/
 *.bin
 *.onnx
 
+# --- Tier-2 Learned Optics sidecar (scripts/setup_learned_optics.ps1) ---
+# Dedicated GPU venv + downloaded model weights (insightface / torch hub / HF / mediapipe)
+.venv-optics/
+.optics_models/
+
 # --- Pipeline runtime dumps ---
 outputs/
 output/

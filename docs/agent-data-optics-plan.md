@@ -319,24 +319,24 @@ Do **not** hard-code arbitrary thresholds on day one:
 Execute in this dependency order on any UE 5.9 + Blender development environment:
 
 ### Milestone 1 — Calibration Corpus First (Ground Truth Before Code)
-- [ ] Collect 5+ known-good and 5+ known-bad meshes/garments (including floating dress and deformed character cases) into `output/optics_calibration/`.
-- [ ] Record human ground-truth labels (`expected_verdict`, `known_defects`) in `output/optics_calibration/manifest.json`.
+- [x] Collected 28 known-good and known-bad garments & characters (11 garment cases including regenerated Dec-16 floating-collar v2 & pre-fix v1 builds + fixed v3 + cross-body unresized + synthetic controls; 17 character cases including 5 clean MetaHuman/Lyra controls + 11 deformed/melted/lumpy/blobby/collapsed/flat-camouflage faces + raw faceless Tripo mannequin) in `output/optics_calibration/` with reproducible generators in `scripts/calibration/`.
+- [x] Recorded ground-truth labels (`expected_verdict`, `known_defects`, `label_source`, `evidence`) in `scripts/calibration/manifest.json` (mirrored to `output/optics_calibration/manifest.json`).
 
 ### Milestone 2 — GameAssetPipeline Tier-1 Garment Fit + Cutaway Lens (Fastest Win)
-- [ ] Implement `--ref-body`, zone-stratified two-sided clearance (`min/p50/p90/p95/max`), open boundary rim clearance, and `qa_garment_fit_optics_strip.png` in `scripts/mesh_qa_inspect.py`.
-- [ ] Emit per-zone upper clearance percentiles in `scripts/prep_metahuman_garment.py`.
-- [ ] **Verify:** Run `python scripts/data_optics.py mesh --mode garment --input <bad_floating_dress.glb> --ref-body <mh_body.fbx> --strict` -> must exit `1` (`FAIL`) with cutaway visibly highlighting the gap; run on conformed dress -> must exit `0` (`PASS`).
+- [x] Implemented `--ref-body`, `--body-landmarks`, `--garment-style`, zone-stratified two-sided clearance (`min/p10/p50/p90/p95/max`), direct 3D open-boundary rim clearance, skirt gravity checks, and `qa_garment_fit_optics_strip.png` (`scripts/garment_fit_optics.py`, `scripts/optics_draw.py`, wired into `scripts/mesh_qa_inspect.py`).
+- [x] Emitted per-zone clearance percentiles, `collar_rim_p95_mm`, and final `qa_garment_fit_optics_strip.png` in `scripts/prep_metahuman_garment.py`, and upgraded `scripts/ue_verify_metahuman_outfit.py` to `PhysicsDirectorAgentSubsystem` (`run_garment_fit_data_optics`, `run_cloth_settle_delta_optics`, hover metrics, `--strict`).
+- [x] **Verify:** `python scripts/data_optics.py mesh --mode garment --input <bad_floating_dress.glb> --ref-body <mh_body.fbx> --garment-style tunic --strict` exits `1` (`FAIL`, collar rim p95 `53.7 mm`, cutaway highlights magenta hover); conformed dress exits `0` (`PASS`, collar rim p95 `4.9 mm`, `0` poke); 11/11 garment corpus accuracy.
 
 ### Milestone 3 — GameAssetPipeline ROI Auto-Zoom + Optional Tier-2 Learned Optics
-- [ ] Add Face/Hand ROI auto-zoom, Glossy Matcap row, 3D mirrored-surface BVH symmetry, and Laplacian lumpiness to `scripts/mesh_qa_inspect.py`.
-- [ ] Set up optional Python env (`insightface`, `onnxruntime` / `onnxruntime-gpu`, `torch`, `timm` / `dinov2`, `lpips`, `mediapipe`, `DSINE`/`Lotus`) with automatic GPU/CPU device selection and implement `scripts/learned_optics.py` + `data_optics.py character` router entry.
-- [ ] Run across `output/optics_calibration/` and lock empirical `PASS / WARN / FAIL` thresholds.
-- [ ] **Verify:** Deformed face assets reliably trigger `FAIL` (`FACE_DETECTION_COLLAPSE` / `FACE_IDENTITY_DRIFT` / `FACE_NORMAL_RELIEF_CAMOUFLAGE`); approved noblewoman/MetaHuman references pass cleanly.
+- [x] Added Face/Hand/Collar ROI auto-zoom (`512x512` tiles + `roi_manifest.json`), Glossy Dark-Studio Matcap row (`qa_face_roi_strip.png`, `qa_hand_roi_strip.png`), true 3D mirrored-surface BVH symmetry, depth-mirror symmetry, and curvature-invariant biharmonic + umbrella skin lumpiness (`scripts/character_roi_optics.py`, wired into `scripts/mesh_qa_inspect.py`).
+- [x] Set up reproducible GPU/CPU Python venv (`scripts/setup_learned_optics.ps1`, `scripts/requirements-learned-optics.txt`, `.venv-optics` with `torch+cu130`, `onnxruntime-gpu` CUDA, `insightface` `buffalo_l`, `timm` DINOv2, `lpips`, `mediapipe` Hands, and `DSINE` normal prior) and implemented `scripts/learned_optics.py` (with `--serve` warm FastAPI worker ~170 ms/request + `qa_learned_face_strip.png`) + `data_optics.py character` router entry.
+- [x] Ran `scripts/calibration/run_calibration.py` across the full 28-case corpus and locked empirically calibrated thresholds in `scripts/optics_thresholds.json` (`mesh_tier1` + `learned_optics.{realistic,stylized}`).
+- [x] **Verify:** 28/28 automated accuracy across the calibration corpus (11/11 garments, 17/17 characters: deformed/melted/lumpy/blobby/collapsed/flat-camouflage/faceless assets reliably `FAIL` via Tier-1 + Tier-2 `FACE_DETECTION_COLLAPSE` / `FACE_IDENTITY_DRIFT` / `FACE_LANDMARK_ASYMMETRY` / `FACE_NORMAL_RELIEF_CAMOUFLAGE`; all 5 clean MetaHuman/Lyra references pass with 0 `FAIL`s).
 
 ### Milestone 4 — Tier-3 Blind Critic & Escalation Rules
-- [ ] Implement `scripts/blind_critic.py` (or stateless subagent protocol) consuming focused `1:1` strips (`qa_learned_face_strip.png`, `qa_garment_fit_optics_strip.png`).
-- [ ] Update `rules/visual-sanity-validation.md`, `rules/data-optics-planning.md`, and `skills/ue-3d-asset-pipeline/SKILL.md` with the Upstream vs. Downstream escalation gate.
-- [ ] **Verify:** Blind critic rejects calibration-set bad assets without seeing any code or prior agent chat history.
+- [x] Implemented `scripts/blind_critic.py` (sanitized neutral packet builder with metadata stripping, burned-in status header cropping, learned-strip verdict badge masking, leak scanner, strict JSON verdict schema `ingest`, optional `--backend fal`, and Upstream-vs-Downstream `route` gate + 44-check `--selftest`).
+- [x] Updated `rules/visual-sanity-validation.md`, `rules/data-optics-planning.md`, `skills/ue-3d-asset-pipeline/SKILL.md`, and `README.md` with the blind-critic requirement and "Stop Polishing Garbage" escalation gate.
+- [x] **Verify:** Zero-history blind critic subagents on 5 opaque neutral packets (`case_01`–`case_05`) rejected floating dress (`FIX_DOWNSTREAM`), independently caught underbust bra-cup form-fit on v3 (`FIX_DOWNSTREAM`), rejected deformed monster face (`REJECT_UPSTREAM_REROLL`, `conf 0.96`) and flat-mask PBR camouflage face (`REJECT_UPSTREAM_REROLL`, `conf 0.98`), and cleared clean facial anatomy on bald Lyra while flagging missing modular hair/lashes (`FIX_DOWNSTREAM`).
 
 ### Milestone 5 — Standalone `AgentDataOptics` UE 5.9 Plugin (`Solarian-Industries/AgentDataOptics`)
 - [x] Scaffold `AgentDataOptics.uplugin` with `AgentDataOpticsCore` (pure C++, zero UHT, `ADO_NS` macro, feature-gated slices) and `AgentDataOpticsEditor` (thin `UAgentDataOpticsSubsystem` + USTRUCTs).

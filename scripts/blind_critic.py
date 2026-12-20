@@ -1,0 +1,1225 @@
+#!/usr/bin/env python3
+"""Tier-3 Blind Adversarial Critic + "Stop Polishing Garbage" escalation gate.
+
+The agent that built or patched an asset is the worst possible judge of it (sunk-cost
+confirmation bias after dozens of fix iterations). This script prepares a *context-isolated*
+review packet for a fresh, zero-history vision critic and routes the combined Tier-1 / Tier-2 /
+Tier-3 evidence into exactly one action:
+
+    SHIP                     -> proceed
+    FIX_DOWNSTREAM           -> fix programmatically in Blender / UE scripts, re-run gates
+    REJECT_UPSTREAM_REROLL   -> HARD STOP on polishing; re-roll 3D generation / swap pipeline
+
+Sub-commands
+------------
+  build  (default)  Build a sanitized packet: brief + ref concept + <= 4 neutral-named strips,
+                    prompt.md, verdict_schema.json. `--backend packet` (free) prints the exact
+                    zero-history subagent instruction; `--backend fal` prepares (and, only with
+                    --yes-paid, sends) a stateless fal.ai vision-LLM request.
+  ingest            Validate a critic reply against the schema (+ anti-"looks fine" semantics)
+                    and write blind_critic_verdict.json.
+  route             Combine mesh / UE / learned-optics reports + verdict -> routing JSON.
+                    Exit 0 SHIP, 1 FIX_DOWNSTREAM, 3 REJECT_UPSTREAM_REROLL,
+                    4 SHIP-candidate but not final (no / unresolved blind-critic verdict), 2 error.
+  --selftest        Router + schema + sanitizer + packet leak-scan self tests (no network).
+
+Examples
+--------
+  python scripts/blind_critic.py --brief "Lovely medieval noblewoman in a fitted crimson wool tunic dress" \
+      --ref-image concept/views/01_front.png --strip qa_learned_face_strip.png \
+      --strip qa_garment_fit_optics_strip.png --out-dir C:/tmp/critic_run
+  python scripts/blind_critic.py ingest --packet C:/tmp/critic_run/blind_critic_packet --verdict reply.json
+  python scripts/blind_critic.py route --mesh-report mesh_qa_report.json \
+      --learned-report learned_optics_report.json --verdict blind_critic_verdict.json
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import sys
+import tempfile
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Iterable
+
+import numpy as np
+from PIL import Image
+
+PIPELINE_ROOT = Path(__file__).resolve().parents[1]
+PACKET_DIRNAME = "blind_critic_packet"
+MAX_PANELS = 4
+MAX_LONG_SIDE_PX = 2048
+PANEL_LETTERS = "ABCD"
+DEFAULT_FAL_ENDPOINT = "openrouter/router/vision"
+DEFAULT_FAL_MODEL = "google/gemini-2.5-pro"
+
+ROUTE_SHIP = "SHIP"
+ROUTE_DOWN = "FIX_DOWNSTREAM"
+ROUTE_UP = "REJECT_UPSTREAM_REROLL"
+ROUTE_EXIT = {ROUTE_SHIP: 0, ROUTE_DOWN: 1, ROUTE_UP: 3}
+EXIT_NOT_FINAL = 4
+
+NEXT_ACTION = {
+    ROUTE_SHIP: "Ship: proceed to the next pipeline stage.",
+    ROUTE_DOWN: (
+        "Fix programmatically in Blender/UE scripts (materials, UV gutters, colliders, garment conform, "
+        "delighting), then re-run Gate 1/2 and a FRESH blind critic on a NEW packet."
+    ),
+    ROUTE_UP: (
+        "HARD STOP on downstream polishing: do not smooth/sculpt/warp the collapsed mesh. Re-roll upstream "
+        "3D generation (switch tripo_mv <-> hunyuan36_mv), improve the Stage-1/2 turnaround views, or swap to "
+        "the MetaHuman head + garment-only pipeline."
+    ),
+}
+
+# ---------------------------------------------------------------------------------------------
+# Neutral panel descriptions (inferred from the ORIGINAL filename, emitted WITHOUT the filename)
+# ---------------------------------------------------------------------------------------------
+PANEL_DESCRIPTIONS: list[tuple[str, str]] = [
+    ("learned_face", "Face close-up comparison, left to right: face crop from the 2D concept (dots mark detected "
+                     "landmarks) | the 3D model's face in a glossy dark matcap that exposes surface lumps | the 3D "
+                     "model's face with full textures."),
+    ("garment_fit", "Garment-on-body fit diagnostics: horizontal cut-through cross-sections (garment outline vs. "
+                    "body outline) and a heat-map of the gap between garment and body (hot = garment far from skin)."),
+    ("face_roi", "Face close-ups of the 3D model from several angles (front, three-quarter, profile), in untextured "
+                 "clay, glossy matcap and textured shading."),
+    ("hand", "Close-ups of the 3D model's hands."),
+    ("mesh_aov", "Full-body 3D model from four angles. Rows top to bottom: untextured clay (pure geometry), "
+                 "false-color shading normals, lit textured render."),
+    ("body_fit", "Garment worn on the target body, seen from several angles including overhead (fit and contact "
+                 "check)."),
+    ("reference_match", "2D concept silhouette overlaid on the 3D silhouette; red = 3D wider than concept, cyan = "
+                        "3D missing volume."),
+    ("ue_gpu", "In-engine renders of the 3D asset from several angles / render buffers."),
+    ("turnaround", "Multi-view 2D concept turnaround (front / side / back)."),
+]
+FALLBACK_DESCRIPTION = "Diagnostic render of the 3D asset."
+GENERATOR_TERMS = ("tripo", "hunyuan", "meshy", "rodin", "pixal", "flux", "comfy", "fal_3d", "qa_raw", "prepped")
+
+
+def describe_panel(original_name: str) -> str:
+    low = original_name.lower()
+    for key, desc in PANEL_DESCRIPTIONS:
+        if key in low:
+            return desc
+    return FALLBACK_DESCRIPTION
+
+
+# ---------------------------------------------------------------------------------------------
+# Verdict schema (JSON Schema 2020-12 subset; validated by the tiny stdlib validator below)
+# ---------------------------------------------------------------------------------------------
+_OBS = {"type": "string", "minLength": 8}
+_LIST_OBS = {"type": "array", "items": {"type": "string", "minLength": 8}}
+
+VERDICT_SCHEMA: dict[str, Any] = {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "title": "BlindCriticVerdict",
+    "description": "Tier-3 blind adversarial critic verdict. Defects first; vague praise is invalid.",
+    "type": "object",
+    "additionalProperties": False,
+    "required": [
+        "what_shouldnt_be_there",
+        "face_appeal_and_anatomy",
+        "garment_contact_and_drape",
+        "reference_fidelity",
+        "player_ship_verdict",
+        "confidence",
+    ],
+    "properties": {
+        "what_shouldnt_be_there": {
+            "type": "array",
+            "description": "Pass-1 naive whole-frame scan, done FIRST. Empty only if truly nothing is off.",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["panel", "region", "defect", "severity"],
+                "properties": {
+                    "panel": {"type": "string", "minLength": 1},
+                    "region": {"type": "string", "minLength": 2},
+                    "defect": {"type": "string", "minLength": 12},
+                    "severity": {"enum": ["minor", "major", "critical"]},
+                },
+            },
+        },
+        "face_appeal_and_anatomy": {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["verdict", "observations"],
+            "properties": {
+                "verdict": {"enum": ["PASS", "REJECT", "N/A"]},
+                "observations": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": ["eyes", "nose", "mouth", "cheeks", "jawline", "skin_lumpiness"],
+                    "properties": {k: _OBS for k in ("eyes", "nose", "mouth", "cheeks", "jawline", "skin_lumpiness")},
+                },
+            },
+        },
+        "garment_contact_and_drape": {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["verdict", "floating_or_hovering_gaps", "clipping", "rigid_lampshade_artifacts", "observations"],
+            "properties": {
+                "verdict": {"enum": ["PASS", "REJECT", "N/A"]},
+                "floating_or_hovering_gaps": _LIST_OBS,
+                "clipping": _LIST_OBS,
+                "rigid_lampshade_artifacts": _LIST_OBS,
+                "observations": {"type": "string", "minLength": 12},
+            },
+        },
+        "reference_fidelity": {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["verdict", "biggest_deviation"],
+            "properties": {
+                "verdict": {"enum": ["PASS", "REJECT"]},
+                "biggest_deviation": {"type": "string", "minLength": 12},
+            },
+        },
+        "player_ship_verdict": {"enum": [ROUTE_SHIP, ROUTE_DOWN, ROUTE_UP]},
+        "confidence": {"type": "number", "minimum": 0, "maximum": 1},
+    },
+}
+
+_TYPE_CHECKS = {
+    "object": lambda v: isinstance(v, dict),
+    "array": lambda v: isinstance(v, list),
+    "string": lambda v: isinstance(v, str),
+    "number": lambda v: isinstance(v, (int, float)) and not isinstance(v, bool),
+    "integer": lambda v: isinstance(v, int) and not isinstance(v, bool),
+    "boolean": lambda v: isinstance(v, bool),
+}
+
+
+def schema_validate(value: Any, schema: dict[str, Any], path: str = "$") -> list[str]:
+    """Minimal JSON-Schema subset validator (type/enum/required/properties/additionalProperties/items/
+    minLength/minimum/maximum). Top-level keys starting with "_" are treated as metadata and ignored."""
+    errs: list[str] = []
+    t = schema.get("type")
+    if t and not _TYPE_CHECKS[t](value):
+        return [f"{path}: expected {t}, got {type(value).__name__}"]
+    if "enum" in schema and value not in schema["enum"]:
+        errs.append(f"{path}: {value!r} not in {schema['enum']}")
+    if isinstance(value, str) and len(value.strip()) < schema.get("minLength", 0):
+        errs.append(f"{path}: string shorter than {schema['minLength']} chars (be specific)")
+    if _TYPE_CHECKS["number"](value):
+        if "minimum" in schema and value < schema["minimum"]:
+            errs.append(f"{path}: {value} < minimum {schema['minimum']}")
+        if "maximum" in schema and value > schema["maximum"]:
+            errs.append(f"{path}: {value} > maximum {schema['maximum']}")
+    if isinstance(value, dict):
+        props = schema.get("properties", {})
+        for req in schema.get("required", []):
+            if req not in value:
+                errs.append(f"{path}: missing required key '{req}'")
+        for k, v in value.items():
+            if path == "$" and k.startswith("_"):
+                continue
+            if k in props:
+                errs.extend(schema_validate(v, props[k], f"{path}.{k}"))
+            elif schema.get("additionalProperties") is False:
+                errs.append(f"{path}: unexpected key '{k}'")
+    if isinstance(value, list) and "items" in schema:
+        for i, item in enumerate(value):
+            errs.extend(schema_validate(item, schema["items"], f"{path}[{i}]"))
+    return errs
+
+
+_VAGUE_RE = re.compile(
+    r"^(it\s+)?(looks?|seems?|appears?)?\s*(fine|good|ok|okay|great|normal|correct|perfect|acceptable|nice|alright)"
+    r"(\s+(to me|overall))?[.!]*$|^(no\s+(issues?|problems?|defects?)|none|nothing|n/?a|all\s+good|lgtm)[.!]*$",
+    re.IGNORECASE,
+)
+
+
+def _iter_strings(obj: Any, path: str = "$") -> Iterable[tuple[str, str]]:
+    if isinstance(obj, str):
+        yield path, obj
+    elif isinstance(obj, dict):
+        for k, v in obj.items():
+            if not (path == "$" and k.startswith("_")):
+                yield from _iter_strings(v, f"{path}.{k}")
+    elif isinstance(obj, list):
+        for i, v in enumerate(obj):
+            yield from _iter_strings(v, f"{path}[{i}]")
+
+
+def validate_verdict(verdict: Any, panel_names: Iterable[str] | None = None) -> tuple[list[str], list[str]]:
+    """Schema + semantic validation. Returns (errors, warnings). Any error => verdict invalid."""
+    errors = schema_validate(verdict, VERDICT_SCHEMA)
+    warnings: list[str] = []
+    if errors or not isinstance(verdict, dict):
+        return errors, warnings
+    enum_paths = {"$.face_appeal_and_anatomy.verdict", "$.garment_contact_and_drape.verdict",
+                  "$.reference_fidelity.verdict", "$.player_ship_verdict"}
+    for p, s in _iter_strings(verdict):
+        if p in enum_paths or p.endswith(".severity"):
+            continue
+        if _VAGUE_RE.match(s.strip()):
+            errors.append(f"{p}: vague '{s}' is invalid - describe the specific thing you saw")
+    face = verdict["face_appeal_and_anatomy"]
+    garm = verdict["garment_contact_and_drape"]
+    ref = verdict["reference_fidelity"]
+    ship = verdict["player_ship_verdict"]
+    scan = verdict["what_shouldnt_be_there"]
+    rejects = [n for n, sec in (("face_appeal_and_anatomy", face), ("garment_contact_and_drape", garm),
+                                ("reference_fidelity", ref)) if sec["verdict"] == "REJECT"]
+    if ship == ROUTE_SHIP and rejects:
+        errors.append(f"player_ship_verdict SHIP contradicts REJECT in {rejects}")
+    serious = [d for d in scan if d["severity"] in ("major", "critical")]
+    if ship == ROUTE_SHIP and serious:
+        errors.append(f"player_ship_verdict SHIP contradicts {len(serious)} major/critical Pass-1 defect(s)")
+    if garm["verdict"] == "REJECT" and not (garm["floating_or_hovering_gaps"] or garm["clipping"]
+                                            or garm["rigid_lampshade_artifacts"]):
+        errors.append("garment_contact_and_drape REJECT must list at least one gap / clipping / lampshade item")
+    if garm["verdict"] == "PASS" and garm["floating_or_hovering_gaps"]:
+        warnings.append("garment PASS while listing floating/hovering gaps - check consistency")
+    if ship == ROUTE_UP and face["verdict"] != "REJECT" and ref["verdict"] != "REJECT":
+        warnings.append("REJECT_UPSTREAM_REROLL without a face/reference REJECT - critic reasoning may be thin")
+    if ship != ROUTE_SHIP and not scan and not rejects:
+        warnings.append(f"{ship} with an empty Pass-1 scan and no section REJECT - unexplained verdict")
+    if panel_names is not None:
+        allowed = {n.lower().removesuffix(".png") for n in panel_names}
+        for i, d in enumerate(scan):
+            if d["panel"].lower().removesuffix(".png") not in allowed:
+                warnings.append(f"what_shouldnt_be_there[{i}].panel '{d['panel']}' is not a packet image {sorted(allowed)}")
+    return errors, warnings
+
+
+def extract_json_object(text: str) -> Any:
+    """Parse a critic reply that may be wrapped in markdown fences or prose."""
+    text = text.strip()
+    fence = re.search(r"```(?:json)?\s*(\{.*\})\s*```", text, re.DOTALL)
+    if fence:
+        text = fence.group(1)
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        start, end = text.find("{"), text.rfind("}")
+        if start < 0 or end <= start:
+            raise
+        return json.loads(text[start:end + 1])
+
+
+# ---------------------------------------------------------------------------------------------
+# Escalation gate
+# ---------------------------------------------------------------------------------------------
+def leading_token(flag: Any) -> str:
+    """'GARMENT_COLLAR_FLOATING_GAP (collar_rim p95 18.3 mm > 12.0 mm)' -> 'GARMENT_COLLAR_FLOATING_GAP'."""
+    if isinstance(flag, dict):
+        flag = next((flag[k] for k in ("flag", "code", "name", "id") if isinstance(flag.get(k), str)), "")
+    s = str(flag).strip()
+    m = re.match(r"[^\s(:\[]+", s)
+    return (m.group(0) if m else s).upper()
+
+
+_UP_HARD = [
+    (re.compile(r"(^|_)FACE_DETECTION_COLLAPSE$"), "face detection collapse (deformed / non-human face)"),
+    (re.compile(r"(^|_)FACE_IDENTITY_DRIFT$"), "face identity drift below calibration floor (different person vs concept)"),
+    (re.compile(r"(^|_)HAND_ANATOMY_COLLAPSE$"), "hand anatomy collapse (fused / missing fingers)"),
+]
+_FACE_CAMO = re.compile(r"(^|_)FACE_NORMAL_RELIEF_CAMOUFLAGE$")
+_FACE_GEOM = re.compile(
+    r"FACE_.*(LAPLACIAN|LUMP|SKIN_ROUGHNESS|ASYMMETRY|SYMMETRY|MELT)|FACE_LANDMARK_ASYMMETRY|FACE_DINO_STRUCTURE_MISMATCH"
+)
+_ANATOMY_SUSPECT = re.compile(r"WEBBED_UPPER_THIGHS|WEBBED_ARMPITS|FUSED_|HAND_.*(WARN|SUSPECT|MITTEN)")
+_DOWNSTREAM = [
+    (re.compile(r"WORLD_?GRID|CHECKERBOARD_FALLBACK|UNCOMPILED"), "material fallback (WorldGrid / uncompiled shader)"),
+    (re.compile(r"UV_SEAM|SEAM_NORMAL|NORMAL_MAP_NOT_NON_COLOR|INSIDE_OUT_NORMALS|FACE_WINDING|BLANK_FLAT_NORMAL"),
+     "normal / UV-seam / winding bug"),
+    (re.compile(r"GUTTER|MIP_BLEED"), "UV mip gutter < 4 px"),
+    (re.compile(r"COLLIDER"), "collider capsule inflation / hover"),
+    (re.compile(r"FLOATING_GAP|HOVER|GARMENT_.*GAP|UPPER_CLEARANCE"), "garment floating / hovering gap (re-conform)"),
+    (re.compile(r"POKE|CLIPP|PENETRAT"), "garment clipping / poke-through"),
+    (re.compile(r"BAKED_SHADOW_MUD|BAKED_AO|_MUD"), "baked shadow mud in albedo (delight)"),
+    (re.compile(r"SOLE_OFF_GROUND|METRIC_SCALE|NOT_FACING|FLOATING_TRASH|NON_MANIFOLD|DEGENERATE"),
+     "transform / topology cleanup"),
+    (re.compile(r"PINHOLE|SEAM_CRACK|SPIKE|NEEDLE|SKINNING_EXPLOSION|FROZEN_GPU|EMPTY_OR_INVISIBLE"),
+     "engine render / skinning bug"),
+    (re.compile(r"ALBEDO|BASECOLOR|ROUGHNESS|TEXEL|LUMEN|TILE"), "PBR texture authoring"),
+]
+
+
+def _classify(token: str) -> tuple[str, str]:
+    for rx, why in _UP_HARD:
+        if rx.search(token):
+            return "upstream_hard", why
+    if _FACE_CAMO.search(token):
+        return "face_camo", "3D face relief disagrees with 2D portrait (texture camouflaging flat/lumpy geometry)"
+    if _FACE_GEOM.search(token):
+        return "face_geom", "face geometry lumpiness / asymmetry"
+    if _ANATOMY_SUSPECT.search(token):
+        return "anatomy_suspect", "fused / webbed anatomy"
+    for rx, why in _DOWNSTREAM:
+        if rx.search(token):
+            return "downstream", why
+    return "downstream", "unclassified FAIL flag (treat as downstream bug: fix programmatically, re-run gates)"
+
+
+def route_failures(
+    tier1_flags: Iterable[Any],
+    tier2_flags: Iterable[Any],
+    critic_verdict: dict[str, Any] | None,
+    tier1_warnings: Iterable[Any] = (),
+    tier2_warnings: Iterable[Any] = (),
+    critic_min_confidence: float = 0.4,
+) -> dict[str, Any]:
+    """Pure routing function. FAIL-level flags drive routing; WARN-level face/anatomy tokens are
+    'upstream suspects' that need a blind critic. Upstream generative collapse ALWAYS dominates."""
+    reasons: list[str] = []
+    up_hard: list[str] = []
+    suspects: list[str] = []
+    downstream: list[str] = []
+
+    fails = list(dict.fromkeys([("tier1", leading_token(f)) for f in tier1_flags] + [("tier2", leading_token(f)) for f in tier2_flags]))
+    warns = list(dict.fromkeys([("tier1", leading_token(f)) for f in tier1_warnings] + [("tier2", leading_token(f)) for f in tier2_warnings]))
+
+    camo_fail = camo_any = False
+    face_geom_any: list[str] = []
+    for level, items in (("FAIL", fails), ("WARN", warns)):
+        for tier, tok in items:
+            if not tok:
+                continue
+            cls, why = _classify(tok)
+            tag = f"{tier} {level} {tok}: {why}"
+            if cls == "upstream_hard":
+                (up_hard if level == "FAIL" else suspects).append(tag)
+            elif cls == "face_camo":
+                camo_any = True
+                camo_fail = camo_fail or level == "FAIL"
+                suspects.append(tag)
+            elif cls == "face_geom":
+                face_geom_any.append(tok)
+                suspects.append(tag)
+            elif cls == "anatomy_suspect":
+                suspects.append(tag)
+            elif level == "FAIL":
+                downstream.append(tag)
+
+    if camo_any and face_geom_any and (camo_fail or any(t for _, t in fails if _FACE_GEOM.search(t))):
+        up_hard.append(f"face_laplacian/asymmetry ({', '.join(sorted(set(face_geom_any)))}) + "
+                       "FACE_NORMAL_RELIEF_CAMOUFLAGE: lumpy geometry hidden under projected albedo")
+
+    critic_summary = None
+    if critic_verdict:
+        ship = critic_verdict.get("player_ship_verdict")
+        conf = float(critic_verdict.get("confidence", 0.0))
+        face_v = (critic_verdict.get("face_appeal_and_anatomy") or {}).get("verdict")
+        garm = critic_verdict.get("garment_contact_and_drape") or {}
+        ref_v = (critic_verdict.get("reference_fidelity") or {}).get("verdict")
+        critic_summary = {"player_ship_verdict": ship, "confidence": conf, "face": face_v,
+                          "garment": garm.get("verdict"), "reference": ref_v}
+        if ship == ROUTE_UP:
+            if conf >= critic_min_confidence:
+                up_hard.append(f"tier3 critic REJECT_UPSTREAM_REROLL (confidence {conf:.2f}; face {face_v}, reference {ref_v})")
+            else:
+                suspects.append(f"tier3 critic REJECT_UPSTREAM_REROLL at low confidence {conf:.2f}")
+        if face_v == "REJECT":
+            if suspects and conf >= critic_min_confidence:
+                up_hard.append("tier3 critic face REJECT corroborated by Tier-1/2 face/anatomy suspects")
+            else:
+                suspects.append("tier3 critic face_appeal_and_anatomy REJECT")
+        if ship == ROUTE_DOWN:
+            downstream.append(f"tier3 critic FIX_DOWNSTREAM (confidence {conf:.2f})")
+        if garm.get("verdict") == "REJECT":
+            items = (garm.get("floating_or_hovering_gaps", []) + garm.get("clipping", [])
+                     + garm.get("rigid_lampshade_artifacts", []))
+            downstream.append("tier3 critic garment REJECT: " + "; ".join(items[:4]))
+        if ref_v == "REJECT" and ship != ROUTE_UP:
+            downstream.append("tier3 critic reference REJECT: "
+                              + str((critic_verdict.get("reference_fidelity") or {}).get("biggest_deviation", "")))
+
+    if up_hard:
+        route = ROUTE_UP
+        reasons = ["UPSTREAM GENERATIVE COLLAPSE (dominates all downstream fixes):"] + up_hard
+        if downstream:
+            reasons.append(f"(ignored {len(downstream)} downstream item(s) - do not polish a collapsed mesh)")
+    elif downstream:
+        route = ROUTE_DOWN
+        reasons = downstream
+    else:
+        route = ROUTE_SHIP
+        reasons = ["no FAIL-level Tier-1/2 flags"] + (["blind critic SHIP"] if critic_verdict else [])
+
+    needs_critic = route != ROUTE_UP and critic_verdict is None
+    unresolved = [s for s in suspects if not s.startswith("tier3")] if critic_verdict is None else []
+    final = route != ROUTE_SHIP or (critic_verdict is not None and critic_verdict.get("player_ship_verdict") == ROUTE_SHIP)
+    if route == ROUTE_SHIP and critic_verdict is None:
+        reasons.append("NOT FINAL: no Tier-3 blind critic verdict - builder agent may not self-certify SHIP")
+    if unresolved:
+        reasons.append(f"{len(unresolved)} unresolved upstream suspect(s) need a blind critic")
+    return {
+        "route": route,
+        "final": bool(final),
+        "reasons": reasons,
+        "upstream_hard": up_hard,
+        "upstream_suspects": suspects,
+        "downstream": downstream,
+        "critic": critic_summary,
+        "needs_blind_critic": bool(needs_critic or unresolved),
+        "next_action": NEXT_ACTION[route],
+    }
+
+
+def collect_report_flags(report: Any) -> tuple[list[str], list[str]]:
+    """Recursively collect FAIL ('flags') and WARN ('warnings'/'warns') entries from any report JSON."""
+    fails: list[str] = []
+    warns: list[str] = []
+
+    def walk(o: Any) -> None:
+        if isinstance(o, dict):
+            for k, v in o.items():
+                kl = k.lower()
+                if kl in ("flags", "fail_flags", "failures") and isinstance(v, list):
+                    for e in v:
+                        sev = str(e.get("severity", "FAIL")).upper() if isinstance(e, dict) else "FAIL"
+                        (warns if sev.startswith("WARN") else fails).append(leading_token(e))
+                elif kl in ("warnings", "warns", "warn_flags") and isinstance(v, list):
+                    warns.extend(leading_token(e) for e in v)
+                else:
+                    walk(v)
+        elif isinstance(o, list):
+            for e in o:
+                walk(e)
+
+    walk(report)
+    return [f for f in fails if f], [w for w in warns if w]
+
+
+# ---------------------------------------------------------------------------------------------
+# Neutral optics digest (flags + key floats; no paths, names, history)
+# ---------------------------------------------------------------------------------------------
+_SLOT_RE = re.compile(r"^SLOT_.+?_((?:NORMAL_MAP_NOT_NON_COLOR|HEAVY_BLACK_TEXELS|ALBEDO_TOO_BRIGHT_FOR_LUMEN|"
+                      r"FLAT_DUMMY_ROUGHNESS|MISSING_ROUGHNESS_TEXTURE|BLANK_FLAT_NORMAL_MAP))$")
+_BANNED_KEY_PARTS = {"path", "paths", "file", "files", "dir", "url", "urls", "name", "names", "version", "date",
+                     "time", "timestamp", "elapsed", "request", "seed", "hash", "id", "uuid", "iter", "iteration",
+                     "attempt", "revision", "slug", "asset", "input", "output", "sheet"}
+_SAFE_KEY = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
+
+
+def sanitize_flag_token(token: str) -> str | None:
+    token = leading_token(token)
+    m = _SLOT_RE.match(token)
+    if m:
+        return f"SLOT_*_{m.group(1)}"
+    if token.startswith("SLOT_"):
+        return "SLOT_*_MATERIAL_ISSUE"
+    if not re.fullmatch(r"[A-Z0-9_]{3,80}", token):
+        return None
+    return token
+
+
+def _safe_key(k: str) -> bool:
+    return bool(_SAFE_KEY.match(k)) and not (set(k.split("_")) & _BANNED_KEY_PARTS)
+
+
+def build_optics_digest(reports: list[Any]) -> dict[str, Any]:
+    fails: set[str] = set()
+    warns: set[str] = set()
+    metrics: dict[str, float] = {}
+    statuses: list[str] = []
+    for rep in reports:
+        f, w = collect_report_flags(rep)
+        fails.update(t for t in (sanitize_flag_token(x) for x in f) if t)
+        warns.update(t for t in (sanitize_flag_token(x) for x in w) if t)
+        if not isinstance(rep, dict):
+            continue
+        st = rep.get("status")
+        if isinstance(st, str) and st.upper() in ("PASS", "WARN", "FAIL"):
+            statuses.append(st.upper())
+        for k, v in rep.items():
+            if not isinstance(k, str) or not _safe_key(k):
+                continue
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                metrics.setdefault(k, round(float(v), 4))
+            elif isinstance(v, dict):
+                for k2, v2 in v.items():
+                    if isinstance(k2, str) and _safe_key(k2) and isinstance(v2, (int, float)) and not isinstance(v2, bool):
+                        metrics.setdefault(f"{k}.{k2}", round(float(v2), 4))
+    worst = "FAIL" if "FAIL" in statuses else ("WARN" if "WARN" in statuses else ("PASS" if statuses else "UNKNOWN"))
+    return {"overall_status": worst, "fail_flags": sorted(fails), "warn_flags": sorted(warns),
+            "metrics": dict(sorted(metrics.items()))}
+
+
+# ---------------------------------------------------------------------------------------------
+# Packet builder
+# ---------------------------------------------------------------------------------------------
+_BRIEF_LEAK_PATTERNS = [
+    (re.compile(r"(?<![A-Za-z])[A-Za-z]:[\\/]|[\\/][\w.-]+[\\/]"), "file path"),
+    (re.compile(r"\.(png|jpe?g|glb|gltf|fbx|obj|json|py|uasset|blend)\b", re.I), "file extension"),
+    (re.compile(r"\bv\d+(\.\d+)*\b|_v\d+\b|\bversion\b|\brev(ision)?\s*\d", re.I), "version marker"),
+    (re.compile(r"\b(19|20)\d{2}[-_/.]\d{1,2}[-_/.]\d{1,2}\b"), "date"),
+    (re.compile(r"\b(attempt|iteration|retry|re-?run|fix(ed)?|patch(ed)?|previous|prior|again|regenerat\w*|"
+                r"tripo|hunyuan|meshy|rodin|pixal3d|blender|unreal)\b", re.I), "fix-history / pipeline hint"),
+]
+
+
+def brief_leaks(brief: str) -> list[str]:
+    return [f"{label}: '{m.group(0)}'" for rx, label in _BRIEF_LEAK_PATTERNS for m in [rx.search(brief)] if m]
+
+
+def detect_status_header_px(arr: np.ndarray, max_frac: float = 0.12) -> int:
+    """Height of a burned-in top status/header band (flat solid colour + sparse text) or 0.
+
+    QA strips often stamp 'GATE 1 MESH QA: FAIL | FLAGS: 2' across the top - a verdict leak that
+    anchors the critic. The band is the run of rows whose dominant colour equals row 0's dominant
+    colour, which must END (colour changes to the next band) within `max_frac` of the height and
+    contain at least one text row.
+    """
+    h = arr.shape[0]
+    cap = max(1, int(h * max_frac))
+
+    def row_mode(y: int) -> tuple[np.ndarray, float]:
+        r = arr[y].reshape(-1, arr.shape[-1])
+        vals, counts = np.unique(r, axis=0, return_counts=True)
+        i = int(counts.argmax())
+        return vals[i], counts[i] / len(r)
+
+    base, cov0 = row_mode(0)
+    if cov0 < 0.75:
+        return 0
+    has_text = False
+    for y in range(1, min(cap + 1, h)):
+        m, cov = row_mode(y)
+        if np.abs(m.astype(int) - base.astype(int)).max() > 4:
+            return y if (has_text and y >= 8) else 0
+        if cov < 0.45:
+            return 0  # not a flat band (photo / render content) -> leave untouched
+        if cov < 0.985:
+            has_text = True
+    return 0
+
+
+def _mask_learned_face_verdict_badge(arr: np.ndarray, src: Path) -> bool:
+    """Mask the bottom-right 'LEARNED OPTICS: PASS/WARN/FAIL' verdict box on 1536x512 learned face strips."""
+    h, w = arr.shape[:2]
+    if "learned_face" not in src.name.lower() or w != 1536 or h != 512:
+        return False
+    # Bottom of panel 3 (x in [1024..1536], y in [448..512]) holds ONLY the automated verdict + flag badge, below the chin
+    arr[448:, 1024:] = arr[440, 1028]
+    return True
+
+
+def sanitize_image(src: Path, dst: Path, crop_header: bool) -> dict[str, Any]:
+    with Image.open(src) as im:
+        im.load()
+        if im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info):
+            rgba = im.convert("RGBA")
+            bg = Image.new("RGBA", rgba.size, (128, 128, 128, 255))
+            im_rgb = Image.alpha_composite(bg, rgba).convert("RGB")
+        else:
+            im_rgb = im.convert("RGB")
+    arr = np.asarray(im_rgb).copy()
+    src_w, src_h = im_rgb.size
+    header = detect_status_header_px(arr) if crop_header else 0
+    if header:
+        arr = arr[header:]
+    badge_masked = _mask_learned_face_verdict_badge(arr, src) if crop_header else False
+    clean = Image.fromarray(np.ascontiguousarray(arr), "RGB")  # brand-new image: zero text/EXIF/ICC metadata
+    scale = 1.0
+    long_side = max(clean.size)
+    if long_side > MAX_LONG_SIDE_PX:
+        scale = MAX_LONG_SIDE_PX / long_side
+        clean = clean.resize((max(1, round(clean.width * scale)), max(1, round(clean.height * scale))),
+                             Image.Resampling.LANCZOS)
+    clean.save(dst, format="PNG", optimize=False)
+    return {"source_size": [src_w, src_h], "header_cropped_px": header, "verdict_badge_masked": badge_masked,
+            "downscale": round(scale, 4), "size": list(clean.size)}
+
+
+def _png_has_text_chunks(path: Path) -> list[str]:
+    data = path.read_bytes()
+    found = []
+    pos = 8
+    while pos + 8 <= len(data):
+        length = int.from_bytes(data[pos:pos + 4], "big")
+        ctype = data[pos + 4:pos + 8].decode("latin-1")
+        if ctype in ("tEXt", "zTXt", "iTXt", "eXIf", "iCCP", "tIME"):
+            found.append(ctype)
+        pos += 12 + length
+    return found
+
+
+def forbidden_terms_for(paths: list[Path], shared_root: Path | None = None) -> set[str]:
+    """Original stems + slug-like parent folders (+ generator names). Folders that are also ancestors of
+    `shared_root` (the chosen out-dir) are excluded - they identify the workspace, not the asset."""
+    shared = {x.lower() for x in shared_root.resolve().parts} if shared_root else set()
+    terms: set[str] = set(GENERATOR_TERMS) | {"qa_"}
+    for p in paths:
+        terms.add(p.stem.lower())
+        for part in p.resolve().parent.parts[-4:]:
+            pl = part.lower()
+            if pl not in shared and re.search(r"[_\d]", pl) and len(pl) >= 4:
+                terms.add(pl)
+    return {t for t in terms if t}
+
+
+def scan_packet_for_leaks(packet: Path, forbidden: set[str]) -> list[str]:
+    leaks: list[str] = []
+    path_rx = re.compile(r"(?<![A-Za-z])[A-Za-z]:[\\/]|\\\\|(?<![\w])/(?:Users|home|Game|tmp)/", re.I)
+    for f in sorted(packet.iterdir()):
+        if f.suffix.lower() == ".png":
+            for chunk in _png_has_text_chunks(f):
+                leaks.append(f"{f.name}: PNG metadata chunk {chunk}")
+            continue
+        text = f.read_text(encoding="utf-8", errors="replace")
+        low = text.lower()
+        for t in sorted(forbidden):
+            if t in low:
+                leaks.append(f"{f.name}: contains forbidden term '{t}'")
+        if path_rx.search(text):
+            leaks.append(f"{f.name}: contains a filesystem path")
+        if re.search(r"\b(19|20)\d{2}-\d{2}-\d{2}", text):
+            leaks.append(f"{f.name}: contains a date")
+    for f in packet.iterdir():
+        if not re.fullmatch(r"(ref_concept|panel_[A-D])\.png|prompt\.md|brief\.txt|verdict_schema\.json|"
+                            r"packet_manifest\.json|optics_digest\.json", f.name):
+            leaks.append(f"unexpected file in packet: {f.name}")
+    return leaks
+
+
+def render_prompt(brief: str, panels: list[dict[str, Any]], include_digest: bool) -> str:
+    panel_lines = "\n".join(f"- `{p['file']}` — {p['description']}" for p in panels)
+    digest_line = (
+        "- `optics_digest.json` — automated numeric measurements. Judge the PIXELS FIRST; consult the numbers only "
+        "afterwards to confirm or question what you saw. Never pass something you can see is broken because a "
+        "number says PASS.\n" if include_digest else ""
+    )
+    skeleton = {
+        "what_shouldnt_be_there": [{"panel": "panel_A", "region": "<view / body region>",
+                                    "defect": "<concrete visual description>", "severity": "minor|major|critical"}],
+        "face_appeal_and_anatomy": {"verdict": "PASS|REJECT|N/A", "observations": {
+            k: "<specific observation>" for k in ("eyes", "nose", "mouth", "cheeks", "jawline", "skin_lumpiness")}},
+        "garment_contact_and_drape": {"verdict": "PASS|REJECT|N/A", "floating_or_hovering_gaps": ["<where + how big>"],
+                                      "clipping": [], "rigid_lampshade_artifacts": [],
+                                      "observations": "<specific observation>"},
+        "reference_fidelity": {"verdict": "PASS|REJECT", "biggest_deviation": "<biggest difference vs ref_concept>"},
+        "player_ship_verdict": "SHIP|FIX_DOWNSTREAM|REJECT_UPSTREAM_REROLL",
+        "confidence": 0.0,
+    }
+    return f"""# Blind Visual Critic — Independent Review
+
+You are a **skeptical first-time viewer**. You have never seen this asset, you were not involved in making it, and
+you know nothing about how it was produced. Your only job is to find what is wrong — not to reassure anyone.
+
+## Inputs (this folder only)
+
+- **Art brief:** "{brief}"
+- `ref_concept.png` — the approved 2D concept the 3D asset must match.
+{panel_lines}
+{digest_line}
+Open and look at every image at full resolution before writing anything. **Do not open, list or search any other
+file or folder, and do not look for context about this asset anywhere else.**
+
+## Procedure (in this order)
+
+1. **Pass 1 — naive whole-frame scan FIRST (`what_shouldnt_be_there`).** Before judging the intended features,
+   scan every panel edge to edge for anything that should not exist:
+   - wrong part counts or proportions (extra/missing/fused fingers, a third chest lump, melted or doubled features);
+   - lumpy, blobby, pinched or asymmetric faces; collapsed eye sockets; wax/gargoyle skin;
+   - garment **floating / hovering** off the body (background or shadow visible between cloth and skin at collar,
+     shoulders, bust, upper back), skin **poking through** cloth, rigid **lampshade / cone** skirts or sleeves that
+     ignore gravity, flat box shelves, tent-poles;
+   - seams, cracks, holes, grey checkerboard or untextured patches, dark baked shadow smears, stray floating bits;
+   - left/right deformation that does not make sense for the pose.
+2. **Defects before praise.** Every observation must name the panel, the view/region, and a concrete visual
+   description (what, where, roughly how big). Answers such as "looks fine", "looks good", "no issues", "OK" or
+   "acceptable" without specifics are **invalid and will be rejected**. Use empty lists when a defect class is
+   truly absent.
+3. If a body part is not visible in any panel, use verdict `N/A` and write "not visible in any panel" — never guess.
+4. Judge as a **player** would: is this face appealing and convincingly human? Does this outfit rest on the body
+   the way real cloth would? Does the 3D asset look like `ref_concept.png`?
+5. Choose `player_ship_verdict`:
+   - `SHIP` — nothing a player would notice. (Not allowed if any section is REJECT or any defect is major/critical.)
+   - `FIX_DOWNSTREAM` — the underlying shape and face are sound; problems are fit / material / texture / technical
+     (floating gaps, clipping, checkerboard, seams, baked shadows, scale) that tooling can repair.
+   - `REJECT_UPSTREAM_REROLL` — the generated shape itself is broken: melted / monstrous / asymmetric face, a
+     different person than the concept, fused or missing fingers or limbs, lumpy anatomy, or a design that does not
+     match the concept. Polishing will not save it.
+6. `confidence` (0..1) reflects how clearly the panels show what you judged.
+
+## Answer format
+
+Reply with **only** one JSON object (no markdown fences, no commentary) that validates against
+`verdict_schema.json`. Key order matters: fill `what_shouldnt_be_there` first. Skeleton:
+
+```json
+{json.dumps(skeleton, indent=2)}
+```
+"""
+
+
+def build_packet(args: argparse.Namespace) -> int:
+    brief = args.brief.strip()
+    ref = Path(args.ref_image)
+    strips = [Path(s) for s in (args.strip or [])]
+    if len(strips) > MAX_PANELS:
+        print(f"ERROR: {len(strips)} strips given; max {MAX_PANELS} focused panels (never a shrunken mega-grid).",
+              file=sys.stderr)
+        return 2
+    missing = [str(p) for p in [ref, *strips] if not p.is_file()]
+    if missing:
+        print(f"ERROR: missing input image(s): {missing}", file=sys.stderr)
+        return 2
+    descs = list(args.panel_desc or [])
+    leaks_brief = brief_leaks(brief)
+    if leaks_brief:
+        msg = f"brief contains context leaks: {leaks_brief}"
+        if args.strict:
+            print(f"ERROR (--strict): {msg}", file=sys.stderr)
+            return 2
+        print(f"WARNING: {msg}", file=sys.stderr)
+
+    out_dir = Path(args.out_dir) if args.out_dir else Path(tempfile.mkdtemp(prefix="critic_"))
+    packet = out_dir / PACKET_DIRNAME
+    if packet.exists():
+        stale = [f for f in packet.iterdir() if not re.fullmatch(
+            r"(ref_concept|panel_[A-D])\.png|prompt\.md|brief\.txt|verdict_schema\.json|packet_manifest\.json|"
+            r"optics_digest\.json", f.name)]
+        if stale:
+            print(f"ERROR: {packet} contains non-packet files {[f.name for f in stale]}; refusing to clear.",
+                  file=sys.stderr)
+            return 2
+        shutil.rmtree(packet)
+    packet.mkdir(parents=True)
+
+    crop = not args.keep_headers
+    provenance: dict[str, Any] = {"created_utc": datetime.now(timezone.utc).isoformat(), "brief": brief,
+                                  "ref_image": str(ref.resolve()), "panels": []}
+    ref_info = sanitize_image(ref, packet / "ref_concept.png", crop_header=False)
+    provenance["ref_info"] = ref_info
+    panels: list[dict[str, Any]] = []
+    hasher = hashlib.sha256((packet / "ref_concept.png").read_bytes())
+    warnings: list[str] = []
+    for i, sp in enumerate(strips):
+        name = f"panel_{PANEL_LETTERS[i]}.png"
+        info = sanitize_image(sp, packet / name, crop_header=crop)
+        desc = descs[i] if i < len(descs) and descs[i].strip() else describe_panel(sp.name)
+        hasher.update((packet / name).read_bytes())
+        if info["downscale"] < 0.5:
+            w = (f"{name}: source {info['source_size']} downscaled x{info['downscale']} - fine detail is starved; "
+                 "crop to a focused ROI strip instead")
+            warnings.append(w)
+        panels.append({"file": name, "description": desc, "size": info["size"]})
+        provenance["panels"].append({"neutral": name, "source": str(sp.resolve()), **info})
+    packet_id = hasher.hexdigest()[:12]
+
+    include_digest = bool(args.include_optics_digest and args.optics_summary)
+    if args.optics_summary and not args.include_optics_digest:
+        print("NOTE: --optics-summary given but --include-optics-digest is OFF (default) - critic judges pixels only.")
+    if include_digest:
+        reports = [json.loads(Path(p).read_text(encoding="utf-8")) for p in args.optics_summary]
+        (packet / "optics_digest.json").write_text(json.dumps(build_optics_digest(reports), indent=2), encoding="utf-8")
+        provenance["optics_summaries"] = [str(Path(p).resolve()) for p in args.optics_summary]
+
+    (packet / "brief.txt").write_text(brief + "\n", encoding="utf-8")
+    (packet / "verdict_schema.json").write_text(json.dumps(VERDICT_SCHEMA, indent=2), encoding="utf-8")
+    (packet / "prompt.md").write_text(render_prompt(brief, panels, include_digest), encoding="utf-8")
+    manifest = {"packet_id": packet_id, "images": ["ref_concept.png"] + [p["file"] for p in panels],
+                "panels": panels, "optics_digest": include_digest}
+    (packet / "packet_manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    provenance["packet_id"] = packet_id
+    provenance["warnings"] = warnings
+    (out_dir / "blind_critic_provenance.json").write_text(json.dumps(provenance, indent=2), encoding="utf-8")
+
+    forbidden = forbidden_terms_for([ref, *strips] + [Path(p) for p in (args.optics_summary or [])], out_dir)
+    leaks = scan_packet_for_leaks(packet, forbidden)
+    if leaks:
+        print("ERROR: context leak(s) detected in packet:\n  " + "\n  ".join(leaks), file=sys.stderr)
+        return 2
+    path_leaks = sorted(t for t in forbidden if t in str(packet.resolve()).lower())
+    if path_leaks:
+        msg = f"packet directory path itself reveals {path_leaks}; use a neutral --out-dir"
+        if args.strict:
+            print(f"ERROR (--strict): {msg}", file=sys.stderr)
+            return 2
+        warnings.append(msg)
+    for w in warnings:
+        print(f"WARNING: {w}", file=sys.stderr)
+        if args.strict and "starved" in w:
+            return 2
+    for p in panels:
+        cropped = next(x["header_cropped_px"] for x in provenance["panels"] if x["neutral"] == p["file"])
+        if cropped:
+            print(f"NOTE: {p['file']}: cropped {cropped}px burned-in status header (verdict leak).")
+    print(f"Packet {packet_id} -> {packet.resolve()}  (provenance: {(out_dir / 'blind_critic_provenance.json').resolve()})")
+    print("Leak scan: clean (no filenames, paths, dates, versions or PNG metadata).")
+
+    if args.backend == "fal":
+        return run_fal_backend(args, packet, manifest, out_dir)
+    print_subagent_instruction(packet, manifest, out_dir)
+    return 0
+
+
+def subagent_prompt(packet: Path, manifest: dict[str, Any]) -> str:
+    files = [packet / "prompt.md", packet / "verdict_schema.json"] + [packet / n for n in manifest["images"]]
+    if manifest.get("optics_digest"):
+        files.append(packet / "optics_digest.json")
+    listing = "\n".join(f"  {f.resolve()}" for f in files)
+    return ("You are a blind visual critic with no prior context. Read ONLY these files - do not open, list or "
+            f"search anything else:\n{listing}\nFollow prompt.md exactly. Reply with ONLY the JSON verdict object.")
+
+
+def print_subagent_instruction(packet: Path, manifest: dict[str, Any], out_dir: Path) -> None:
+    reply = (out_dir / "critic_reply.json").resolve()
+    print("\n=== Tier-3 Blind Critic: spawn a FRESH zero-history subagent (never the builder agent) ===")
+    print('invoke_subagent(TypeName="research", Role="Blind Visual Critic", Prompt=<below>)  '
+          "# no conversation history, no code, no fix narrative")
+    print("--- PROMPT ---")
+    print(subagent_prompt(packet, manifest))
+    print("--- END PROMPT ---")
+    print(f"Save the reply to {reply} then run:")
+    print(f'  python scripts/blind_critic.py ingest --packet "{packet.resolve()}" --verdict "{reply}"')
+
+
+# ---------------------------------------------------------------------------------------------
+# fal.ai stateless backend (optional, paid; dry-run by default)
+# ---------------------------------------------------------------------------------------------
+def _load_env() -> None:
+    try:
+        from dotenv import load_dotenv
+    except ImportError:
+        return
+    for cand in (Path.cwd() / ".env", Path.cwd() / ".env.local", PIPELINE_ROOT / ".env"):
+        if cand.is_file():
+            load_dotenv(cand, override=False)
+
+
+def build_fal_request(packet: Path, manifest: dict[str, Any], model: str, image_urls: list[str]) -> dict[str, Any]:
+    prompt = (packet / "prompt.md").read_text(encoding="utf-8")
+    prompt += ("\n\nImages are attached in this order: " + ", ".join(manifest["images"]) + ".\n")
+    if manifest.get("optics_digest"):
+        prompt += "\n`optics_digest.json` contents:\n" + (packet / "optics_digest.json").read_text(encoding="utf-8")
+    prompt += "\n`verdict_schema.json`:\n" + (packet / "verdict_schema.json").read_text(encoding="utf-8")
+    return {
+        "model": model,
+        "system_prompt": ("You are an independent, skeptical visual critic with no prior context. List defects before "
+                          "praise. Output only one JSON object matching the given schema."),
+        "prompt": prompt,
+        "image_urls": image_urls,
+    }
+
+
+def run_fal_backend(args: argparse.Namespace, packet: Path, manifest: dict[str, Any], out_dir: Path) -> int:
+    _load_env()
+    has_key = bool(os.getenv("FAL_KEY"))
+    images = [packet / n for n in manifest["images"]]
+    live = bool(args.yes_paid) and not args.dry_run
+    placeholder = [f"<fal-upload:{p.name}>" for p in images]
+    req = build_fal_request(packet, manifest, args.fal_model, placeholder)
+    shown = dict(req, prompt=req["prompt"][:400] + f"... [{len(req['prompt'])} chars]")
+    print(f"\n=== fal.ai stateless critic request ({args.fal_endpoint}) ===")
+    print(f"FAL_KEY: {'Present' if has_key else 'Absent'} | model: {args.fal_model} | images: {len(images)} "
+          "| cost: billed per token via fal/OpenRouter (typically cents)")
+    print(json.dumps(shown, indent=2))
+    if not live:
+        print("DRY RUN: zero network calls made. Re-run with --backend fal --yes-paid (and without --dry-run) to send.")
+        return 0
+    if not has_key:
+        print("ERROR: FAL_KEY is Absent.", file=sys.stderr)
+        return 2
+    import fal_client  # imported lazily so packet mode never needs it
+
+    urls = [fal_client.upload_file(str(p)) for p in images]  # neutral filenames only
+    req = build_fal_request(packet, manifest, args.fal_model, urls)
+    result = fal_client.subscribe(args.fal_endpoint, arguments=req)
+    (out_dir / "fal_critic_raw.json").write_text(json.dumps(result, indent=2, default=str), encoding="utf-8")
+    text = result.get("output") if isinstance(result, dict) else None
+    if not isinstance(text, str):
+        text = json.dumps(result)
+    reply = out_dir / "critic_reply.json"
+    reply.write_text(text, encoding="utf-8")
+    return ingest_verdict(packet, reply, None)
+
+
+# ---------------------------------------------------------------------------------------------
+# ingest / route CLIs
+# ---------------------------------------------------------------------------------------------
+def ingest_verdict(packet: Path, verdict_path: Path | str, out: Path | None) -> int:
+    raw = sys.stdin.read() if str(verdict_path) == "-" else Path(verdict_path).read_text(encoding="utf-8")
+    try:
+        verdict = extract_json_object(raw)
+    except json.JSONDecodeError as e:
+        print(f"INVALID: reply is not JSON ({e})", file=sys.stderr)
+        return 2
+    manifest_path = packet / "packet_manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8")) if manifest_path.is_file() else {}
+    errors, warnings = validate_verdict(verdict, manifest.get("images"))
+    for w in warnings:
+        print(f"WARNING: {w}", file=sys.stderr)
+    if errors:
+        print("INVALID verdict (re-ask a FRESH critic; do not edit the verdict yourself):\n  " + "\n  ".join(errors),
+              file=sys.stderr)
+        return 2
+    verdict = {k: v for k, v in verdict.items() if not k.startswith("_")}
+    verdict["_packet_id"] = manifest.get("packet_id")
+    verdict["_validation_warnings"] = warnings
+    out = out or packet.parent / "blind_critic_verdict.json"
+    out.write_text(json.dumps(verdict, indent=2), encoding="utf-8")
+    print(f"VALID verdict -> {out.resolve()}  player_ship_verdict={verdict['player_ship_verdict']} "
+          f"confidence={verdict['confidence']}")
+    return 0
+
+
+def route_cli(args: argparse.Namespace) -> int:
+    t1f: list[str] = []
+    t1w: list[str] = []
+    t2f: list[str] = []
+    t2w: list[str] = []
+    for p in (args.mesh_report or []) + (args.ue_report or []):
+        f, w = collect_report_flags(json.loads(Path(p).read_text(encoding="utf-8")))
+        t1f += f
+        t1w += w
+    for p in args.learned_report or []:
+        f, w = collect_report_flags(json.loads(Path(p).read_text(encoding="utf-8")))
+        t2f += f
+        t2w += w
+    verdict = None
+    if args.verdict:
+        verdict = extract_json_object(Path(args.verdict).read_text(encoding="utf-8"))
+        errors, _ = validate_verdict(verdict)
+        if errors:
+            print("ERROR: verdict failed validation:\n  " + "\n  ".join(errors), file=sys.stderr)
+            return 2
+    decision = route_failures(t1f, t2f, verdict, t1w, t2w, critic_min_confidence=args.critic_min_confidence)
+    print(json.dumps(decision, indent=2))
+    if args.out:
+        Path(args.out).write_text(json.dumps(decision, indent=2), encoding="utf-8")
+    if decision["route"] == ROUTE_SHIP and not decision["final"]:
+        return EXIT_NOT_FINAL
+    return ROUTE_EXIT[decision["route"]]
+
+
+# ---------------------------------------------------------------------------------------------
+# Self test
+# ---------------------------------------------------------------------------------------------
+def _sample_verdict(**over: Any) -> dict[str, Any]:
+    v = {
+        "what_shouldnt_be_there": [{"panel": "panel_A", "region": "collar, oblique view",
+                                    "defect": "dark sliver of background visible between neckline and skin",
+                                    "severity": "major"}],
+        "face_appeal_and_anatomy": {"verdict": "PASS", "observations": {
+            "eyes": "both irises centred, lids symmetric, sockets have depth",
+            "nose": "straight bridge, nostrils evenly sized",
+            "mouth": "lips closed and level, corners symmetric",
+            "cheeks": "smooth rounded cheekbones without dents",
+            "jawline": "clean tapered jaw, chin centred",
+            "skin_lumpiness": "glossy matcap shows smooth even highlights on forehead"}},
+        "garment_contact_and_drape": {"verdict": "REJECT",
+                                      "floating_or_hovering_gaps": ["collar stands ~1.5 cm off the neck in oblique view"],
+                                      "clipping": [], "rigid_lampshade_artifacts": [],
+                                      "observations": "skirt falls naturally but neckline hovers off the body"},
+        "reference_fidelity": {"verdict": "PASS", "biggest_deviation": "embroidered hem band is narrower than concept"},
+        "player_ship_verdict": ROUTE_DOWN,
+        "confidence": 0.8,
+    }
+    v.update(over)
+    return v
+
+
+def selftest() -> int:
+    failures: list[str] = []
+
+    def check(name: str, cond: bool, detail: Any = "") -> None:
+        print(f"  [{'PASS' if cond else 'FAIL'}] {name}" + (f"  -> {detail}" if not cond else ""))
+        if not cond:
+            failures.append(name)
+
+    print("Router cases:")
+    ship_v = _sample_verdict(what_shouldnt_be_there=[], player_ship_verdict=ROUTE_SHIP,
+                             garment_contact_and_drape={"verdict": "PASS", "floating_or_hovering_gaps": [],
+                                                        "clipping": [], "rigid_lampshade_artifacts": [],
+                                                        "observations": "neckline and shoulders rest on the skin"})
+    up_v = _sample_verdict(player_ship_verdict=ROUTE_UP, confidence=0.85,
+                           face_appeal_and_anatomy={"verdict": "REJECT", "observations": {
+                               "eyes": "left eye socket collapsed, iris smeared", "nose": "nose bridge melted sideways",
+                               "mouth": "upper lip fused into philtrum", "cheeks": "right cheek bulges like a tumour",
+                               "jawline": "jaw asymmetric, chin offset left", "skin_lumpiness": "matcap shows blobby lumps"}})
+    cases = [
+        ("clean + critic SHIP -> SHIP final", [], [], ship_v, (), (), ROUTE_SHIP, True),
+        ("clean, no critic -> SHIP not final", [], [], None, (), (), ROUTE_SHIP, False),
+        ("WorldGrid -> FIX_DOWNSTREAM", ["WORLD_GRID_FALLBACK_MATERIAL (M_Dress)"], [], None, (), (), ROUTE_DOWN, True),
+        ("view-prefixed WorldGrid -> FIX_DOWNSTREAM", ["FRONT_X0_UNCOMPILED_OR_WORLDGRID_FALLBACK_G_BUFFER (x)"], [],
+         None, (), (), ROUTE_DOWN, True),
+        ("collar gap -> FIX_DOWNSTREAM", ["GARMENT_COLLAR_FLOATING_GAP (collar_rim p95 18.3 mm > 12.0 mm)"], [], None,
+         (), (), ROUTE_DOWN, True),
+        ("mip gutter + mud -> FIX_DOWNSTREAM", ["TIGHT_UV_ISLAND_GUTTER_MIP_BLEED_RISK (2.1 px)",
+                                                "BAKED_SHADOW_MUD_IN_BASECOLOR (0.51)"], [], None, (), (), ROUTE_DOWN, True),
+        ("collider hover -> FIX_DOWNSTREAM", ["COLLIDER_CAPSULE_INFLATION_HOVER (9 mm)"], [], None, (), (), ROUTE_DOWN, True),
+        ("face detection collapse -> UPSTREAM", [], ["FACE_DETECTION_COLLAPSE (det 0.31 < 0.70)"], None, (), (),
+         ROUTE_UP, True),
+        ("upstream dominates downstream", ["GARMENT_COLLAR_FLOATING_GAP (x)", "WORLD_GRID_FALLBACK_MATERIAL (y)"],
+         ["FACE_IDENTITY_DRIFT (cos 0.12)"], None, (), (), ROUTE_UP, True),
+        ("hand collapse -> UPSTREAM", [], ["HAND_ANATOMY_COLLAPSE (3 fingers)"], None, (), (), ROUTE_UP, True),
+        ("laplacian + camouflage -> UPSTREAM", ["FACE_LAPLACIAN_LUMPINESS (p90 0.031)"],
+         ["FACE_NORMAL_RELIEF_CAMOUFLAGE (p90 41 deg)"], None, (), (), ROUTE_UP, True),
+        ("camouflage alone -> not final, needs critic", [], [], None, (), ["FACE_NORMAL_RELIEF_CAMOUFLAGE (WARN)"],
+         ROUTE_SHIP, False),
+        ("identity drift WARN only -> suspect", [], [], None, (), ["FACE_IDENTITY_DRIFT (cos 0.41)"], ROUTE_SHIP, False),
+        ("critic REJECT_UPSTREAM_REROLL -> UPSTREAM", [], [], up_v, (), (), ROUTE_UP, True),
+        ("critic FIX_DOWNSTREAM -> FIX_DOWNSTREAM", [], [], _sample_verdict(), (), (), ROUTE_DOWN, True),
+        ("tier1 FAIL beats critic SHIP", ["SOLE_OFF_GROUND_Z (-489.6 mm)"], [], ship_v, (), (), ROUTE_DOWN, True),
+        ("critic reroll at low confidence -> suspect only (garment REJECT -> downstream)", [], [], dict(
+            up_v, confidence=0.2, face_appeal_and_anatomy=ship_v["face_appeal_and_anatomy"]), (), (), ROUTE_DOWN, True),
+        ("critic face REJECT + tier2 WARN -> UPSTREAM", [], [], dict(_sample_verdict(), face_appeal_and_anatomy=
+         up_v["face_appeal_and_anatomy"]), (), ["FACE_LANDMARK_ASYMMETRY (roll 9 deg)"], ROUTE_UP, True),
+    ]
+    for name, t1, t2, v, w1, w2, want, want_final in cases:
+        d = route_failures(t1, t2, v, w1, w2)
+        final_ok = d["final"] == want_final or want != ROUTE_SHIP
+        check(name, d["route"] == want and final_ok, d)
+    check("leading token parse", leading_token("GARMENT_COLLAR_FLOATING_GAP (collar_rim p95 18.3 mm)")
+          == "GARMENT_COLLAR_FLOATING_GAP")
+    check("dict flag parse", leading_token({"flag": "face_detection_collapse", "severity": "FAIL"})
+          == "FACE_DETECTION_COLLAPSE")
+    f, w = collect_report_flags({"status": "FAIL", "flags": ["A_B (1)"], "warnings": ["C_D"],
+                                 "face": {"flags": [{"code": "FACE_IDENTITY_DRIFT", "severity": "WARN"}]}})
+    check("recursive report flag collection", f == ["A_B"] and sorted(w) == ["C_D", "FACE_IDENTITY_DRIFT"], (f, w))
+
+    print("Schema / semantic validation:")
+    for name, v, want_valid in [
+        ("valid FIX_DOWNSTREAM sample", _sample_verdict(), True),
+        ("valid SHIP sample", ship_v, True),
+        ("valid REJECT_UPSTREAM_REROLL sample", up_v, True),
+        ("vague 'looks fine' rejected", dict(_sample_verdict(), reference_fidelity={"verdict": "PASS",
+                                                                                  "biggest_deviation": "Looks fine."}),
+         False),
+        ("SHIP with REJECT section rejected", _sample_verdict(player_ship_verdict=ROUTE_SHIP), False),
+        ("confidence 1.5 rejected", _sample_verdict(confidence=1.5), False),
+        ("missing key rejected", {k: v for k, v in _sample_verdict().items() if k != "reference_fidelity"}, False),
+        ("extra key rejected", dict(_sample_verdict(), praise="beautiful"), False),
+        ("bad enum rejected", _sample_verdict(player_ship_verdict="MAYBE"), False),
+        ("garment REJECT w/o items rejected", dict(_sample_verdict(), garment_contact_and_drape={
+            "verdict": "REJECT", "floating_or_hovering_gaps": [], "clipping": [], "rigid_lampshade_artifacts": [],
+            "observations": "something about the dress feels off"}), False),
+    ]:
+        errs, _ = validate_verdict(v, ["ref_concept.png", "panel_A.png"])
+        check(name, (not errs) == want_valid, errs)
+    check("fenced reply extraction", extract_json_object("Sure!\n```json\n{\"a\": 1}\n```") == {"a": 1})
+    check("schema itself validates sample via file round-trip",
+          not schema_validate(json.loads(json.dumps(_sample_verdict())), json.loads(json.dumps(VERDICT_SCHEMA))))
+
+    print("Sanitizers:")
+    dg = build_optics_digest([{"status": "FAIL", "input_path": "C:/x/medieval_v3.glb", "triangle_count": 12,
+                               "asset_name": "SK_Hero", "aov_contact_sheet_path": "C:/a.png",
+                               "face": {"det_score": 0.31, "file": "x"},
+                               "flags": ["SLOT_M_Dress_v2_NORMAL_MAP_NOT_NON_COLOR (sRGB)", "SOLE_OFF_GROUND_Z (1 mm)"],
+                               "warnings": ["REF_FRONT_X0_COLOR_CHROMA_DRIFT (22)"]}])
+    blob = json.dumps(dg)
+    check("digest drops paths/names", "C:/" not in blob and "SK_Hero" not in blob and "M_Dress" not in blob, blob)
+    check("digest keeps flags + floats", "SLOT_*_NORMAL_MAP_NOT_NON_COLOR" in dg["fail_flags"]
+          and dg["metrics"].get("face.det_score") == 0.31 and dg["metrics"].get("triangle_count") == 12.0, dg)
+    check("brief leak detection", bool(brief_leaks("Noblewoman v3 after tripo fix, see C:/out/a.png"))
+          and not brief_leaks("Lovely medieval noblewoman in a fitted crimson wool tunic dress"))
+
+    print("Packet build + leak scan (synthetic):")
+    with tempfile.TemporaryDirectory() as td:
+        td_p = Path(td)
+        src = td_p / "secret_slug_v7" / "qa_raw_tripo"
+        src.mkdir(parents=True)
+        ref_img = Image.new("RGB", (400, 600), (200, 190, 180))
+        ref_img.save(src / "01_front.png")
+        strip = np.full((900, 3000, 4), (51, 51, 51, 255), np.uint8)
+        strip[:60] = (18, 18, 18, 255)
+        strip[20:40, 10:300] = (255, 60, 60, 255)  # fake 'GATE 1 MESH QA: FAIL' text
+        strip[60:90] = (28, 28, 28, 255)
+        from PIL import PngImagePlugin
+        meta = PngImagePlugin.PngInfo()
+        meta.add_text("Comment", "secret_slug_v7 attempt 12")
+        Image.fromarray(strip, "RGBA").save(src / "qa_mesh_aov_strip.png", pnginfo=meta)
+        ns = argparse.Namespace(brief="Lovely medieval noblewoman in a fitted crimson wool tunic dress",
+                                ref_image=str(src / "01_front.png"), strip=[str(src / "qa_mesh_aov_strip.png")],
+                                panel_desc=None, optics_summary=None, include_optics_digest=False,
+                                out_dir=str(td_p / "neutral"), backend="packet", dry_run=True, strict=True,
+                                keep_headers=False, fal_model=DEFAULT_FAL_MODEL, fal_endpoint=DEFAULT_FAL_ENDPOINT,
+                                yes_paid=False)
+        import contextlib
+        import io
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc = build_packet(ns)
+        pk = td_p / "neutral" / PACKET_DIRNAME
+        check("packet builds (strict)", rc == 0, rc)
+        names = sorted(f.name for f in pk.iterdir()) if pk.exists() else []
+        check("packet layout", names == ["brief.txt", "packet_manifest.json", "panel_A.png", "prompt.md",
+                                         "ref_concept.png", "verdict_schema.json"], names)
+        if pk.exists():
+            with Image.open(pk / "panel_A.png") as im:
+                check("panel downscaled to <= 2048 and header cropped", max(im.size) == 2048 and im.size[1] < 900 * 2048
+                      / 3000, im.size)
+                check("panel metadata stripped", not im.info.get("Comment") and not _png_has_text_chunks(pk / "panel_A.png"))
+            check("leak scan clean", not scan_packet_for_leaks(pk, forbidden_terms_for([src / "01_front.png",
+                                                                                         src / "qa_mesh_aov_strip.png"])))
+            (pk / "prompt.md").write_text("see secret_slug_v7/qa_mesh_aov_strip.png", encoding="utf-8")
+            check("leak scan catches planted leak", bool(scan_packet_for_leaks(pk, forbidden_terms_for(
+                [src / "qa_mesh_aov_strip.png"]))))
+        ns5 = argparse.Namespace(**dict(vars(ns), strip=[str(src / "qa_mesh_aov_strip.png")] * 5))
+        with contextlib.redirect_stderr(io.StringIO()):
+            check("> 4 panels refused", build_packet(ns5) == 2)
+
+    print(f"\nSELFTEST {'PASSED' if not failures else 'FAILED'}: {len(failures)} failure(s)")
+    return 0 if not failures else 1
+
+
+# ---------------------------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------------------------
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description="Build a context-isolated Tier-3 blind critic packet.",
+                                epilog="Sub-commands: `ingest`, `route` (see module docstring).")
+    p.add_argument("--selftest", action="store_true", help="Run router/schema/sanitizer self tests and exit.")
+    p.add_argument("--brief", help="Plain-language art brief (no filenames, versions or fix history).")
+    p.add_argument("--ref-image", help="Locked Stage-1 2D concept image.")
+    p.add_argument("--strip", action="append", help=f"Focused diagnostic strip PNG (repeatable, max {MAX_PANELS}).")
+    p.add_argument("--panel-desc", action="append",
+                   help="Optional neutral description per --strip (same order); default inferred from file type.")
+    p.add_argument("--optics-summary", action="append", help="Tier-1/Tier-2 report JSON (repeatable).")
+    p.add_argument("--include-optics-digest", action="store_true",
+                   help="Include a neutral numeric digest of --optics-summary (default OFF: judge pixels first).")
+    p.add_argument("--out-dir", help="Output dir (default: neutral temp dir). Packet goes in <out-dir>/blind_critic_packet.")
+    p.add_argument("--backend", choices=["packet", "fal"], default="packet")
+    p.add_argument("--dry-run", action="store_true", help="fal backend: print the request without sending.")
+    p.add_argument("--yes-paid", action="store_true", help="fal backend: actually send the paid request.")
+    p.add_argument("--fal-endpoint", default=DEFAULT_FAL_ENDPOINT)
+    p.add_argument("--fal-model", default=DEFAULT_FAL_MODEL)
+    p.add_argument("--keep-headers", action="store_true", help="Do not crop burned-in top status headers.")
+    p.add_argument("--strict", action="store_true",
+                   help="Fail on brief leaks, leaking packet path, or detail-starved (> 2x downscaled) panels.")
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and argv[0] == "ingest":
+        ip = argparse.ArgumentParser(prog="blind_critic.py ingest")
+        ip.add_argument("--packet", required=True)
+        ip.add_argument("--verdict", required=True, help="Critic reply file (JSON, fences tolerated) or '-' for stdin.")
+        ip.add_argument("--out", help="Default: <packet>/../blind_critic_verdict.json")
+        a = ip.parse_args(argv[1:])
+        return ingest_verdict(Path(a.packet), a.verdict, Path(a.out) if a.out else None)
+    if argv and argv[0] == "route":
+        rp = argparse.ArgumentParser(prog="blind_critic.py route")
+        rp.add_argument("--mesh-report", action="append", help="Tier-1 mesh_qa_report.json (repeatable).")
+        rp.add_argument("--ue-report", action="append", help="Tier-1 ue_gpu_qa_report.json (repeatable).")
+        rp.add_argument("--learned-report", action="append", help="Tier-2 learned_optics_report.json (repeatable).")
+        rp.add_argument("--verdict", help="blind_critic_verdict.json")
+        rp.add_argument("--critic-min-confidence", type=float, default=0.4)
+        rp.add_argument("--out", help="Also write the routing decision JSON here.")
+        return route_cli(rp.parse_args(argv[1:]))
+    if argv and argv[0] == "build":
+        argv = argv[1:]
+    args = build_parser().parse_args(argv)
+    if args.selftest:
+        return selftest()
+    if not args.brief or not args.ref_image:
+        print("ERROR: --brief and --ref-image are required (or use --selftest / ingest / route).", file=sys.stderr)
+        return 2
+    return build_packet(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

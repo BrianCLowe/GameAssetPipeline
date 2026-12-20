@@ -96,9 +96,31 @@ End-to-end automated pipeline for turning pose-locked AI-generated garments (Tri
    - **Mandatory Gate 1 Garment Data Optics:** Pass both `python scripts\data_optics.py texture --dir <prepped> --mesh <preview.glb> --strict` and `python scripts\data_optics.py mesh --input <preview.glb> --mode garment --ref-front ... --ref-side ... --ref-back ... --strict` (`0` flags) before UE 5.9 import.
 3. **UE 5.9 Option B Packaging & Matte Fabric Grazing-Fresnel Rule (`scripts/ue_package_metahuman_outfit.py`):**
    - Run with **`-AllowCommandletRendering`**, import `SKM_<Slug>` & `SKM_<Slug>_Sim` (`Nanite = False`), enable `MATUSAGE_SKELETAL_MESH` & `MATUSAGE_CLOTHING` via `MaterialEditingLibrary.set_base_material_usage`, wire classic pins when `r.Substrate == 0` or `UMaterialExpressionSubstrateShadingModels` (`""` output -> `MP_FRONT_MATERIAL`) when `r.Substrate != 0`, and **keep `Specular <= 0.025` on matte woven wool/linen/cotton** (`F0 = 0.002 < 0.02`, `EnvBRDF F90 <= 0.10` — higher `Specular >= 0.20` causes blinding silver-white `85°–90°` overhead grazing Fresnel glare under Lumen Hardware Ray-Traced reflections). Builds `CA_<Slug>` (`/ChaosClothAsset/DF_SkeletalMeshClothTemplate`), resizable `OA_<Slug>` (`/ChaosOutfitAsset/MakeResizableOutfitTemplate`), `WI_<Slug>` (`UMetaHumanWardrobeItem` + `MetaHumanOutfitPipeline`), and runs `unreal.VerifyMetaHumanOutfitClothing`.
-4. **Multi-Build 6-Angle Resize & PhysicsPainter Gate 2 (`scripts/ue_verify_metahuman_outfit.py`):**
+4. **Multi-Build 6-Angle Resize & PhysicsDirector Gate 2 (`scripts/ue_verify_metahuman_outfit.py`):**
    - **CRITICAL UE 5.9 `ResizeOutfitTemplate` Rule:** `TargetBody` **must** match the topological scope of `SizedOutfitSource.SourceBodyParts` (Combined Body+Head `CombinedSkelMesh`). Passing a Body-only `USkeletalMesh` (`~140 cm`) against a Combined Body+Head `OutfitAsset` (`168.8 cm`) scrambles RBF correspondence points into exploding spikes.
-   - Run `python scripts\data_optics.py ue_gpu --strict`, verify `/ChaosOutfitAsset/ResizeOutfitTemplate` across distinct MetaHuman builds (e.g., slender + larger-build female), run PhysicsPainter `auto_segment_garment_cloth("Dress")` + `auto_generate_cloth_and_groom_collider` + `run_actor_multi_component_data_optics`, and inspect **all 6 angles** (`Front`, `Oblique`, `Side`, `Back`, `Overhead`, `Under-Hem`) + `BodyROM` motion via Two-Pass Visual Validation.
+   - Run `python scripts\data_optics.py ue_gpu --strict`, verify `/ChaosOutfitAsset/ResizeOutfitTemplate` across distinct MetaHuman builds (e.g., slender + larger-build female), run PhysicsDirector (`UPhysicsDirectorAgentSubsystem`) `auto_segment_garment_cloth("Dress")` + `auto_generate_cloth_and_groom_collider` + `run_actor_multi_component_data_optics`, and inspect **all 6 angles** (`Front`, `Oblique`, `Side`, `Back`, `Overhead`, `Under-Hem`) + `BodyROM` motion via Two-Pass Visual Validation.
+
+## 3.7 Tier-3 Blind Critic & Stop-Polishing-Garbage Gate (`scripts/blind_critic.py`)
+
+The agent that generated/patched an asset must **never** be its own final visual judge. After Gate 1 (and before paying for rigging, UE packaging, or declaring done), run this order:
+
+1. **Gate 1 mesh / garment optics** — `data_optics.py mesh` (`--mode biped|garment`, `--ref-body`, face/hand ROI strips) → `mesh_qa_report.json`.
+2. **Tier-2 learned optics** — `python scripts\data_optics.py character ...` (`learned_optics.py`: face detection / ArcFace identity vs. `01_front.png` / DINOv2 / normal-relief camouflage / hands) → `learned_optics_report.json` + `qa_learned_face_strip.png`.
+3. **Blind critic packet** (free; strips are copied under neutral names, PNG metadata + burned-in status headers stripped, ≤ 4 panels, ≤ 2048 px, leak-scanned; optics digest OFF by default so pixels are judged first):
+   ```powershell
+   python scripts\blind_critic.py --brief "Lovely medieval noblewoman in a fitted crimson wool tunic dress" --ref-image concept\views\01_front.png `
+       --strip qa_learned_face_strip.png --strip qa_garment_fit_optics_strip.png --strip qa_mesh_aov_strip.png --out-dir <neutral_dir>
+   ```
+   Spawn a **fresh zero-history** subagent with exactly the printed prompt (only `prompt.md`, `verdict_schema.json` and packet images), save its reply, then `python scripts\blind_critic.py ingest --packet <neutral_dir>\blind_critic_packet --verdict reply.json` (rejects invalid JSON, `"looks fine"` vagueness, and SHIP-with-REJECT contradictions — re-ask a fresh critic, never hand-edit the verdict). Optional stateless API: `--backend fal --dry-run` (fal `openrouter/router/vision`; sends only with `--yes-paid`).
+4. **Route** — `python scripts\blind_critic.py route --mesh-report mesh_qa_report.json --learned-report learned_optics_report.json --verdict blind_critic_verdict.json` → exit `0` SHIP, `1` FIX_DOWNSTREAM, `3` REJECT_UPSTREAM_REROLL, `4` SHIP-candidate but not final (no critic verdict — the builder may not self-certify).
+
+| Triggered Failure Class | Route | Action |
+| :--- | :--- | :--- |
+| `WORLD_GRID_FALLBACK*` / uncompiled shader, UV-seam normal flip / winding, mip gutter `< 4 px`, `COLLIDER_CAPSULE_INFLATION_HOVER`, `GARMENT_COLLAR_FLOATING_GAP` / `GARMENT_SHOULDER_FLOATING_GAP` (intact mesh), clipping, `BAKED_SHADOW_MUD*`, sole/scale/trash cleanup, critic `FIX_DOWNSTREAM` | `FIX_DOWNSTREAM` | Fix programmatically in Blender/UE scripts, re-run Gate 1/2, then a **new** packet + **new** critic. |
+| `FACE_DETECTION_COLLAPSE`, `FACE_IDENTITY_DRIFT` (FAIL), `HAND_ANATOMY_COLLAPSE`, face Laplacian lumpiness / 3D asymmetry + `FACE_NORMAL_RELIEF_CAMOUFLAGE`, critic `REJECT_UPSTREAM_REROLL` (conf ≥ 0.4), critic face REJECT corroborated by Tier-1/2 face suspects | `REJECT_UPSTREAM_REROLL` (**dominates** every downstream item) | **HARD STOP** (below). |
+| WARN-level face/anatomy tokens only (e.g. `FACE_LANDMARK_ASYMMETRY`, `WEBBED_*`) | suspect | Never ship on numbers alone — requires a blind-critic verdict. |
+
+**Hard-stop guidance (upstream collapse):** do **not** run more smoothing, sculpt, shrinkwrap, or warp passes on a melted face or fused hands — every hour spent polishing a collapsed generation is wasted. Instead: (a) re-roll the 3D generation, switching model `tripo_mv` ↔ `hunyuan36_mv` (quote cost first); (b) improve the Stage-1 concept / Stage-2 turnaround views (sharper 2K face, cleaner A-pose, consistent back view) and re-run `data_optics.py turnaround`; or (c) for MetaHuman targets, keep a MetaHuman head/body and run the **garment-only** pipeline (§3.6) instead of generating the face.
 
 ## 4. Unreal Engine 5.9 Headless Import & Alt Variants
 
