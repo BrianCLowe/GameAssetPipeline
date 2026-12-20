@@ -22,7 +22,9 @@
       "dino_patch_cos_mean": {"good": [0.86, 0.87, 0.88]},
       "normal_mean_deg": {"good": [17.1, 19.1, 20.9], "bad_flat_mask": [28.3]},
       "normal_p90_deg": {"good": [31.2, 34.0, 37.2], "bad_flat_mask": [38.7]},
-      "normal_relief_ratio": {"good": [1.20, 1.29, 1.32], "bad_flat_mask": [0.258]}
+      "normal_relief_ratio": {"good": [1.20, 1.29, 1.32], "bad_flat_mask": [0.258]},
+      "eye_aperture_asym": {"good": [0.0017, 0.0075, 0.0085], "bad_melt": [0.0674]},
+      "multiview_l35_r35_mean_deg": {"good": [11.20, 11.57, 11.89, 12.21, 12.48, 12.89], "bad_flat_mask": [16.57, 20.28]}
     },
     "_distributions_realistic": {
       "det_score_front_pbr": {"good": [0.79, 0.82, 0.86, 0.86, 0.86], "bad_faceless": [0.10, 0.18]},
@@ -32,7 +34,11 @@
       "lpips": {"good": [0.13, 0.21, 0.21, 0.21], "bad_lumpy_or_faceless": [0.45, 0.68]},
       "normal_mean_deg": {"good_tight": [16.1, 16.4, 16.5, 16.7], "good_fullbody_ref": [22.8], "bad_deformed_or_flat": [23.0, 23.6, 24.2, 25.6, 27.3, 29.7]},
       "normal_p90_deg": {"good_tight": [25.9, 26.9, 27.3, 29.4], "good_fullbody_ref": [42.2], "bad_collapsed_or_lumpy": [45.8, 45.8, 46.6, 46.7]},
-      "normal_relief_ratio": {"good": [1.13, 1.18, 1.19, 1.23, 1.30], "bad_flat_camouflage": [0.26, 0.47, 0.59]}
+      "normal_relief_ratio": {"good": [1.13, 1.18, 1.19, 1.23, 1.30], "bad_flat_camouflage": [0.26, 0.47, 0.59]},
+      "eye_aperture_asym": {"good": [0.0011, 0.0045, 0.0051, 0.0064, 0.0166], "bad_deformed": [0.0533, 0.0664, 0.0959, 0.0960]},
+      "eye_gaze_asym": {"good": [0.0031, 0.0148, 0.0156, 0.0165, 0.0235], "bad_faceless": [0.1735]},
+      "mouth_tilt_deg": {"good": [0.23, 0.81, 0.82, 0.90, 0.94], "bad_deformed": [2.00, 2.08, 2.29, 3.48, 7.02]},
+      "multiview_l35_r35_mean_deg": {"good": [11.46, 12.76, 12.81, 13.00, 13.33, 13.51, 13.73, 13.91], "bad_flat_camouflage": [19.89, 20.36, 30.83, 33.67]}
     },
     "_doc": {
       "det_score": "insightface SCRFD det_10g face score on the 512x512 face ROI (front PBR / front matcap). Lower = less face-like.",
@@ -85,7 +91,22 @@
       "hand_score_fail": 0.50,
       "hand_finger_ratio_min": 0.35,
       "hand_finger_ratio_max": 2.10,
-      "hand_tip_fuse_ratio": 0.06
+      "hand_tip_fuse_ratio": 0.06,
+      "eye_aperture_asym_warn": 0.06,
+      "eye_aperture_asym_fail": 0.14,
+      "eye_gaze_asym_warn": 0.08,
+      "eye_gaze_asym_fail": 0.16,
+      "mouth_tilt_deg_warn": 3.5,
+      "mouth_tilt_deg_fail": 7.0,
+      "multiview_normal_mean_deg_warn": 19.0,
+      "multiview_normal_mean_deg_fail": 26.0,
+      "multiview_relief_ratio_warn": 0.72,
+      "multiview_relief_ratio_fail": 0.55,
+      "profile_depth_aspect_fail": 0.30,
+      "body_limb_asym_warn": 0.18,
+      "body_limb_asym_fail": 0.32,
+      "body_dino_cos_warn": 0.55,
+      "body_dino_cos_fail": 0.35
     },
     "stylized": {
       "det_score_warn": 0.55,
@@ -122,7 +143,22 @@
       "hand_score_fail": 0.40,
       "hand_finger_ratio_min": 0.25,
       "hand_finger_ratio_max": 2.35,
-      "hand_tip_fuse_ratio": 0.04
+      "hand_tip_fuse_ratio": 0.04,
+      "eye_aperture_asym_warn": 0.07,
+      "eye_aperture_asym_fail": 0.16,
+      "eye_gaze_asym_warn": 0.10,
+      "eye_gaze_asym_fail": 0.20,
+      "mouth_tilt_deg_warn": 4.5,
+      "mouth_tilt_deg_fail": 9.0,
+      "multiview_normal_mean_deg_warn": 19.5,
+      "multiview_normal_mean_deg_fail": 28.0,
+      "multiview_relief_ratio_warn": 0.65,
+      "multiview_relief_ratio_fail": 0.50,
+      "profile_depth_aspect_fail": 0.25,
+      "body_limb_asym_warn": 0.22,
+      "body_limb_asym_fail": 0.38,
+      "body_dino_cos_warn": 0.45,
+      "body_dino_cos_fail": 0.25
     }
   }
 }

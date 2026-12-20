@@ -327,10 +327,11 @@ _UP_HARD = [
     (re.compile(r"(^|_)FACE_DETECTION_COLLAPSE$"), "face detection collapse (deformed / non-human face)"),
     (re.compile(r"(^|_)FACE_IDENTITY_DRIFT$"), "face identity drift below calibration floor (different person vs concept)"),
     (re.compile(r"(^|_)HAND_ANATOMY_COLLAPSE$"), "hand anatomy collapse (fused / missing fingers)"),
+    (re.compile(r"(^|_)BODY_POSE_ANATOMY_COLLAPSE$"), "full-body pose / limb anatomy collapse"),
 ]
-_FACE_CAMO = re.compile(r"(^|_)FACE_NORMAL_RELIEF_CAMOUFLAGE$")
+_FACE_CAMO = re.compile(r"(^|_)FACE_(NORMAL_RELIEF_CAMOUFLAGE|MULTIVIEW_NORMAL_COLLAPSE)$")
 _FACE_GEOM = re.compile(
-    r"FACE_.*(LAPLACIAN|LUMP|SKIN_ROUGHNESS|ASYMMETRY|SYMMETRY|MELT)|FACE_LANDMARK_ASYMMETRY|FACE_DINO_STRUCTURE_MISMATCH"
+    r"FACE_.*(LAPLACIAN|LUMP|SKIN_ROUGHNESS|ASYMMETRY|SYMMETRY|MELT)|FACE_LANDMARK_ASYMMETRY|FACE_DINO_STRUCTURE_MISMATCH|BODY_STRUCTURE_MISMATCH"
 )
 _ANATOMY_SUSPECT = re.compile(r"WEBBED_UPPER_THIGHS|WEBBED_ARMPITS|FUSED_|HAND_.*(WARN|SUSPECT|MITTEN)")
 _DOWNSTREAM = [
@@ -339,7 +340,7 @@ _DOWNSTREAM = [
      "normal / UV-seam / winding bug"),
     (re.compile(r"GUTTER|MIP_BLEED"), "UV mip gutter < 4 px"),
     (re.compile(r"COLLIDER|FROZEN_RIGID_CLOTH"), "collider capsule inflation / frozen cloth sim"),
-    (re.compile(r"FLOATING_GAP|HOVER|GARMENT_.*(GAP|FLOATING)|UPPER_CLEARANCE"), "garment floating / hovering gap (re-conform)"),
+    (re.compile(r"FLOATING_GAP|HOVER|GARMENT_.*(GAP|FLOATING|LAMPSHADE|SHRINKWRAP)|UPPER_CLEARANCE"), "garment floating / drape / fit issue (re-conform)"),
     (re.compile(r"POKE|CLIPP|PENETRAT"), "garment clipping / poke-through"),
     (re.compile(r"BAKED_SHADOW_MUD|BAKED_AO|_MUD"), "baked shadow mud in albedo (delight)"),
     (re.compile(r"SOLE_OFF_GROUND|METRIC_SCALE|NOT_FACING|FLOATING_TRASH|NON_MANIFOLD|DEGENERATE"),
@@ -1145,6 +1146,11 @@ def selftest() -> int:
             up_v, confidence=0.2, face_appeal_and_anatomy=ship_v["face_appeal_and_anatomy"]), (), (), ROUTE_DOWN, True),
         ("critic face REJECT + tier2 WARN -> UPSTREAM", [], [], dict(_sample_verdict(), face_appeal_and_anatomy=
          up_v["face_appeal_and_anatomy"]), (), ["FACE_LANDMARK_ASYMMETRY (roll 9 deg)"], ROUTE_UP, True),
+        ("body pose collapse -> UPSTREAM", [], ["BODY_POSE_ANATOMY_COLLAPSE (limb asym 0.45)"], None, (), (), ROUTE_UP, True),
+        ("multiview normal collapse + laplacian -> UPSTREAM", ["FACE_LAPLACIAN_LUMPINESS (p90 0.031)"],
+         ["FACE_MULTIVIEW_NORMAL_COLLAPSE (l35 33 deg)"], None, (), (), ROUTE_UP, True),
+        ("skirt lampshade balloon -> FIX_DOWNSTREAM", ["GARMENT_SKIRT_LAMPSHADE_BALLOON (p90 120 mm)"], [], None, (), (),
+         ROUTE_DOWN, True),
     ]
     for name, t1, t2, v, w1, w2, want, want_final in cases:
         d = route_failures(t1, t2, v, w1, w2)

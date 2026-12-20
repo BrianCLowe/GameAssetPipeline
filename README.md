@@ -25,7 +25,7 @@ GameAssetPipeline/
 │   ├── ue_package_metahuman_outfit.py    # UE 5.9 Option B packager (UChaosClothAsset + UChaosOutfitAsset + WardrobeItem)
 │   ├── ue_verify_metahuman_outfit.py     # UE 5.9 multi-build ResizeOutfitTemplate + PhysicsDirector Gate 2 D3D12 verifier
 │   ├── artcraft_qa_inspect.py            # Data Optics (`material`/`texture`/`vector`/`ui`/`edit_drift`/`turnaround`)
-│   ├── learned_optics.py                 # Optional Tier-2 learned optics (`character` lens): face/identity/DINOv2/normal-relief/hands
+│   ├── learned_optics.py                 # Optional Tier-2 learned optics (`character` lens): face/identity/DINOv2/multi-view DSINE/eye-gaze/hands/full-body pose
 │   ├── blind_critic.py                   # Tier-3 context-isolated blind critic packet + verdict schema + "Stop Polishing Garbage" router
 │   ├── sfx_qa_master.py                  # Role-based active-RMS mastering, onset trim & de-harshing
 │   └── run_blender.ps1                   # Blender 5.3 OptiX launcher (keeps optix7cache.db out of repo root)
@@ -87,8 +87,8 @@ Vision models squint at single PNG screenshots and rationalize away subtle seams
 | **`ui`** | Game HUD, Menus, `9-Slice` & Buttons | `32:9` outer-wing safe-zone leaks, snow/dungeon/clutter translucency legibility, `1:1` anti-blur text crops, `9-slice` stretch smear & hover jitter |
 | **`mesh`** *(Gate 1)* | Blender 5.3 3D + 2D Ref Match | Floating trash, webbed thighs, baked-AO albedo mud, Raw Clay/Normal AOVs, and `--ref-front/side/back` `IoU` + `Z`-calipers |
 | **`ue_gpu`** *(Gate 2)* | UE 5.9 D3D12 Headless / MCP | `WorldGridMaterial` / `DefaultTexture` checkerboards, float32 depth pinholes/cracks, HDR clipping, frozen VAT/anim or skinning spikes |
-| **`character`** *(Tier 2, optional)* | `learned_optics.py` face/hand ROI vs. 2D concept | Deformed/monstrous faces (`FACE_DETECTION_COLLAPSE`), identity drift vs. `01_front.png`, normal-relief camouflage, fused hands |
-| **`blind_critic.py`** *(Tier 3)* | Final verdict by a zero-history critic | Builder confirmation bias; routes `SHIP` / `FIX_DOWNSTREAM` / `REJECT_UPSTREAM_REROLL` (upstream collapse = hard stop on polishing) |
+| **`character`** *(Tier 2, optional)* | `learned_optics.py` face/hand/body ROI vs. 2D concept | Deformed/monstrous faces (`FACE_DETECTION_COLLAPSE`), eye/mouth appeal asymmetry, identity drift vs. `01_front.png`, frontal & `l35`/`r35`/`p90` billboard normal camouflage (`FACE_MULTIVIEW_NORMAL_COLLAPSE`), fused hands, full-body limb collapse (`BODY_POSE_ANATOMY_COLLAPSE`) |
+| **`blind_critic.py`** *(Tier 3)* | Final verdict by a zero-history critic | Builder confirmation bias; routes `SHIP` / `FIX_DOWNSTREAM` / `REJECT_UPSTREAM_REROLL` / `ESCALATE_BLIND_CRITIC` (with deterministic `--state-file` max-2-iteration hard stop) |
 
 ```powershell
 # Dry-run fal.ai cost check (zero spend):

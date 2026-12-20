@@ -85,6 +85,7 @@ ALIGN_SCALE = 0.78        # loosen the ArcFace 5-pt template so forehead + chin 
 DINO_MODEL = "vit_base_patch14_dinov2.lvd142m"
 DSINE_HUB = "hugoycj/DSINE-hub"
 HAND_TASK_URL = "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/latest/hand_landmarker.task"
+POSE_TASK_URL = "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/latest/pose_landmarker_lite.task"
 
 # DSINE (hugoycj/DSINE-hub) output axes, verified empirically 2026-12-19 on (a) a synthetic Lambert sphere with
 # known normals and (b) the repo's office samples (floor -> +Y, wall facing image-right -> -X):
@@ -111,7 +112,10 @@ FLAG_FAMILY = {
     "FACE_IDENTITY_DRIFT": "arcface_w600k_r50",
     "FACE_DINO_STRUCTURE_MISMATCH": "dinov2_lpips",
     "FACE_NORMAL_RELIEF_CAMOUFLAGE": "dsine_normal_prior",
+    "FACE_MULTIVIEW_NORMAL_COLLAPSE": "dsine_normal_prior",
     "HAND_ANATOMY_COLLAPSE": "mediapipe_hands",
+    "BODY_POSE_ANATOMY_COLLAPSE": "mediapipe_pose",
+    "BODY_STRUCTURE_MISMATCH": "dinov2_lpips",
 }
 
 
@@ -219,6 +223,19 @@ def landmark_metrics(l106) -> dict:
         ma = np.array([-loc[a, 0], loc[a, 1]])
         res.append(float(np.linalg.norm(ma - loc[b])))
     roll = math.degrees(math.atan2(eye_vec[1], eye_vec[0]))
+    # Eye aperture symmetry, pupil-in-socket gaze alignment & mouth tilt (catches cross-eyed / melted eye/mouth appeal defects)
+    eye_l = loc[33:43]
+    eye_r = loc[87:97]
+    hl = float(eye_l[:, 1].max() - eye_l[:, 1].min())
+    hr = float(eye_r[:, 1].max() - eye_r[:, 1].min())
+    wl = float(eye_l[:, 0].max() - eye_l[:, 0].min())
+    wr = float(eye_r[:, 0].max() - eye_r[:, 0].min())
+    eye_ap_asym = abs(hl - hr) / max(hl, hr, 1e-6)
+    pul = float((loc[L106["pupil_l"], 0] - eye_l[:, 0].min()) / max(wl, 1e-6))
+    pur = float((loc[L106["pupil_r"], 0] - eye_r[:, 0].min()) / max(wr, 1e-6))
+    eye_gaze_asym = abs(pul - pur)
+    m_vec = loc[L106["mouth_r"]] - loc[L106["mouth_l"]]
+    mouth_tilt = math.degrees(math.atan2(float(m_vec[1]), max(abs(float(m_vec[0])), 1e-6)))
     return {
         "valid": True,
         "ipd_px": _f(ipd, 2),
@@ -232,6 +249,9 @@ def landmark_metrics(l106) -> dict:
         "eye_mouth_ratio": _f(vertical(mouth_c)),
         "eye_nose_ratio": _f(vertical(p[L106["nose_tip"]])),
         "eye_chin_ratio": _f(vertical(p[L106["chin"]])),
+        "eye_aperture_asym": _f(eye_ap_asym),
+        "eye_gaze_asym": _f(eye_gaze_asym),
+        "mouth_tilt_deg": _f(mouth_tilt, 3),
     }
 
 
@@ -341,6 +361,7 @@ class Engine:
         self._load_lpips()
         self._load_dsine()
         self._load_hands()
+        self.pose_landmarker = None
         self.timings_load_ms["total"] = _f((time.perf_counter() - t) * 1000, 1)
 
     # -- loaders -------------------------------------------------------------------------------
@@ -588,6 +609,34 @@ class Engine:
         n = F.normalize(n.float(), dim=1)
         return n[0].permute(1, 2, 0).cpu().numpy()
 
+    def _ensure_pose(self):
+        """Lazy-load MediaPipe PoseLandmarker (33 full-body keypoints) when --fullbody-pbr is provided."""
+        if self.pose_landmarker is not None:
+            return self.pose_landmarker
+        from mediapipe.tasks import python as mpt
+        from mediapipe.tasks.python import vision
+        task = MODEL_ROOT / "mediapipe" / "pose_landmarker_lite.task"
+        if not task.is_file():
+            task.parent.mkdir(parents=True, exist_ok=True)
+            _log(f"downloading {POSE_TASK_URL}")
+            urllib.request.urlretrieve(POSE_TASK_URL, str(task))
+        opts = vision.PoseLandmarkerOptions(
+            base_options=mpt.BaseOptions(model_asset_path=str(task)),
+            running_mode=vision.RunningMode.IMAGE, num_poses=1,
+            min_pose_detection_confidence=0.2, min_pose_presence_confidence=0.2, min_tracking_confidence=0.2)
+        self.pose_landmarker = vision.PoseLandmarker.create_from_options(opts)
+        return self.pose_landmarker
+
+    def pose(self, bgr):
+        np = self.np
+        landmarker = self._ensure_pose()
+        rgb = np.ascontiguousarray(bgr[..., ::-1])
+        res = landmarker.detect(self.mp.Image(image_format=self.mp.ImageFormat.SRGB, data=rgb))
+        if not res.pose_landmarks:
+            return None
+        lm = np.array([[p.x, p.y, p.z, getattr(p, "visibility", 1.0)] for p in res.pose_landmarks[0]], np.float64)
+        return {"lm": lm}
+
     def hand(self, bgr):
         np = self.np
         rgb = np.ascontiguousarray(bgr[..., ::-1])
@@ -723,7 +772,7 @@ class Judge:
 
 def run_character(eng: Engine, roi_dir: str, ref_face: str | None = None, style: str = "realistic",
                   out_dir: str | None = None, thresholds: str | None = None, strict: bool = False,
-                  debug: bool = False) -> tuple[dict, int]:
+                  debug: bool = False, fullbody_pbr: str | None = None) -> tuple[dict, int]:
     import cv2
     np = eng.np
     with eng.lock:
@@ -860,6 +909,9 @@ def run_character(eng: Engine, roi_dir: str, ref_face: str | None = None, style:
                 J.hi(F, "mouth_offset_ipd", m3["mouth_offset_ipd"], absval=True)
                 J.hi(F, "chin_offset_ipd", m3["chin_offset_ipd"], absval=True)
                 J.hi(F, "contour_asym_ipd", m3["contour_asym_ipd"])
+                J.hi(F, "eye_aperture_asym", m3.get("eye_aperture_asym"))
+                J.hi(F, "eye_gaze_asym", m3.get("eye_gaze_asym"))
+                J.hi(F, "mouth_tilt_deg", m3.get("mouth_tilt_deg"), absval=True)
                 for key in ("ipd_face_width", "eye_mouth_ratio"):
                     lo_, hi_ = th[f"{key}_range"]
                     v = m3.get(key)
@@ -983,6 +1035,68 @@ def run_character(eng: Engine, roi_dir: str, ref_face: str | None = None, style:
                           p90_deg=nrep["p90_deg"])
                 dbg_normals = (npri, n3, mask)
         rep["normal_relief"] = nrep
+
+        # ---- 5b. multi-view DSINE self-consistency (l35/r35) & profile (p90) depth sanity --------
+        # Catches "front-only billboard faces" that look OK head-on but flatten or shear at 35 deg / 90 deg.
+        mv_rep: dict = {}
+        for view in ("l35", "r35"):
+            vp, vn = (view, "pbr"), (view, "normal")
+            if vp not in imgs or vn not in imgs:
+                continue
+            pbr_bgr, _, pbr_alpha = imgs[vp]
+            _, nrgb, nalpha = imgs[vn]
+            pbr_rgb_448 = cv2.resize(pbr_bgr[..., ::-1], (NORMAL_SIZE, NORMAL_SIZE), interpolation=cv2.INTER_AREA)
+            n_bl = cv2.resize(nrgb.astype(np.float32) * 2.0 - 1.0, (NORMAL_SIZE, NORMAL_SIZE), interpolation=cv2.INTER_LINEAR)
+            al_448 = cv2.resize(np.minimum(pbr_alpha, nalpha).astype(np.float32), (NORMAL_SIZE, NORMAL_SIZE), interpolation=cv2.INTER_LINEAR)
+            n3_mv = n_bl * np.array(DSINE_FROM_BLENDER, np.float32)
+            n3_mv /= np.linalg.norm(n3_mv, axis=-1, keepdims=True) + 1e-8
+            npri_mv = eng.dsine_normal(np.ascontiguousarray(pbr_rgb_448))
+            m_mv = (al_448 > 0.5)
+            # Restrict to detected face bbox if available (avoids neck/hair/collar bias on 3/4 crops)
+            d_mv = dets.get(vp)
+            if d_mv is not None and d_mv.get("bbox") is not None:
+                sx = NORMAL_SIZE / float(pbr_bgr.shape[1])
+                sy = NORMAL_SIZE / float(pbr_bgr.shape[0])
+                pad = float(d_mv.get("pad", 0))
+                bx0 = max(0, int((d_mv["bbox"][0] - pad) * sx))
+                by0 = max(0, int((d_mv["bbox"][1] - pad) * sy))
+                bx1 = min(NORMAL_SIZE, int((d_mv["bbox"][2] - pad) * sx))
+                by1 = min(NORMAL_SIZE, int((d_mv["bbox"][3] - pad) * sy))
+                if (bx1 - bx0) >= 32 and (by1 - by0) >= 32:
+                    bm = np.zeros_like(m_mv)
+                    bm[by0:by1, bx0:bx1] = True
+                    m_mv = m_mv & bm
+            m_mv = cv2.erode(m_mv.astype(np.uint8), np.ones((7, 7), np.uint8)) > 0
+            if m_mv.sum() >= 200:
+                dots_mv = np.clip((n3_mv * npri_mv).sum(-1), -1, 1)
+                ang_mv = np.degrees(np.arccos(dots_mv))[m_mv]
+                rel3_mv = float(np.degrees(np.arccos(np.clip(n3_mv[m_mv][:, 2], -1, 1))).mean())
+                relp_mv = float(np.degrees(np.arccos(np.clip(npri_mv[m_mv][:, 2], -1, 1))).mean())
+                rr_mv = rel3_mv / relp_mv if relp_mv > 1e-6 else None
+                mv_rep[view] = {
+                    "mean_deg": _f(ang_mv.mean(), 3), "p90_deg": _f(np.percentile(ang_mv, 90), 3),
+                    "relief_3d_mean_tilt_deg": _f(rel3_mv, 3), "relief_prior_mean_tilt_deg": _f(relp_mv, 3),
+                    "relief_ratio_3d_vs_prior": _f(rr_mv), "mask_px": int(m_mv.sum()),
+                }
+                J.hi("FACE_MULTIVIEW_NORMAL_COLLAPSE", "multiview_normal_mean_deg", mv_rep[view]["mean_deg"],
+                     label=f"{view} normal mean_deg")
+                J.lo("FACE_MULTIVIEW_NORMAL_COLLAPSE", "multiview_relief_ratio", mv_rep[view]["relief_ratio_3d_vs_prior"],
+                     label=f"{view} relief_ratio")
+        if ("p90", "normal") in imgs:
+            _, p90_rgb, p90_a = imgs[("p90", "normal")]
+            ys, xs = np.where(p90_a > 0.5)
+            if ys.size >= 200:
+                fg_h = float(ys.max() - ys.min() + 1)
+                fg_w = float(xs.max() - xs.min() + 1)
+                aspect = fg_w / max(fg_h, 1.0)
+                n_p90 = p90_rgb[p90_a > 0.5].astype(np.float32) * 2.0 - 1.0
+                nx_std = float(n_p90[:, 0].std())
+                mv_rep["p90"] = {"profile_depth_aspect": _f(aspect, 3), "profile_nx_std": _f(nx_std, 3), "fg_px": int(ys.size)}
+                if "profile_depth_aspect_fail" in th and aspect < th["profile_depth_aspect_fail"]:
+                    J.add("FACE_MULTIVIEW_NORMAL_COLLAPSE", "FAIL",
+                          f"p90 profile_depth_aspect={aspect:.3f} < fail {th['profile_depth_aspect_fail']} (flat billboard profile)",
+                          profile_depth_aspect=_f(aspect, 3))
+        rep["multiview_normal_relief"] = mv_rep
         t = lap("normal_ms", t)
 
         # ---- 6. hands ------------------------------------------------------------------------------
@@ -993,6 +1107,96 @@ def run_character(eng: Engine, roi_dir: str, ref_face: str | None = None, style:
         rep["hands"] = hrep
         tm["hands_worker_ms"] = h_ms  # ran concurrently with the face lenses
         t = lap("hands_ms", t)
+
+        # ---- 6b. optional full-body pose / limb symmetry & 2D-ref DINO structure check -----------
+        fb_path = fullbody_pbr
+        if not fb_path:
+            cand_fb = roi / "fullbody_front_pbr.png"
+            if cand_fb.is_file():
+                fb_path = str(cand_fb)
+        body_rep: dict = {}
+        if fb_path and os.path.isfile(fb_path):
+            try:
+                fb_bgr, _, _ = read_rgba(fb_path)
+                pres = eng.pose(fb_bgr)
+                if pres is None:
+                    body_rep = {"detected": False}
+                    J.add("BODY_POSE_ANATOMY_COLLAPSE", "FAIL", "MediaPipe PoseLandmarker failed to detect a human body on fullbody_front_pbr")
+                else:
+                    lm = pres["lm"]
+                    # Key landmarks: 0 nose, 11/12 shoulders, 13/14 elbows, 15/16 wrists, 23/24 hips, 25/26 knees, 27/28 ankles
+                    def seg_len(a, b):
+                        return float(np.linalg.norm(lm[a, :2] - lm[b, :2]))
+                    def pt_vis(i):
+                        x, y, _, v = lm[i]
+                        return bool(v >= 0.45 and -0.02 <= x <= 1.02 and -0.02 <= y <= 1.02)
+
+                    # Guard against portrait / half-body crops passed to --fullbody-pbr:
+                    # only evaluate vertical ordering & limb pairs whose endpoints are actually visible in-frame.
+                    core_vis = all(pt_vis(i) for i in (0, 11, 12, 23, 24))
+                    legs_vis = all(pt_vis(i) for i in (25, 26, 27, 28))
+                    sh_y = 0.5 * (lm[11, 1] + lm[12, 1])
+                    hip_y = 0.5 * (lm[23, 1] + lm[24, 1])
+                    knee_y = 0.5 * (lm[25, 1] + lm[26, 1])
+                    ank_y = 0.5 * (lm[27, 1] + lm[28, 1])
+                    if core_vis and legs_vis:
+                        order_ok = bool(lm[0, 1] < sh_y < hip_y < knee_y < ank_y)
+                    elif core_vis:
+                        order_ok = bool(lm[0, 1] < sh_y < hip_y)
+                    else:
+                        order_ok = True  # head-only/bust crop: don't assert full-body ordering
+
+                    pair_defs = {
+                        "upper_arm": ((11, 13), (12, 14)),
+                        "forearm": ((13, 15), (14, 16)),
+                        "thigh": ((23, 25), (24, 26)),
+                        "shin": ((25, 27), (26, 28)),
+                    }
+                    asyms = {}
+                    for k, ((a0, a1), (b0, b1)) in pair_defs.items():
+                        if pt_vis(a0) and pt_vis(a1) and pt_vis(b0) and pt_vis(b1):
+                            la, lb = seg_len(a0, a1), seg_len(b0, b1)
+                            asyms[k] = _f(abs(la - lb) / max(la, lb, 1e-6))
+                    max_asym = max(asyms.values()) if asyms else None
+                    body_h = max(float((ank_y if legs_vis else hip_y) - lm[0, 1]), 1e-6)
+                    sh_w = seg_len(11, 12)
+                    hip_w = seg_len(23, 24)
+                    body_rep = {
+                        "detected": True,
+                        "fullbody_visible": bool(core_vis and legs_vis),
+                        "torso_visible": bool(core_vis),
+                        "anatomical_order_ok": order_ok,
+                        "limb_length_asym": asyms,
+                        "max_limb_asym": _f(max_asym) if max_asym is not None else None,
+                        "shoulder_to_height_ratio": _f(sh_w / body_h) if core_vis else None,
+                        "hip_to_height_ratio": _f(hip_w / body_h) if core_vis else None,
+                    }
+                    if not core_vis:
+                        skipped["fullbody_pose"] = "input image is a bust/portrait crop (hips/legs not visible in frame)"
+                    else:
+                        if not order_ok:
+                            J.add("BODY_POSE_ANATOMY_COLLAPSE", "FAIL", "full-body keypoint vertical ordering inverted (nose/shoulders/hips/knees/ankles)")
+                        if max_asym is not None:
+                            J.hi("BODY_POSE_ANATOMY_COLLAPSE", "body_limb_asym", max_asym, label="max_limb_asym")
+                # Full-body DINOv2 global structure similarity if --ref-face is a full-body 2D concept
+                if ref_face and os.path.isfile(ref_face):
+                    ref_full = cv2.imread(ref_face, cv2.IMREAD_COLOR)
+                    if ref_full is not None and ref_full.shape[0] > ref_full.shape[1] * 1.15:
+                        fb224 = cv2.resize(fb_bgr, (ALIGN_SIZE, ALIGN_SIZE), interpolation=cv2.INTER_AREA)
+                        rf224 = cv2.resize(ref_full, (ALIGN_SIZE, ALIGN_SIZE), interpolation=cv2.INTER_AREA)
+                        f_fb = eng.dino_tokens(fb224).mean(dim=0)
+                        f_rf = eng.dino_tokens(rf224).mean(dim=0)
+                        f_fb = f_fb / (f_fb.norm() + 1e-8)
+                        f_rf = f_rf / (f_rf.norm() + 1e-8)
+                        b_cos = float((f_fb * f_rf).sum().cpu().item())
+                        body_rep["fullbody_dino_cos"] = _f(b_cos)
+                        J.lo("BODY_STRUCTURE_MISMATCH", "body_dino_cos", b_cos, label="fullbody_dino_cos")
+            except Exception as e:  # noqa: BLE001
+                skipped["fullbody_pose"] = f"pose evaluation error: {type(e).__name__}: {e}"
+        else:
+            skipped["fullbody_pose"] = "no --fullbody-pbr or fullbody_front_pbr.png supplied"
+        rep["fullbody_pose"] = body_rep
+        t = lap("fullbody_ms", t)
 
         status, flags, warns, details = J.finalize()
         rep.update({"status": status, "flags": flags, "warnings": warns, "flag_details": details, "skipped": skipped})
@@ -1301,6 +1505,7 @@ def serve(hostport: str, device: str) -> int:
         thresholds: str | None = None
         strict: bool = False
         debug: bool = False
+        fullbody_pbr: str | None = None
 
     @app.get("/health")
     def health():
@@ -1312,7 +1517,7 @@ def serve(hostport: str, device: str) -> int:
         if req.style not in ("realistic", "stylized"):
             raise HTTPException(status_code=400, detail="style must be realistic|stylized")
         t = time.perf_counter()
-        rep, code = run_character(eng, req.roi_dir, req.ref_face, req.style, req.out_dir, req.thresholds, req.strict, req.debug)
+        rep, code = run_character(eng, req.roi_dir, req.ref_face, req.style, req.out_dir, req.thresholds, req.strict, req.debug, req.fullbody_pbr)
         rep["server_ms"] = _f((time.perf_counter() - t) * 1000, 1)
         return {"exit_code": code, "report": rep}
 
@@ -1361,6 +1566,7 @@ def main(argv=None) -> int:
     ap.add_argument("lens", nargs="?", choices=["character"], help="lens to run")
     ap.add_argument("--roi-dir")
     ap.add_argument("--ref-face")
+    ap.add_argument("--fullbody-pbr", default=None, help="optional full-body front PBR render for MediaPipe Pose + full-body DINO check")
     ap.add_argument("--style", choices=["realistic", "stylized"], default="realistic")
     ap.add_argument("--out-dir")
     ap.add_argument("--thresholds", default=str(DEFAULT_THRESHOLDS))
@@ -1391,7 +1597,8 @@ def main(argv=None) -> int:
         return 2
     abspath = lambda p: str(Path(p).resolve()) if p else None  # noqa: E731
     payload = {"roi_dir": abspath(a.roi_dir), "ref_face": abspath(a.ref_face), "style": a.style, "out_dir": abspath(a.out_dir),
-               "thresholds": abspath(a.thresholds), "strict": a.strict, "debug": a.debug}
+               "thresholds": abspath(a.thresholds), "strict": a.strict, "debug": a.debug,
+               "fullbody_pbr": abspath(a.fullbody_pbr)}
     server = a.server or os.environ.get("LEARNED_OPTICS_SERVER")
     resp = call_server(server, payload) if server else None
     if resp is not None:
@@ -1399,7 +1606,7 @@ def main(argv=None) -> int:
     else:
         eng = Engine(a.device)
         rep, code = run_character(eng, payload["roi_dir"], payload["ref_face"], a.style, payload["out_dir"],
-                                  payload["thresholds"], a.strict, a.debug)
+                                  payload["thresholds"], a.strict, a.debug, payload["fullbody_pbr"])
     if a.json:
         print(json.dumps(rep, indent=2))
     else:
