@@ -7,7 +7,7 @@ Reusable 3D art, PBR polish, **Data Optics** (deterministic multi-buffer & pixel
 ```text
 GameAssetPipeline/
 ├── README.md
-├── .env.example                          # API key template (FAL_KEY, ELEVENLABS_API_KEY)
+├── .env.example                          # API key & env override template (FAL_KEY, ELEVENLABS_API_KEY for external API/MCP, tool/UE paths)
 ├── docs/
 │   └── agent-data-optics-plan.md         # 3-repo Agent Data Optics architecture, calibration & implementation plan
 ├── skills/
@@ -47,14 +47,14 @@ GameAssetPipeline/
 
 ## API Keys & `.env` Setup (Zero Duplication Across Projects)
 
-Never commit `.env` (already in `.gitignore`). Scripts look for keys in this order:
-1. **Windows User Environment Variables** *(Recommended — set once, works in every project automatically!)*:
+Never commit `.env` (already in `.gitignore`). Only `scripts/run_fal_3d.py` and `scripts/blind_critic.py` read `.env` / `.env.local` directly (for `FAL_KEY`, checking in order below so `.env` files act as fallbacks when OS/User env is unset rather than overriding User env). All other scripts read OS/process environment variables directly, and `ELEVENLABS_API_KEY` is for external ElevenLabs API/MCP calls (`game-sfx-pipeline` skill):
+1. **Windows User / Process Environment Variables** *(Recommended — set once, takes precedence in every project automatically!)*:
    ```powershell
    [Environment]::SetEnvironmentVariable("FAL_KEY", "<your_fal_key>", "User")
    [Environment]::SetEnvironmentVariable("ELEVENLABS_API_KEY", "<your_elevenlabs_key>", "User")
    ```
-2. **Current project's `.env` / `.env.local`** *(per-project override)*
-3. **`GameAssetPipeline/.env`** *(central fallback if you prefer a single gitignored file here)*
+2. **Current project's `.env.local` / `.env`** *(per-project fallback when OS/User env is unset)*
+3. **`GameAssetPipeline/.env.local` / `GameAssetPipeline/.env`** *(central fallback when neither OS/User nor project `.env` sets the key)*
 
 ## Using These Skills in Any Project
 

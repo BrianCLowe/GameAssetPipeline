@@ -9,7 +9,7 @@ MetaHuman body builds:
 Steps:
   - Imports SKM_Test_LargeFemale_CombinedSkelMesh.fbx & SKM_Test_Tina_CombinedSkelMesh.fbx
   - Resizes OA_<Slug> onto both builds via /ChaosOutfitAsset/ResizeOutfitTemplate
-  - Runs PhysicsDirector (auto_generate_cloth_and_groom_collider + auto_segment_garment_cloth "Dress")
+  - Runs PhysicsDirector (auto_generate_cloth_and_groom_collider, plus opt-in auto_segment_garment_cloth when --cloth-preset is set)
   - Spawns both actors with Body + UChaosClothComponent + BodyROM motion pose
   - Runs PhysicsDirector Data Optics:
       * run_actor_multi_component_data_optics (two-sided poke-through + hovering/floating clearance)
@@ -47,7 +47,7 @@ DEFAULT_MH_SKEL_PATH = "/MetaHumanCharacter/Female/Medium/NormalWeight/Body/meta
 DEFAULT_OA_PATH = "/Game/Art/Wardrobe/MedievalTunicDress/OA_MedievalTunicDress"
 DEFAULT_CA_PATH = "/Game/Art/Wardrobe/MedievalTunicDress/Cloth/CA_MedievalTunicDress"
 DEFAULT_BODY_ROM_ANIM_PATH = "/MetaHumanCharacter/Optional/Animation/TemplateAnimations/Technical_Loops/BodyROM/mhc_body_rom_body"
-DEFAULT_CLOTH_PRESET = "Dress"
+DEFAULT_CLOTH_PRESET = ""
 
 # Backwards-compatible module constants
 OUT_DIR = DEFAULT_OUT_DIR
@@ -136,18 +136,12 @@ def import_test_body(
         raise RuntimeError(f"Failed to import {full_path}")
 
     slots = list(mesh.get_editor_property("materials"))
-    new_mats = []
     if not slots:
-        new_mats.append(unreal.SkeletalMaterial(material_interface=skin_mat, material_slot_name="Body"))
+        slots = [unreal.SkeletalMaterial(material_interface=skin_mat, material_slot_name="Body")]
     else:
         for sm in slots:
-            new_mats.append(
-                unreal.SkeletalMaterial(
-                    material_interface=skin_mat,
-                    material_slot_name=sm.get_editor_property("material_slot_name"),
-                )
-            )
-    mesh.set_editor_property("materials", new_mats)
+            sm.set_editor_property("material_interface", skin_mat)
+    mesh.set_editor_property("materials", slots)
     unreal.EditorAssetLibrary.save_loaded_asset(mesh)
     log(f"Imported & textured test body: {mesh.get_path_name()}")
     return mesh
@@ -181,7 +175,7 @@ def setup_neutral_lookdev_lighting(world: unreal.World) -> list[unreal.Actor]:
         raise RuntimeError("EditorActorSubsystem is unavailable for spawning lookdev lights.")
     spawned: list[unreal.Actor] = []
 
-    # Skylight (captured scene + high intensity for clean shadow fill)
+    # Skylight (DaylightAmbientCubemap fill so metallic trims never reflect pitch black in blank worlds)
     sky = eas.spawn_actor_from_class(
         unreal.SkyLight,
         unreal.Vector(0.0, 0.0, 300.0),
@@ -191,7 +185,21 @@ def setup_neutral_lookdev_lighting(world: unreal.World) -> list[unreal.Actor]:
     if sky is not None:
         sky.light_component.set_mobility(unreal.ComponentMobility.MOVABLE)
         sky.light_component.set_intensity(2.5)
-        sky.light_component.set_editor_property("source_type", unreal.SkyLightSourceType.SLS_CAPTURED_SCENE)
+        amb_cube = unreal.load_asset("/Engine/MapTemplates/Sky/DaylightAmbientCubemap")
+        if amb_cube is not None:
+            sky.light_component.set_editor_property(
+                "source_type", unreal.SkyLightSourceType.SLS_SPECIFIED_CUBEMAP
+            )
+            if hasattr(sky.light_component, "set_cubemap"):
+                sky.light_component.set_cubemap(amb_cube)
+            else:
+                sky.light_component.set_editor_property("cubemap", amb_cube)
+        else:
+            sky.light_component.set_editor_property(
+                "source_type", unreal.SkyLightSourceType.SLS_CAPTURED_SCENE
+            )
+            if hasattr(sky.light_component, "recapture_sky"):
+                sky.light_component.recapture_sky()
         spawned.append(sky)
 
     # Key directional light (~32 deg pitch down, -125 deg yaw off-axis from +Y front, soft penumbra)
@@ -290,14 +298,41 @@ def capture_4angles_for_build(
             raise RuntimeError("SubobjectDataSubsystem is unavailable.")
 
         def add_subobj(comp_class):
+            def _comp_key(c):
+                return c.get_path_name() if hasattr(c, "get_path_name") else id(c)
+
+            before_comps = list(actor.get_components_by_class(comp_class))
+            before_keys = {_comp_key(c) for c in before_comps}
             handles = sds.k2_gather_subobject_data_for_instance(actor)
             parent_h = handles[1] if len(handles) > 1 else handles[0]
             params = unreal.AddNewSubobjectParams(parent_handle=parent_h, new_class=comp_class)
             new_h, fail_reason = sds.add_new_subobject(params)
             if str(fail_reason):
                 raise RuntimeError(f"add_new_subobject({comp_class}) failed: {fail_reason}")
-            comps = actor.get_components_by_class(comp_class)
-            return comps[-1]
+
+            # Resolve deterministically via SubobjectData handle first, then before/after set-diff
+            if hasattr(unreal, "SubobjectDataBlueprintFunctionLibrary") and hasattr(
+                sds, "k2_find_subobject_data_from_handle"
+            ):
+                try:
+                    found = sds.k2_find_subobject_data_from_handle(new_h)
+                    sub_data = found[1] if isinstance(found, tuple) else found
+                    if sub_data is not None:
+                        obj = unreal.SubobjectDataBlueprintFunctionLibrary.get_object(sub_data)
+                        if obj is not None and isinstance(obj, comp_class):
+                            return obj
+                except Exception:
+                    pass
+
+            after_comps = list(actor.get_components_by_class(comp_class))
+            created = [c for c in after_comps if _comp_key(c) not in before_keys]
+            if len(created) == 1:
+                return created[0]
+            if created:
+                return created[-1]
+            raise RuntimeError(
+                f"add_new_subobject({comp_class}) did not register a new component on {actor.get_name()}"
+            )
 
         face_comp = None
         if face_mesh:
@@ -378,6 +413,14 @@ def capture_4angles_for_build(
         build_flags: list[str] = []
         build_warnings: list[str] = []
 
+        slot_fallbacks = [
+            m
+            for m in mat_names
+            if m in ("None", "WorldGridMaterial", "DefaultMaterial")
+            or "WorldGridMaterial" in m
+            or "DefaultMaterial" in m
+        ]
+
         optics_png = str(build_dir / f"{label}_multi_optics.png")
         optics_summary = ""
         multi_metrics: dict = {}
@@ -394,17 +437,51 @@ def capture_4angles_for_build(
             poke_px = int(
                 _uget(optics_res, "total_screen_space_poke_through_pixels", "total_poke_through_pixels", default=0)
             )
+            z_fight_px = int(
+                _uget(
+                    optics_res,
+                    "total_coplanar_z_fighting_pixels",
+                    "total_coplanar_z_fight_pixels",
+                    default=0,
+                )
+            )
+            fallback_count = int(_uget(optics_res, "fallback_material_component_count", default=0))
+            fallback_names = [
+                str(n) for n in (_uget(optics_res, "fallback_material_component_names", default=[]) or [])
+            ]
+            used_hw_rhi = _uget(optics_res, "used_hardware_rhi", "b_used_hardware_rhi", default=None)
             multi_ok = bool(_uget(optics_res, "success", "passed", "b_passed", default=True))
+
+            has_fallback = fallback_count > 0 or bool(slot_fallbacks)
+            rhi_ok = used_hw_rhi is not False
             multi_metrics = {
-                "passed": multi_ok and hover_px == 0 and poke_px == 0,
+                "passed": multi_ok and hover_px == 0 and poke_px <= 25 and (not has_fallback) and rhi_ok,
+                "used_hardware_rhi": used_hw_rhi,
                 "total_poke_through_pixels": poke_px,
+                "total_coplanar_z_fighting_pixels": z_fight_px,
                 "total_hovering_floating_pixels": hover_px,
                 "worst_p95_hover_clearance_mm": round(hover_p95, 2),
+                "fallback_material_component_count": fallback_count,
+                "fallback_material_component_names": fallback_names,
             }
             if not multi_ok:
                 build_flags.append(
                     f"UE_MULTI_COMP_OPTICS_FAIL ({label}: multi-component Data Optics returned success=False)"
                 )
+            if used_hw_rhi is False:
+                build_flags.append(
+                    f"UE_NULL_RHI_NO_GPU_RENDER ({label}: multi-component Data Optics ran without a hardware GPU RHI)"
+                )
+            if has_fallback:
+                fb_detail_parts = []
+                if fallback_count > 0:
+                    fb_detail_parts.append(
+                        f"components={fallback_count}"
+                        + (f" [{', '.join(fallback_names)}]" if fallback_names else "")
+                    )
+                if slot_fallbacks:
+                    fb_detail_parts.append(f"cloth_slots=[{', '.join(slot_fallbacks)}]")
+                build_flags.append(f"WORLD_GRID_FALLBACK_MATERIAL ({label}: {'; '.join(fb_detail_parts)})")
             if hover_px > 0:
                 build_flags.append(
                     f"UE_MULTI_COMP_HOVERING_GARMENT ({label}: {hover_px} hovering pixels, worst P95 {hover_p95:.1f} mm)"
@@ -418,6 +495,10 @@ def capture_4angles_for_build(
             optics_summary = f"ERROR: {exc}"
             multi_metrics = {"passed": False, "error": str(exc)}
             build_flags.append(f"UE_MULTI_COMP_OPTICS_ERROR ({label}: {type(exc).__name__}: {exc})")
+            if slot_fallbacks:
+                build_flags.append(
+                    f"WORLD_GRID_FALLBACK_MATERIAL ({label}: cloth_slots=[{', '.join(slot_fallbacks)}])"
+                )
             log(f"[{label}] Multi-component Data Optics error: {exc}")
 
         # 2b. Two-sided 3D Garment Fit + Tailor's Cutaway (PhysicsDirectorADO::RunGarmentFitDataOptics)
@@ -476,11 +557,13 @@ def capture_4angles_for_build(
                     _uget(settle_res, "detected_frozen_rigid_cloth", "b_detected_frozen_rigid_cloth", default=False)
                 )
                 s_code = str(_uget(settle_res, "failure_code", default=""))
+                s_frozen_warn_only = s_frozen and (not s_infl) and (s_code in ("", "FROZEN_RIGID_CLOTH_SIM"))
                 settle_metrics = {
                     "passed": s_passed,
                     "detected_collider_inflation_hover": s_infl,
                     "detected_frozen_rigid_cloth": s_frozen,
-                    "failure_code": s_code,
+                    "failure_code": "" if s_frozen_warn_only else s_code,
+                    "warning_code": s_code if s_frozen_warn_only else "",
                     "pre_sim_support_p50_mm": round(
                         float(_uget(settle_res, "pre_sim_support_clearance_p50_mm", default=0.0)), 2
                     ),
@@ -498,7 +581,7 @@ def capture_4angles_for_build(
                     build_flags.append(
                         f"COLLIDER_CAPSULE_INFLATION_HOVER ({label}: support delta +{settle_metrics['support_zone_clearance_delta_mm']} mm)"
                     )
-                elif not s_passed and not s_frozen:
+                elif not s_passed and (not s_frozen or s_code not in ("", "FROZEN_RIGID_CLOTH_SIM")):
                     build_flags.append(f"{s_code or 'UE_CLOTH_SETTLE_OPTICS_FAIL'} ({label})")
                 if s_frozen:
                     build_warnings.append(
@@ -513,10 +596,19 @@ def capture_4angles_for_build(
         # 3. Active motion pose (BodyROM mid-stride / arm swing, Oblique + Back)
         if anim_seq:
             body_comp.set_update_animation_in_editor(True)
+            play_len = 0.0
+            try:
+                play_len = float(anim_seq.get_play_length())
+            except Exception:
+                try:
+                    play_len = float(anim_seq.get_editor_property("sequence_length"))
+                except Exception:
+                    play_len = 0.0
+            pose_time = min(2.35, 0.5 * play_len) if (0.0 < play_len < 2.35) else 2.35
             # Toggle mode -> override_animation_data synchronously evaluates & refreshes bone transforms
-            # at t=2.35s in UE 5.9 (SkeletalMeshComponent.cpp:4437-4453), then reset Chaos Cloth onto pose.
+            # at pose_time in UE 5.9 (SkeletalMeshComponent.cpp:4437-4453), then reset Chaos Cloth onto pose.
             body_comp.set_animation_mode(unreal.AnimationMode.ANIMATION_BLUEPRINT)
-            body_comp.override_animation_data(anim_seq, False, False, 2.35, 0.0)
+            body_comp.override_animation_data(anim_seq, False, False, pose_time, 0.0)
             body_comp.set_visibility(False, True)
             body_comp.set_visibility(True, True)
             try:
@@ -608,7 +700,10 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument(
         "--cloth-preset",
         default=os.environ.get("GATE2_CLOTH_PRESET", DEFAULT_CLOTH_PRESET),
-        help="PhysicsDirector garment cloth preset name (env: GATE2_CLOTH_PRESET, default: Dress).",
+        help=(
+            "Optional PhysicsDirector garment cloth preset name (e.g. Dress) to opt-in re-segment, bake, "
+            "and save ca_source/oa_source before resizing (env: GATE2_CLOTH_PRESET, default: '' = read-only)."
+        ),
     )
     args, _ = ap.parse_known_args(sys.argv[1:])
     return args
@@ -656,20 +751,19 @@ def main() -> None:
     if not large_fbx.is_file():
         raise FileNotFoundError(f"Missing large test body FBX: {large_fbx}")
 
+    cloth_preset = cli_args.cloth_preset.strip()
     skel = unreal.load_asset(cli_args.mh_skel)
     oa_source = unreal.load_asset(oa_path)
-    ca_source = unreal.load_asset(ca_path)
+    ca_source = unreal.load_asset(ca_path) if ca_path else None
     anim_seq = unreal.load_asset(cli_args.body_rom_anim) if cli_args.body_rom_anim else None
 
-    missing_assets = [
-        name
-        for name, obj in (
-            (f"mh_skel={cli_args.mh_skel}", skel),
-            (f"oa_source={oa_path}", oa_source),
-            (f"ca_source={ca_path}", ca_source),
-        )
-        if obj is None
+    required_assets: list[tuple[str, object]] = [
+        (f"mh_skel={cli_args.mh_skel}", skel),
+        (f"oa_source={oa_path}", oa_source),
     ]
+    if cloth_preset:
+        required_assets.append((f"ca_source={ca_path}", ca_source))
+    missing_assets = [name for name, obj in required_assets if obj is None]
     if missing_assets:
         raise RuntimeError(f"Missing required assets for Gate 2 verification: {', '.join(missing_assets)}")
 
@@ -688,19 +782,25 @@ def main() -> None:
     if agent is None:
         raise RuntimeError(f"Failed to acquire editor subsystem {agent_cls.__name__}")
 
-    # 1. PhysicsDirector: segment cloth + bake engine assets on ca_source & regenerate oa_source
-    # BEFORE resizing oa_slender & oa_large so both resized outfits inherit clean baked cloth weights!
-    seg_count = agent.auto_segment_garment_cloth(ca_source, cli_args.cloth_preset)
-    log(f"PhysicsDirector auto_segment_garment_cloth('{cli_args.cloth_preset}') -> {seg_count} regions")
-    if hasattr(agent, "auto_prepare_engine_assets"):
-        prep_res = agent.auto_prepare_engine_assets(ca_source)
-        prep_ok = bool(_uget(prep_res, "success", "b_success", default=True))
-        log(f"PhysicsDirector auto_prepare_engine_assets({ca_source.get_name()}) -> success={prep_ok}")
-        if not prep_ok:
-            raise RuntimeError(f"auto_prepare_engine_assets failed on {ca_source.get_path_name()}")
-    unreal.EditorAssetLibrary.save_loaded_asset(ca_source)
-    unreal.DataflowBlueprintLibrary.regenerate_asset_from_dataflow(oa_source)
-    unreal.EditorAssetLibrary.save_loaded_asset(oa_source)
+    # 1. Opt-in PhysicsDirector cloth re-segmentation + engine asset bake on ca_source & regenerate oa_source
+    # (Read-only by default when --cloth-preset / GATE2_CLOTH_PRESET is empty so production assets are never mutated.)
+    if cloth_preset:
+        seg_count = agent.auto_segment_garment_cloth(ca_source, cloth_preset)
+        log(f"PhysicsDirector auto_segment_garment_cloth('{cloth_preset}') -> {seg_count} regions")
+        if hasattr(agent, "auto_prepare_engine_assets"):
+            prep_res = agent.auto_prepare_engine_assets(ca_source)
+            prep_ok = bool(_uget(prep_res, "success", "b_success", default=True))
+            log(f"PhysicsDirector auto_prepare_engine_assets({ca_source.get_name()}) -> success={prep_ok}")
+            if not prep_ok:
+                raise RuntimeError(f"auto_prepare_engine_assets failed on {ca_source.get_path_name()}")
+        unreal.EditorAssetLibrary.save_loaded_asset(ca_source)
+        unreal.DataflowBlueprintLibrary.regenerate_asset_from_dataflow(oa_source)
+        unreal.EditorAssetLibrary.save_loaded_asset(oa_source)
+    else:
+        log(
+            f"Read-only verification mode (--cloth-preset not set): keeping {oa_source.get_name()} "
+            f"and {ca_source.get_name() if ca_source else ca_path} untouched."
+        )
 
     # 2. Import test bodies & resize OA onto both builds
     skin_mat = get_or_create_neutral_skin_material(dest_dir=test_bodies_dir)

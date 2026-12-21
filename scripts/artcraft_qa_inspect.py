@@ -100,38 +100,59 @@ def _ensure_rgb(arr: np.ndarray) -> np.ndarray:
     return np.repeat(arr[:, :, :1], 3, axis=2)
 
 
-def load_image_float(path: Path, is_srgb_color: bool = False) -> np.ndarray:
-    """
-    Load 8-bit, 16-bit, or float32 image into float32 numpy array in [0..1] (shape HxWxC, C in {1,3,4}).
-    If `is_srgb_color` is True, converts sRGB display values into scene-linear reflectance.
-    """
-    with Image.open(path) as img:
-        if img.mode in ("P", "PA"):
-            target_mode = "RGBA" if ("transparency" in img.info or img.mode == "PA") else "RGB"
-            img = img.convert(target_mode)
-        elif img.mode == "CMYK":
-            img = img.convert("RGB")
-        elif img.mode == "1":
-            img = img.convert("L")
-        arr_raw = np.array(img)
+def _dumps_json(obj: Any) -> str:
+    """Serialize report dicts as strict JSON (forbidding NaN/Infinity leakage)."""
+    return json.dumps(obj, indent=2, allow_nan=False)
 
-    if arr_raw.dtype == np.uint16:
+
+def _pil_to_float_array(img: Image.Image) -> tuple[np.ndarray, int]:
+    """
+    Convert an open PIL Image to float32 HxWxC in [0..1] (C in {1, 3, 4}), handling 16-bit
+    big/little-endian (`I;16B`, `I;16L`, `I;16`), signed int32 (`I`), float32 (`F`), and
+    alternate color/premultiplied modes (`YCbCr`, `LAB`, `HSV`, `RGBX`, `RGBa`, `La`, `CMYK`).
+    Returns `(arr, nonfinite_count)`.
+    """
+    if img.mode in ("P", "PA"):
+        target_mode = "RGBA" if ("transparency" in img.info or img.mode == "PA") else "RGB"
+        img = img.convert(target_mode)
+    elif img.mode in ("CMYK", "YCbCr", "LAB", "HSV", "RGBX"):
+        img = img.convert("RGB")
+    elif img.mode == "RGBa":
+        img = img.convert("RGBA")
+    elif img.mode == "La":
+        img = img.convert("LA").convert("RGBA")
+    elif img.mode == "1":
+        img = img.convert("L")
+    arr_raw = np.array(img)
+
+    nonfinite_count = 0
+    if arr_raw.dtype.kind == "u" and arr_raw.dtype.itemsize == 2:
         arr = arr_raw.astype(np.float32) / 65535.0
-    elif arr_raw.dtype == np.int32:
-        # PIL sometimes loads 16-bit grayscale PNG (`I`) as int32 [0..65535]
-        max_v = float(arr_raw.max()) if arr_raw.size > 0 else 255.0
-        denom = 65535.0 if max_v > 255.0 else 255.0
-        arr = np.clip(arr_raw.astype(np.float32) / denom, 0.0, 1.0)
-    elif arr_raw.dtype == np.uint8:
+    elif arr_raw.dtype.kind == "i":
+        # PIL loads 16-bit grayscale PNG (`I`) as int32 [0..65535]; divide unconditionally so dark 16-bit maps stay dark
+        arr = np.clip(arr_raw.astype(np.float32) / 65535.0, 0.0, 1.0)
+    elif arr_raw.dtype.kind == "u" and arr_raw.dtype.itemsize == 1:
         arr = arr_raw.astype(np.float32) / 255.0
+    elif arr_raw.dtype.kind == "u":
+        max_u = float((1 << (8 * arr_raw.dtype.itemsize)) - 1)
+        arr = np.clip(arr_raw.astype(np.float32) / max_u, 0.0, 1.0)
     else:
-        arr = arr_raw.astype(np.float32)
+        arr_f = arr_raw.astype(np.float32)
+        nonfinite_count = int(np.sum(~np.isfinite(arr_f)))
+        arr = np.nan_to_num(arr_f, nan=0.0, posinf=1.0, neginf=0.0)
 
     if arr.ndim == 2:
         arr = arr[:, :, None]
     elif arr.ndim == 3 and arr.shape[2] == 2:
         # Grayscale + Alpha -> expand to RGBA
         arr = np.concatenate([np.repeat(arr[:, :, :1], 3, axis=2), arr[:, :, 1:2]], axis=2)
+    return arr, nonfinite_count
+
+
+def _load_image_float_checked(path: Path, is_srgb_color: bool = False) -> tuple[np.ndarray, int]:
+    """Load image into float32 [0..1] (HxWxC) and return `(arr, nonfinite_texel_count)`."""
+    with Image.open(path) as img:
+        arr, nonfinite_count = _pil_to_float_array(img)
 
     if is_srgb_color:
         arr = arr.copy()
@@ -139,13 +160,75 @@ def load_image_float(path: Path, is_srgb_color: bool = False) -> np.ndarray:
             arr[:, :, :3] = srgb_to_linear(arr[:, :, :3])
         else:
             arr[:, :, :1] = srgb_to_linear(arr[:, :, :1])
+    return arr, nonfinite_count
+
+
+def load_image_float(path: Path, is_srgb_color: bool = False) -> np.ndarray:
+    """
+    Load 8-bit, 16-bit, or float32 image into float32 numpy array in [0..1] (shape HxWxC, C in {1,3,4}).
+    If `is_srgb_color` is True, converts sRGB display values into scene-linear reflectance.
+    """
+    arr, _ = _load_image_float_checked(path, is_srgb_color=is_srgb_color)
     return arr
 
 
-def discover_pbr_maps(folder: Path) -> dict[str, Path]:
-    """Auto-classify exported PBR texture files inside `folder` by semantic usage."""
+def _open_pil_rgba_u8(path: Path) -> Image.Image:
+    """
+    Open an image as 8-bit RGBA, properly scaling `I;16`/`I;16B`/`I;16L`/`I`/`F` modes to `[0..255]`
+    uint8 before RGBA conversion instead of letting Pillow clamp values >= 255 to 255.
+    """
+    with Image.open(path) as img:
+        mode = img.mode
+        if mode.startswith("I") or mode == "F":
+            arr, _ = _pil_to_float_array(img)
+            u8 = np.round(np.clip(arr, 0.0, 1.0) * 255.0).astype(np.uint8)
+            if u8.shape[2] == 1:
+                g = u8[:, :, 0]
+                rgba_u8 = np.stack([g, g, g, np.full_like(g, 255)], axis=2)
+            elif u8.shape[2] == 3:
+                rgba_u8 = np.concatenate([u8, np.full((*u8.shape[:2], 1), 255, dtype=np.uint8)], axis=2)
+            else:
+                rgba_u8 = u8[:, :, :4]
+            return Image.fromarray(rgba_u8, mode="RGBA")
+        if mode == "La":
+            return img.convert("LA").convert("RGBA")
+        if mode in ("CMYK", "YCbCr", "LAB", "HSV", "RGBX"):
+            return img.convert("RGB").convert("RGBA")
+        return img.convert("RGBA")
+
+
+def discover_pbr_maps(
+    folder: Path,
+    material_filter: str | None = None,
+    exclude_paths: set[Path] | None = None,
+) -> dict[str, Path]:
+    """
+    Auto-classify exported PBR texture files inside `folder` by semantic usage.
+    When `material_filter` is set, only files whose stem contains `material_filter` (case-insensitive)
+    are considered (exact token/segment matches prioritized over substring matches).
+    When `exclude_paths` is set, those resolved paths are skipped (e.g. an exported layer mask).
+    """
     exts = {".png", ".tif", ".tiff", ".tga", ".bmp", ".webp", ".jpg", ".jpeg"}
-    files = sorted([p for p in folder.iterdir() if p.is_file() and p.suffix.lower() in exts])
+    excluded = {p.resolve() for p in exclude_paths} if exclude_paths else set()
+    files = sorted(
+        [
+            p
+            for p in folder.iterdir()
+            if p.is_file() and p.suffix.lower() in exts and p.resolve() not in excluded
+        ]
+    )
+    mf = (material_filter or "").strip().lower()
+    if mf:
+        exact_pat = re.compile(rf"(?:^|[_\-\s.]){re.escape(mf)}(?:$|[_\-\s.])")
+        matched_files = [p for p in files if mf in p.stem.lower()]
+        matched_files.sort(
+            key=lambda p: (
+                0 if exact_pat.search(p.stem.lower()) else 1,
+                len(p.stem),
+                p.name.lower(),
+            )
+        )
+        files = matched_files
     found: dict[str, Path] = {}
 
     token_map: dict[str, str] = {
@@ -295,6 +378,7 @@ class TextureOpticsReport:
     detected_normal_convention: str
     uv_seam_world_normal_median_deg: float
     uv_seam_world_normal_p90_deg: float
+    matched_material: str = "ALL"
     mask_file: str = ""
     mask_active_coverage_pct: float = -1.0
     mask_mean_on_uv: float = -1.0
@@ -344,6 +428,8 @@ def compute_channel_optics(
     scalar_img: np.ndarray,
     active_mask: np.ndarray | None = None,
     compute_tiling: bool = True,
+    tile_x: bool = True,
+    tile_y: bool = True,
 ) -> ChannelOptics:
     """Compute distribution, clipping, periodic wrap seam ratio, and 8x8 macro-blotch ratio."""
     h, w = scalar_img.shape[:2]
@@ -360,23 +446,28 @@ def compute_channel_optics(
 
     seam_ratio = 1.0
     blotch_ratio = 0.0
-    if compute_tiling and w >= 16 and h >= 16:
-        # Compare periodic wrap jump |col[0] - col[W-1]| to immediate interior neighbor step
-        wrap_x = float(np.mean(np.abs(scalar_img[:, 0] - scalar_img[:, -1])))
-        inner_x = 0.5 * (
-            float(np.mean(np.abs(scalar_img[:, 1] - scalar_img[:, 0])))
-            + float(np.mean(np.abs(scalar_img[:, -1] - scalar_img[:, -2])))
-        )
-        # Add noise floor (0.004) so near-constant smooth channels don't divide by ~0
-        rx = (wrap_x + 0.003) / (inner_x + 0.003)
+    if compute_tiling and (tile_x or tile_y) and w >= 16 and h >= 16:
+        # Compare periodic wrap jump |col[0] - col[W-1]| and/or |row[0] - row[H-1]| to interior neighbor step
+        ratios: list[float] = []
+        if tile_x:
+            wrap_x = float(np.mean(np.abs(scalar_img[:, 0] - scalar_img[:, -1])))
+            inner_x = 0.5 * (
+                float(np.mean(np.abs(scalar_img[:, 1] - scalar_img[:, 0])))
+                + float(np.mean(np.abs(scalar_img[:, -1] - scalar_img[:, -2])))
+            )
+            # Add noise floor (0.003) so near-constant smooth channels don't divide by ~0
+            ratios.append((wrap_x + 0.003) / (inner_x + 0.003))
 
-        wrap_y = float(np.mean(np.abs(scalar_img[0, :] - scalar_img[-1, :])))
-        inner_y = 0.5 * (
-            float(np.mean(np.abs(scalar_img[1, :] - scalar_img[0, :])))
-            + float(np.mean(np.abs(scalar_img[-1, :] - scalar_img[-2, :])))
-        )
-        ry = (wrap_y + 0.003) / (inner_y + 0.003)
-        seam_ratio = max(rx, ry)
+        if tile_y:
+            wrap_y = float(np.mean(np.abs(scalar_img[0, :] - scalar_img[-1, :])))
+            inner_y = 0.5 * (
+                float(np.mean(np.abs(scalar_img[1, :] - scalar_img[0, :])))
+                + float(np.mean(np.abs(scalar_img[-1, :] - scalar_img[-2, :])))
+            )
+            ratios.append((wrap_y + 0.003) / (inner_y + 0.003))
+
+        if ratios:
+            seam_ratio = max(ratios)
 
         # 8x8 macro-block variance ratio (flags big single blotches that tile visibly)
         gh, gw = (h // 8) * 8, (w // 8) * 8
@@ -404,14 +495,23 @@ def compute_channel_optics(
 # ---------------------------------------------------------------------------
 # LENS 1: MaterialCraft Procedural PBR Inspector (`--mode material`)
 # ---------------------------------------------------------------------------
-def run_material_optics(in_dir: Path, out_dir: Path) -> MaterialOpticsReport:
-    maps = discover_pbr_maps(in_dir)
+def run_material_optics(
+    in_dir: Path,
+    out_dir: Path,
+    material_filter: str = "",
+    tile_x: bool = True,
+    tile_y: bool = True,
+) -> MaterialOpticsReport:
+    maps = discover_pbr_maps(in_dir, material_filter=material_filter or None)
     rep = MaterialOpticsReport(status="PASS", mode="material", input_dir=str(in_dir))
     if not maps:
         rep.status = "FAIL"
-        rep.flags.append(f"NO_PBR_MAPS_FOUND_IN_DIR ({in_dir})")
+        if material_filter.strip():
+            rep.flags.append(f"NO_PBR_MAPS_MATCHING_MATERIAL ({material_filter.strip()} in {in_dir})")
+        else:
+            rep.flags.append(f"NO_PBR_MAPS_FOUND_IN_DIR ({in_dir})")
         out_dir.mkdir(parents=True, exist_ok=True)
-        (out_dir / "artcraft_optics_report.json").write_text(json.dumps(asdict(rep), indent=2), encoding="utf-8")
+        (out_dir / "artcraft_optics_report.json").write_text(_dumps_json(asdict(rep)), encoding="utf-8")
         return rep
 
     bc_lin: np.ndarray | None = None
@@ -420,71 +520,89 @@ def run_material_optics(in_dir: Path, out_dir: Path) -> MaterialOpticsReport:
     norm_arr: np.ndarray | None = None
     height_arr: np.ndarray | None = None
 
+    def _load_pbr(p: Path, is_srgb: bool = False) -> np.ndarray:
+        arr, nonfin = _load_image_float_checked(p, is_srgb_color=is_srgb)
+        if nonfin > 0:
+            rep.warnings.append(f"NON_FINITE_FLOAT_TEXELS_SANITIZED ({p.name}: {nonfin} NaN/Inf texels replaced)")
+        return arr
+
     if "baseColor" in maps:
         p = maps["baseColor"]
-        rgba = load_image_float(p, is_srgb_color=True)
+        rgba = _load_pbr(p, is_srgb=True)
         bc_lin = _ensure_rgb(rgba)
         lum = 0.2126 * bc_lin[:, :, 0] + 0.7152 * bc_lin[:, :, 1] + 0.0722 * bc_lin[:, :, 2]
-        rep.channels.append(compute_channel_optics("baseColor", p.name, lum, compute_tiling=True))
+        rep.channels.append(compute_channel_optics("baseColor", p.name, lum, compute_tiling=True, tile_x=tile_x, tile_y=tile_y))
 
     if "orm" in maps:
         p = maps["orm"]
-        orm = load_image_float(p, is_srgb_color=False)
+        orm = _load_pbr(p, is_srgb=False)
         if orm.shape[2] >= 3:
             if "ambientOcclusion" not in maps:
-                rep.channels.append(compute_channel_optics("ambientOcclusion", f"{p.name}[R]", orm[:, :, 0]))
+                rep.channels.append(
+                    compute_channel_optics("ambientOcclusion", f"{p.name}[R]", orm[:, :, 0], tile_x=tile_x, tile_y=tile_y)
+                )
             if "roughness" not in maps:
                 rough_arr = orm[:, :, 1]
-                rep.channels.append(compute_channel_optics("roughness", f"{p.name}[G]", rough_arr))
+                rep.channels.append(
+                    compute_channel_optics("roughness", f"{p.name}[G]", rough_arr, tile_x=tile_x, tile_y=tile_y)
+                )
             if "metallic" not in maps:
                 metal_arr = orm[:, :, 2]
-                rep.channels.append(compute_channel_optics("metallic", f"{p.name}[B]", metal_arr))
+                rep.channels.append(
+                    compute_channel_optics("metallic", f"{p.name}[B]", metal_arr, tile_x=tile_x, tile_y=tile_y)
+                )
+        else:
+            rep.flags.append(
+                f"INVALID_PACKED_ORM_CHANNEL_COUNT ({p.name} has {orm.shape[2]} channel(s); packed ORM requires 3 RGB channels)"
+            )
 
     if "roughness" in maps:
         p = maps["roughness"]
-        rough_arr = load_image_float(p, is_srgb_color=False)[:, :, 0]
-        rep.channels.append(compute_channel_optics("roughness", p.name, rough_arr))
+        rough_arr = _load_pbr(p, is_srgb=False)[:, :, 0]
+        rep.channels.append(compute_channel_optics("roughness", p.name, rough_arr, tile_x=tile_x, tile_y=tile_y))
 
     if "metallic" in maps:
         p = maps["metallic"]
-        metal_arr = load_image_float(p, is_srgb_color=False)[:, :, 0]
-        rep.channels.append(compute_channel_optics("metallic", p.name, metal_arr))
+        metal_arr = _load_pbr(p, is_srgb=False)[:, :, 0]
+        rep.channels.append(compute_channel_optics("metallic", p.name, metal_arr, tile_x=tile_x, tile_y=tile_y))
 
     if "height" in maps:
         p = maps["height"]
-        height_arr = load_image_float(p, is_srgb_color=False)[:, :, 0]
-        rep.channels.append(compute_channel_optics("height", p.name, height_arr))
+        height_arr = _load_pbr(p, is_srgb=False)[:, :, 0]
+        rep.channels.append(compute_channel_optics("height", p.name, height_arr, tile_x=tile_x, tile_y=tile_y))
 
     if "ambientOcclusion" in maps:
         p = maps["ambientOcclusion"]
-        ao_arr = load_image_float(p, is_srgb_color=False)[:, :, 0]
-        rep.channels.append(compute_channel_optics("ambientOcclusion", p.name, ao_arr))
+        ao_arr = _load_pbr(p, is_srgb=False)[:, :, 0]
+        rep.channels.append(compute_channel_optics("ambientOcclusion", p.name, ao_arr, tile_x=tile_x, tile_y=tile_y))
 
     if "normal" in maps:
         p = maps["normal"]
-        n_raw = _ensure_rgb(load_image_float(p, is_srgb_color=False))
+        n_raw = _ensure_rgb(_load_pbr(p, is_srgb=False))
         norm_arr = n_raw * 2.0 - 1.0
         n_mag = np.linalg.norm(norm_arr, axis=2)
         xy_tilt = np.hypot(norm_arr[:, :, 0], norm_arr[:, :, 1])
-        ch_opt = compute_channel_optics("normal_tilt", p.name, xy_tilt, compute_tiling=True)
-        # Check wrap seam directly on both nx and ny across both X and Y borders
+        ch_opt = compute_channel_optics("normal_tilt", p.name, xy_tilt, compute_tiling=True, tile_x=tile_x, tile_y=tile_y)
+        # Check wrap seam directly on both nx and ny across enabled X and/or Y borders
         nh, nw = norm_arr.shape[:2]
-        if nh >= 2 and nw >= 2:
+        if (tile_x or tile_y) and nh >= 2 and nw >= 2:
             wrap_ratios = [ch_opt.tile_wrap_seam_ratio]
             for c_idx in (0, 1):
-                wx = float(np.mean(np.abs(norm_arr[:, 0, c_idx] - norm_arr[:, -1, c_idx])))
-                ix = 0.5 * (
-                    float(np.mean(np.abs(norm_arr[:, 1, c_idx] - norm_arr[:, 0, c_idx])))
-                    + float(np.mean(np.abs(norm_arr[:, -1, c_idx] - norm_arr[:, -2, c_idx])))
-                )
-                wrap_ratios.append((wx + 0.004) / (ix + 0.004))
+                if tile_x:
+                    wx = float(np.mean(np.abs(norm_arr[:, 0, c_idx] - norm_arr[:, -1, c_idx])))
+                    ix = 0.5 * (
+                        float(np.mean(np.abs(norm_arr[:, 1, c_idx] - norm_arr[:, 0, c_idx])))
+                        + float(np.mean(np.abs(norm_arr[:, -1, c_idx] - norm_arr[:, -2, c_idx])))
+                    )
+                    wrap_ratios.append((wx + 0.004) / (ix + 0.004))
 
-                wy = float(np.mean(np.abs(norm_arr[0, :, c_idx] - norm_arr[-1, :, c_idx])))
-                iy = 0.5 * (
-                    float(np.mean(np.abs(norm_arr[1, :, c_idx] - norm_arr[0, :, c_idx])))
-                    + float(np.mean(np.abs(norm_arr[-1, :, c_idx] - norm_arr[-2, :, c_idx])))
-                )
-                wrap_ratios.append((wy + 0.004) / (iy + 0.004))
+                if tile_y:
+                    wy = float(np.mean(np.abs(norm_arr[0, :, c_idx] - norm_arr[-1, :, c_idx])))
+                    iy = 0.5 * (
+                        float(np.mean(np.abs(norm_arr[1, :, c_idx] - norm_arr[0, :, c_idx])))
+                        + float(np.mean(np.abs(norm_arr[-1, :, c_idx] - norm_arr[-2, :, c_idx])))
+                    )
+                    wrap_ratios.append((wy + 0.004) / (iy + 0.004))
             ch_opt.tile_wrap_seam_ratio = round(max(wrap_ratios), 3)
         rep.channels.append(ch_opt)
         bad_unit = float(np.mean((n_mag < 0.80) | (n_mag > 1.20)) * 100.0)
@@ -492,6 +610,11 @@ def run_material_optics(in_dir: Path, out_dir: Path) -> MaterialOpticsReport:
             rep.flags.append(f"INVALID_NON_UNIT_NORMALS ({bad_unit:.1f}% texels outside |N| in 0.8..1.2)")
         if ch_opt.std_dev < 0.010 and ch_opt.max_val < 0.025:
             rep.warnings.append("FLAT_BLANK_NORMAL_MAP (near-zero XY normal relief)")
+
+    if len(rep.channels) == 0:
+        rep.flags.append(
+            f"NO_INSPECTABLE_PBR_CHANNELS (discovered {', '.join(sorted(maps.keys()))} in {in_dir}, but 0 auditable PBR channels)"
+        )
 
     # Evaluate channel-level & cross-channel PBR rules
     for ch in rep.channels:
@@ -568,13 +691,20 @@ def run_material_optics(in_dir: Path, out_dir: Path) -> MaterialOpticsReport:
     src_img = Image.fromarray(bc_srgb).resize((panel_sz, panel_sz), Image.Resampling.BILINEAR)
     src_np = np.array(src_img)
 
-    # Panel 1: Roll by (H/2, W/2) so wrap seams intersect dead-center
-    shifted = np.roll(np.roll(src_np, panel_sz // 2, axis=0), panel_sz // 2, axis=1)
+    # Panel 1: Roll along enabled tiling axes so wrap seams intersect dead-center
+    shift_y = panel_sz // 2 if tile_y else 0
+    shift_x = panel_sz // 2 if tile_x else 0
+    shifted = np.roll(np.roll(src_np, shift_y, axis=0), shift_x, axis=1)
     p1 = Image.fromarray(shifted)
     d1 = ImageDraw.Draw(p1)
     mid = panel_sz // 2
-    # Draw edge-tick markers pointing at the wrap seam cross without covering the center pixels
-    for seg in ((0, mid, 26, mid), (panel_sz - 26, mid, panel_sz, mid), (mid, 0, mid, 26), (mid, panel_sz - 26, mid, panel_sz)):
+    # Draw edge-tick markers pointing at the enabled wrap seam axes without covering the center pixels
+    ticks: list[tuple[int, int, int, int]] = []
+    if tile_y:
+        ticks.extend([(0, mid, 26, mid), (panel_sz - 26, mid, panel_sz, mid)])
+    if tile_x:
+        ticks.extend([(mid, 0, mid, 26), (mid, panel_sz - 26, mid, panel_sz)])
+    for seg in ticks:
         d1.line(seg, fill=(250, 90, 90), width=2)
     d1.text((10, 8), "WRAP SEAM CROSSHAIR (SHIFTED 50%)", fill=(240, 244, 250))
     canvas.paste(p1, (0, banner_h))
@@ -631,7 +761,7 @@ def run_material_optics(in_dir: Path, out_dir: Path) -> MaterialOpticsReport:
     out_dir.mkdir(parents=True, exist_ok=True)
     canvas.save(out_png)
     rep.contact_sheet_path = str(out_png)
-    (out_dir / "artcraft_optics_report.json").write_text(json.dumps(asdict(rep), indent=2), encoding="utf-8")
+    (out_dir / "artcraft_optics_report.json").write_text(_dumps_json(asdict(rep)), encoding="utf-8")
     return rep
 
 
@@ -743,7 +873,8 @@ def _extract_mesh_uv_and_3d_tris(
             mat_idx = data["mat_idx"].copy()
             mat_names = [str(x) for x in data["mat_names"].tolist()]
 
-    chosen_mat = material_filter.strip()
+    explicit_mat = material_filter.strip()
+    chosen_mat = explicit_mat
     # Auto-detect TextureCraft per-Texture-Set export (`<mesh>_<MaterialName>_<Channel>.png`) on multi-material meshes
     if not chosen_mat and len(mat_names) > 1 and map_filenames:
         joined_files = " ".join(f.lower() for f in map_filenames)
@@ -752,11 +883,18 @@ def _extract_mesh_uv_and_3d_tris(
             chosen_mat = matches[0]
 
     if chosen_mat:
-        target_ids = [i for i, m in enumerate(mat_names) if m.lower() == chosen_mat.lower() or chosen_mat.lower() in m.lower()]
+        chosen_lower = chosen_mat.lower()
+        # Prioritize exact case-insensitive slot match before falling back to substring match
+        exact_ids = [i for i, m in enumerate(mat_names) if m.lower() == chosen_lower]
+        target_ids = exact_ids if exact_ids else [i for i, m in enumerate(mat_names) if chosen_lower in m.lower()]
         if target_ids:
             keep = np.isin(mat_idx, target_ids)
             if np.any(keep):
                 return pos[keep], uv[keep], nrm[keep], mat_names[target_ids[0]]
+        if explicit_mat:
+            raise ValueError(
+                f"Material filter '{explicit_mat}' matched no material slots in {mesh_path.name} (available: {mat_names})"
+            )
 
     return pos, uv, nrm, "ALL"
 
@@ -785,9 +923,10 @@ def _rasterize_uv_mask(uv_tris: np.ndarray, res: int = 512) -> np.ndarray:
         fv = math.floor(min_v)
         su = [u - fu for u in us]
         sv = [v - fv for v in vs]
-        # Shift each triangle by floor(min_u)/floor(min_v) so [0,1]x[0,1] triangles never modulo-tear across edges
-        u_shifts = (0, -1) if (max(su) > 1.0 and min(su) > 0.0) else (0,)
-        v_shifts = (0, -1) if (max(sv) > 1.0 and min(sv) > 0.0) else (0,)
+        # Shift each triangle by floor(min_u)/floor(min_v) so [0,1]x[0,1] triangles never modulo-tear across edges,
+        # while multi-tile or 0-anchored spanning triangles (e.g. [0.0, 1.5] or [0.2, 3.4]) wrap into [0,1] across tiles
+        u_shifts = tuple(range(0, -min(8, math.ceil(max(su))), -1)) if max(su) > 1.0 else (0,)
+        v_shifts = tuple(range(0, -min(8, math.ceil(max(sv))), -1)) if max(sv) > 1.0 else (0,)
         for du in u_shifts:
             for dv in v_shifts:
                 # Image Y=0 is top; glTF/Blender UV V=0 is bottom -> flip V (`1.0 - v`)
@@ -941,8 +1080,14 @@ def run_texture_optics(
     mask_path: Path | None = None,
     material_filter: str = "",
 ) -> TextureOpticsReport:
-    maps = discover_pbr_maps(in_dir)
+    exclude_paths = {mask_path.resolve()} if mask_path is not None else None
+    maps = discover_pbr_maps(in_dir, material_filter=material_filter or None, exclude_paths=exclude_paths)
     if not maps:
+        flag_msg = (
+            f"NO_PBR_MAPS_MATCHING_MATERIAL ({material_filter.strip()} in {in_dir})"
+            if material_filter.strip()
+            else f"NO_PBR_MAPS_FOUND_IN_DIR ({in_dir})"
+        )
         rep = TextureOpticsReport(
             status="FAIL",
             mode="texture",
@@ -954,13 +1099,14 @@ def run_texture_optics(
             detected_normal_convention="No PBR Maps",
             uv_seam_world_normal_median_deg=0.0,
             uv_seam_world_normal_p90_deg=0.0,
-            flags=[f"NO_PBR_MAPS_FOUND_IN_DIR ({in_dir})"],
+            matched_material=material_filter.strip() or "NONE",
+            flags=[flag_msg],
         )
         if mask_path is not None and not mask_path.is_file():
             rep.mask_file = mask_path.name
             rep.flags.append(f"MISSING_LAYER_MASK_FILE ({mask_path})")
         out_dir.mkdir(parents=True, exist_ok=True)
-        (out_dir / "artcraft_optics_report.json").write_text(json.dumps(asdict(rep), indent=2), encoding="utf-8")
+        (out_dir / "artcraft_optics_report.json").write_text(_dumps_json(asdict(rep)), encoding="utf-8")
         return rep
 
     pos_tris, uv_tris, nrm_tris, matched_mat = _extract_mesh_uv_and_3d_tris(
@@ -995,11 +1141,11 @@ def run_texture_optics(
         ridge_dists_px: list[float] = []
         if np.any(diff_x):
             ridge_dists_px.append(
-                float(np.percentile(dists[:, :-1][diff_x] + dists[:, 1:][diff_x], 5.0)) * (tex_w / eval_res)
+                float(np.min(dists[:, :-1][diff_x] + dists[:, 1:][diff_x])) * (tex_w / eval_res)
             )
         if np.any(diff_y):
             ridge_dists_px.append(
-                float(np.percentile(dists[:-1, :][diff_y] + dists[1:, :][diff_y], 5.0)) * (tex_h / eval_res)
+                float(np.min(dists[:-1, :][diff_y] + dists[1:, :][diff_y])) * (tex_h / eval_res)
             )
         if ridge_dists_px:
             min_gutter_px = min(ridge_dists_px)
@@ -1008,8 +1154,12 @@ def run_texture_optics(
 
     conv, seam_med, seam_p90, seam_segs = ("No Normal Map", 0.0, 0.0, [])
     norm_raw: np.ndarray | None = None
+    nonfinite_warns: list[str] = []
     if "normal" in maps:
-        norm_raw = _ensure_rgb(load_image_float(maps["normal"], is_srgb_color=False))
+        n_arr, n_nf = _load_image_float_checked(maps["normal"], is_srgb_color=False)
+        if n_nf > 0:
+            nonfinite_warns.append(f"NON_FINITE_FLOAT_TEXELS_SANITIZED ({maps['normal'].name}: {n_nf} NaN/Inf texels replaced)")
+        norm_raw = _ensure_rgb(n_arr)
         conv, seam_med, seam_p90, seam_segs = _compute_uv_seam_world_normal_jumps(pos_tris, uv_tris, nrm_tris, norm_raw)
 
     rep = TextureOpticsReport(
@@ -1023,6 +1173,8 @@ def run_texture_optics(
         detected_normal_convention=conv,
         uv_seam_world_normal_median_deg=seam_med,
         uv_seam_world_normal_p90_deg=seam_p90,
+        matched_material=matched_mat,
+        warnings=nonfinite_warns,
     )
 
     if len(uv_tris) == 0:
@@ -1035,10 +1187,16 @@ def run_texture_optics(
         pil_f = Image.fromarray(arr_2d.astype(np.float32), mode="F").resize((eval_res, eval_res), Image.Resampling.BILINEAR)
         return np.array(pil_f, dtype=np.float32)
 
+    def _load_tex(p: Path, is_srgb: bool = False) -> np.ndarray:
+        arr, nf = _load_image_float_checked(p, is_srgb_color=is_srgb)
+        if nf > 0:
+            rep.warnings.append(f"NON_FINITE_FLOAT_TEXELS_SANITIZED ({p.name}: {nf} NaN/Inf texels replaced)")
+        return arr
+
     bc_eval: np.ndarray | None = None
     rough_eval: np.ndarray | None = None
     if "baseColor" in maps:
-        bc_full = _ensure_rgb(load_image_float(maps["baseColor"], is_srgb_color=True))
+        bc_full = _ensure_rgb(_load_tex(maps["baseColor"], is_srgb=True))
         lum = 0.2126 * bc_full[:, :, 0] + 0.7152 * bc_full[:, :, 1] + 0.0722 * bc_full[:, :, 2]
         lum_ev = _resize_to_eval(lum)
         rep.active_uv_channels.append(compute_channel_optics("baseColor_on_uv", maps["baseColor"].name, lum_ev, uv_mask, False))
@@ -1046,15 +1204,19 @@ def run_texture_optics(
         bc_eval = np.array(Image.fromarray(bc_srgb_u8).resize((eval_res, eval_res), Image.Resampling.BILINEAR))
 
     if "roughness" in maps:
-        r_ev = _resize_to_eval(load_image_float(maps["roughness"], False)[:, :, 0])
+        r_ev = _resize_to_eval(_load_tex(maps["roughness"], False)[:, :, 0])
         rough_eval = r_ev
         rep.active_uv_channels.append(compute_channel_optics("roughness_on_uv", maps["roughness"].name, r_ev, uv_mask, False))
     elif "orm" in maps:
-        orm = load_image_float(maps["orm"], False)
+        orm = _load_tex(maps["orm"], False)
         if orm.shape[2] >= 2:
             r_ev = _resize_to_eval(orm[:, :, 1])
             rough_eval = r_ev
             rep.active_uv_channels.append(compute_channel_optics("roughness_on_uv", f"{maps['orm'].name}[G]", r_ev, uv_mask, False))
+        else:
+            rep.flags.append(
+                f"INVALID_PACKED_ORM_CHANNEL_COUNT ({maps['orm'].name} has {orm.shape[2]} channel(s); packed ORM requires >= 2 channels)"
+            )
 
     # Optional exported smart-material / generator layer mask (`command_run mask.export`)
     mask_eval: np.ndarray | None = None
@@ -1063,7 +1225,7 @@ def run_texture_optics(
         if not mask_path.is_file():
             rep.flags.append(f"MISSING_LAYER_MASK_FILE ({mask_path})")
         else:
-            m_ev = _resize_to_eval(load_image_float(mask_path, False)[:, :, 0])
+            m_ev = _resize_to_eval(_load_tex(mask_path, False)[:, :, 0])
             mask_eval = m_ev
             on_uv = m_ev[uv_mask] if np.any(uv_mask) else m_ev.ravel()
             rep.mask_active_coverage_pct = round(float(np.mean(on_uv > 0.05) * 100.0), 2)
@@ -1166,7 +1328,7 @@ def run_texture_optics(
     out_dir.mkdir(parents=True, exist_ok=True)
     canvas.save(out_png)
     rep.contact_sheet_path = str(out_png)
-    (out_dir / "artcraft_optics_report.json").write_text(json.dumps(asdict(rep), indent=2), encoding="utf-8")
+    (out_dir / "artcraft_optics_report.json").write_text(_dumps_json(asdict(rep)), encoding="utf-8")
     return rep
 
 
@@ -1187,9 +1349,10 @@ def _count_enclosed_counter_holes(ink_mask: np.ndarray) -> int:
     )
     border_labels.discard(0)
     min_hole_px = max(1, int(ink_mask.size * 0.0004))
+    counts = np.bincount(labeled_bg.ravel())
     holes = 0
     for lbl in range(1, n_comp + 1):
-        if lbl not in border_labels and int(np.sum(labeled_bg == lbl)) >= min_hole_px:
+        if lbl not in border_labels and int(counts[lbl]) >= min_hole_px:
             holes += 1
     return holes
 
@@ -1237,7 +1400,7 @@ def run_vector_optics(input_path: Path, out_dir: Path) -> VectorOpticsReport:
             flags=["EMPTY_BLANK_ARTBOARD (0 foreground ink pixels detected)"],
         )
         out_dir.mkdir(parents=True, exist_ok=True)
-        (out_dir / "artcraft_optics_report.json").write_text(json.dumps(asdict(rep), indent=2), encoding="utf-8")
+        (out_dir / "artcraft_optics_report.json").write_text(_dumps_json(asdict(rep)), encoding="utf-8")
         return rep
 
     min_x, max_x = int(xs.min()), int(xs.max())
@@ -1254,15 +1417,25 @@ def run_vector_optics(input_path: Path, out_dir: Path) -> VectorOpticsReport:
     off_x_pct = ((cx_mass - (w - 1) * 0.5) / max(1.0, w)) * 100.0
     off_y_pct = ((cy_mass - (h - 1) * 0.5) / max(1.0, h)) * 100.0
 
-    # WCAG relative luminance on ink pixels
-    rgb_lin = srgb_to_linear(rgb_srgb)
-    lum_map = 0.2126 * rgb_lin[:, :, 0] + 0.7152 * rgb_lin[:, :, 1] + 0.0722 * rgb_lin[:, :, 2]
-    ink_lums = lum_map[alpha > 0.45] if np.any(alpha > 0.45) else lum_map[ink_mask]
-    fg_p75 = float(np.percentile(ink_lums, 75.0))
-    fg_p25 = float(np.percentile(ink_lums, 25.0))
+    # WCAG relative luminance on alpha-composited ink pixels over Dark HUD & Light Map backdrops
+    dark_bg_srgb = np.array([28.0 / 255.0, 31.0 / 255.0, 38.0 / 255.0], dtype=np.float32)
+    light_bg_srgb = np.array([218.0 / 255.0, 208.0 / 255.0, 186.0 / 255.0], dtype=np.float32)
+    a3 = alpha[:, :, None]
+    comp_dark_srgb = np.clip(rgb_srgb * a3 + dark_bg_srgb[None, None, :] * (1.0 - a3), 0.0, 1.0)
+    comp_light_srgb = np.clip(rgb_srgb * a3 + light_bg_srgb[None, None, :] * (1.0 - a3), 0.0, 1.0)
+    comp_dark_lin = srgb_to_linear(comp_dark_srgb)
+    comp_light_lin = srgb_to_linear(comp_light_srgb)
+    lum_dark_map = 0.2126 * comp_dark_lin[:, :, 0] + 0.7152 * comp_dark_lin[:, :, 1] + 0.0722 * comp_dark_lin[:, :, 2]
+    lum_light_map = 0.2126 * comp_light_lin[:, :, 0] + 0.7152 * comp_light_lin[:, :, 1] + 0.0722 * comp_light_lin[:, :, 2]
 
-    dark_hud_lum = 0.018  # dark slate game HUD
-    light_map_lum = 0.78  # parchment / bright daytime map
+    sample_mask = (alpha > 0.45) if np.any(alpha > 0.45) else ink_mask
+    fg_p75 = float(np.percentile(lum_dark_map[sample_mask], 75.0))
+    fg_p25 = float(np.percentile(lum_light_map[sample_mask], 25.0))
+
+    dark_bg_lin = srgb_to_linear(dark_bg_srgb)
+    light_bg_lin = srgb_to_linear(light_bg_srgb)
+    dark_hud_lum = float(0.2126 * dark_bg_lin[0] + 0.7152 * dark_bg_lin[1] + 0.0722 * dark_bg_lin[2])
+    light_map_lum = float(0.2126 * light_bg_lin[0] + 0.7152 * light_bg_lin[1] + 0.0722 * light_bg_lin[2])
     wcag_dark = (max(fg_p75, dark_hud_lum) + 0.05) / (min(fg_p75, dark_hud_lum) + 0.05)
     wcag_light = (max(fg_p25, light_map_lum) + 0.05) / (min(fg_p25, light_map_lum) + 0.05)
 
@@ -1327,10 +1500,11 @@ def run_vector_optics(input_path: Path, out_dir: Path) -> VectorOpticsReport:
         )
     if wcag_dark < 2.6 and wcag_light < 2.6:
         rep.flags.append(f"LOW_WCAG_CONTRAST_BOTH_BACKDROPS (dark {wcag_dark:.2f}:1, light {wcag_light:.2f}:1)")
-    elif wcag_dark < 2.8:
-        rep.warnings.append(f"LOW_CONTRAST_ON_DARK_HUD ({wcag_dark:.2f}:1 < 2.8:1; add light rim/stroke if used on dark HUD)")
-    elif wcag_light < 2.8:
-        rep.warnings.append(f"LOW_CONTRAST_ON_LIGHT_MAP ({wcag_light:.2f}:1 < 2.8:1; add dark outline/shadow for parchment maps)")
+    else:
+        if wcag_dark < 2.8:
+            rep.warnings.append(f"LOW_CONTRAST_ON_DARK_HUD ({wcag_dark:.2f}:1 < 2.8:1; add light rim/stroke if used on dark HUD)")
+        if wcag_light < 2.8:
+            rep.warnings.append(f"LOW_CONTRAST_ON_LIGHT_MAP ({wcag_light:.2f}:1 < 2.8:1; add dark outline/shadow for parchment maps)")
 
     m24 = next((d for d in down_metrics if d.size_px == 24), None)
     if m24:
@@ -1416,7 +1590,7 @@ def run_vector_optics(input_path: Path, out_dir: Path) -> VectorOpticsReport:
     out_dir.mkdir(parents=True, exist_ok=True)
     canvas.save(out_png)
     rep.contact_sheet_path = str(out_png)
-    (out_dir / "artcraft_optics_report.json").write_text(json.dumps(asdict(rep), indent=2), encoding="utf-8")
+    (out_dir / "artcraft_optics_report.json").write_text(_dumps_json(asdict(rep)), encoding="utf-8")
     return rep
 
 
@@ -1439,8 +1613,7 @@ def _srgb_to_lab_d65(srgb: np.ndarray) -> np.ndarray:
 
 
 def _load_2d_srgb_rgba(path: Path, max_dim: int = 1024) -> np.ndarray:
-    with Image.open(path) as _im:
-        pil = _im.convert("RGBA")
+    pil = _open_pil_rgba_u8(path)
     w, h = pil.size
     if max(w, h) > max_dim:
         sc = max_dim / float(max(w, h))
@@ -1452,7 +1625,7 @@ def _segment_2d_subject_mask(rgba: np.ndarray) -> np.ndarray:
     """Segment subject foreground on either transparent RGBA cutouts or opaque studio cycloramas."""
     h, w, _ = rgba.shape
     alpha = rgba[:, :, 3]
-    if float(alpha.min()) < 0.15 and float(alpha.max()) > 0.70 and float(np.mean(alpha < 0.25)) > 0.03:
+    if float(alpha.min()) < 0.15 and float(np.mean(alpha < 0.25)) > 0.03:
         fg = alpha >= 0.35
         cleaned = ndimage.binary_opening(fg, iterations=1)
         return cleaned if np.any(cleaned) else fg
@@ -1544,10 +1717,11 @@ def run_edit_drift_optics(
     max_mutated_pct: float = 100.0,
 ) -> EditDriftOpticsReport:
     """Measure pixel-locked pose/proportion drift, background tint shift, and Delta-E mutation between Before & After."""
+    if not (math.isfinite(max_mutated_pct) and 0.0 <= max_mutated_pct <= 100.0):
+        raise ValueError(f"--max-mutated-pct must be finite and within [0, 100], got {max_mutated_pct}")
     bef = _load_2d_srgb_rgba(before_path, max_dim=1024)
     h, w, _ = bef.shape
-    with Image.open(after_path) as _im_aft:
-        aft_pil = _im_aft.convert("RGBA")
+    aft_pil = _open_pil_rgba_u8(after_path)
     if aft_pil.size != (w, h):
         aft_pil = aft_pil.resize((w, h), Image.Resampling.LANCZOS)
     aft = np.array(aft_pil, dtype=np.float32) / 255.0
@@ -1642,12 +1816,19 @@ def run_edit_drift_optics(
     eb = ndimage.gaussian_filter(np.hypot(ndimage.sobel(lum_b, 1), ndimage.sobel(lum_b, 0)), sigma=1.2)
     ea = ndimage.gaussian_filter(np.hypot(ndimage.sobel(lum_a, 1), ndimage.sobel(lum_a, 0)), sigma=1.2)
     interior = ndimage.binary_erosion(fg_shared, iterations=3)
-    if int(np.sum(interior)) >= 64 and float(np.std(eb[interior])) > 1e-4 and float(np.std(ea[interior])) > 1e-4:
-        edge_corr = float(np.corrcoef(eb[interior], ea[interior])[0, 1])
-        if math.isnan(edge_corr):
+    if int(np.sum(interior)) >= 64:
+        std_b = float(np.std(eb[interior]))
+        std_a = float(np.std(ea[interior]))
+        if std_b > 1e-4 and std_a > 1e-4:
+            edge_corr = float(np.corrcoef(eb[interior], ea[interior])[0, 1])
+            if not math.isfinite(edge_corr):
+                edge_corr = 0.0
+        elif std_b <= 1e-4 and std_a <= 1e-4:
+            edge_corr = 1.0
+        else:
             edge_corr = 0.0
     else:
-        edge_corr = 1.0
+        edge_corr = 0.0
 
     flags: list[str] = []
     warns: list[str] = []
@@ -1767,7 +1948,7 @@ def run_edit_drift_optics(
     out_png = out_dir / "qa_edit_drift_strip.png"
     canvas.save(out_png)
     rep.contact_sheet_path = str(out_png)
-    (out_dir / "artcraft_optics_report.json").write_text(json.dumps(asdict(rep), indent=2), encoding="utf-8")
+    (out_dir / "artcraft_optics_report.json").write_text(_dumps_json(asdict(rep)), encoding="utf-8")
     return rep
 
 
@@ -1809,16 +1990,18 @@ def run_turnaround_optics(
     heights_norm: list[float] = []
     soles_norm: list[float] = []
     crowns_norm: list[float] = []
+    empty_views: list[str] = []
     z_profiles_l: dict[str, np.ndarray] = {}
     z_profiles_ab: dict[str, np.ndarray] = {}
 
     for v_name, v_path in view_inputs:
-        with Image.open(v_path) as _im_v:
-            pil = _im_v.convert("RGBA")
+        pil = _open_pil_rgba_u8(v_path)
         if pil.size != (tw, th):
             pil = pil.resize((tw, th), Image.Resampling.LANCZOS)
         rgba = np.array(pil, dtype=np.float32) / 255.0
         fg = _segment_2d_subject_mask(rgba)
+        if int(np.sum(fg)) < 32:
+            empty_views.append(v_name)
         bb = _fg_bbox_2d(fg)
         loaded_views[v_name] = (rgba, fg, bb)
 
@@ -1900,9 +2083,12 @@ def run_turnaround_optics(
         best_score = -1e9
         # Focus on interior body landmarks Z=12%..88% (exclude extreme toe/crown tips)
         ref_seg = f_grad_z[12:88]
+        ref_norm = float(np.linalg.norm(ref_seg))
         for lag in range(-10, 11):
             o_seg = o_grad_z[12 + lag : 88 + lag]
-            sc = float(np.dot(ref_seg, o_seg)) - abs(lag) * 0.02 * float(np.dot(ref_seg, ref_seg) + 1e-5)
+            denom = ref_norm * float(np.linalg.norm(o_seg))
+            corr = float(np.dot(ref_seg, o_seg)) / denom if denom > 1e-6 else 0.0
+            sc = corr - abs(lag) * 0.02
             if sc > best_score:
                 best_score = sc
                 best_lag = lag
@@ -1916,6 +2102,8 @@ def run_turnaround_optics(
 
     flags: list[str] = []
     warns: list[str] = []
+    if empty_views:
+        flags.append(f"EMPTY_TURNAROUND_VIEW ({', '.join(empty_views)})")
     if height_spread > 6.0 or sole_spread > 4.5:
         flags.append(
             f"TURNAROUND_BASELINE_OR_SCALE_MISMATCH (height spread {height_spread:.1f}%, sole spread {sole_spread:.1f}%; re-slice with slice_turnaround_upscale.py)"
@@ -2004,7 +2192,7 @@ def run_turnaround_optics(
     out_png = out_dir / "qa_turnaround_optics_strip.png"
     canvas.save(out_png)
     rep.contact_sheet_path = str(out_png)
-    (out_dir / "artcraft_optics_report.json").write_text(json.dumps(asdict(rep), indent=2), encoding="utf-8")
+    (out_dir / "artcraft_optics_report.json").write_text(_dumps_json(asdict(rep)), encoding="utf-8")
     return rep
 
 
@@ -2077,27 +2265,27 @@ def _local_9x9_wcag_at_strokes(
         return 1.0
 
     if ui_rgb_srgb is not None and ui_alpha is not None and plate_srgb is not None:
-        # Evaluate UI composited over 5 uniform linear-luminance backdrop stops and interpolate at each
-        # stroke pixel's local plate luminance so plate-vs-plate clutter in the 9x9 window contributes 0.
+        # Evaluate UI composited over 9 sRGB-spaced backdrop stops and interpolate by sRGB plate lightness
+        # so dark-tone backdrops retain precision and plate-vs-plate clutter in the 9x9 window contributes 0.
         l_plate_s = np.clip(_rel_luminance_srgb(plate_srgb)[stroke_mask], 0.0, 1.0)
-        stops = np.array([0.0, 0.25, 0.5, 0.75, 1.0], dtype=np.float32)
+        s_plate = np.clip(linear_to_srgb(l_plate_s), 0.0, 1.0)
+        stops = np.linspace(0.0, 1.0, 9, dtype=np.float32)
         a3 = ui_alpha[:, :, None]
         fg_stack = np.empty((len(stops), int(np.sum(stroke_mask))), dtype=np.float32)
         mn_stack = np.empty_like(fg_stack)
         mx_stack = np.empty_like(fg_stack)
-        for idx_k, lk in enumerate(stops):
-            ks = float(linear_to_srgb(np.array(lk, dtype=np.float32)))
-            comp_k = np.clip(ui_rgb_srgb * a3 + ks * (1.0 - a3), 0.0, 1.0)
+        for idx_k, ks in enumerate(stops):
+            comp_k = np.clip(ui_rgb_srgb * a3 + float(ks) * (1.0 - a3), 0.0, 1.0)
             lum_k = _rel_luminance_srgb(comp_k)
             fg_stack[idx_k] = lum_k[stroke_mask]
             mn_stack[idx_k] = ndimage.minimum_filter(lum_k, size=9, mode="nearest")[stroke_mask]
             mx_stack[idx_k] = ndimage.maximum_filter(lum_k, size=9, mode="nearest")[stroke_mask]
 
-        pos = l_plate_s * float(len(stops) - 1)
+        pos = s_plate * float(len(stops) - 1)
         i0 = np.clip(np.floor(pos).astype(np.int32), 0, len(stops) - 2)
         i1 = i0 + 1
         frac = pos - i0
-        pix_idx = np.arange(l_plate_s.shape[0])
+        pix_idx = np.arange(s_plate.shape[0])
 
         l_fg = fg_stack[i0, pix_idx] * (1.0 - frac) + fg_stack[i1, pix_idx] * frac
         l_surr_min = mn_stack[i0, pix_idx] * (1.0 - frac) + mn_stack[i1, pix_idx] * frac
@@ -2197,8 +2385,7 @@ def run_ui_optics(
     """
     Deterministic Game UI / HUD / Menu / 9-Slice / Button-Hover Data Optics.
     """
-    with Image.open(input_path) as _im_ui:
-        pil_full = _im_ui.convert("RGBA")
+    pil_full = _open_pil_rgba_u8(input_path)
     full_w, full_h = pil_full.size
     aspect = float(full_w) / float(max(1, full_h))
     # Only treat full-screen viewport/HUD layouts (>= 1280x500, not standalone buttons/9-slice sprites) as ultrawide monitors
@@ -2226,7 +2413,10 @@ def run_ui_optics(
     rgba = np.array(pil_work, dtype=np.float32) / 255.0
     rgb = rgba[:, :, :3]
     alpha = rgba[:, :, 3]
-    has_alpha = bool(float(alpha.min()) < 0.85 and float(np.mean(alpha < 0.90)) > 0.02)
+    has_alpha = bool(
+        float(alpha.min()) < 0.85
+        and (float(np.mean(alpha < 0.90)) > 0.001 or int(np.sum(alpha < 0.90)) >= 4)
+    )
 
     lum_ui = 0.2126 * rgb[:, :, 0] + 0.7152 * rgb[:, :, 1] + 0.0722 * rgb[:, :, 2]
     grad_ui = np.hypot(ndimage.sobel(lum_ui, 1) * 0.125, ndimage.sobel(lum_ui, 0) * 0.125)
@@ -2370,6 +2560,9 @@ def run_ui_optics(
             )
 
         full_arr = np.array(pil_full, dtype=np.float32) / 255.0
+        # Premultiply RGB by alpha so hidden RGB garbage under alpha == 0 never inflates stretch-band gradients
+        full_pm = full_arr.copy()
+        full_pm[:, :, :3] *= full_pm[:, :, 3:4]
         x0_s, x1_s = ml, full_w - mr
         y0_s, y1_s = mt, full_h - mb
 
@@ -2377,22 +2570,22 @@ def run_ui_optics(
         # (a clean horizontal 9-slice molding has ~0.000 dI/dx on every row; rivets/scrollwork spike individual scanlines!)
         h_row_means: list[float] = []
         if mt > 0 and x1_s > x0_s + 1:
-            h_row_means.extend(np.mean(np.abs(np.diff(full_arr[:mt, x0_s:x1_s, :], axis=1)), axis=(1, 2)).tolist())
+            h_row_means.extend(np.mean(np.abs(np.diff(full_pm[:mt, x0_s:x1_s, :], axis=1)), axis=(1, 2)).tolist())
         if mb > 0 and x1_s > x0_s + 1:
-            h_row_means.extend(np.mean(np.abs(np.diff(full_arr[full_h - mb :, x0_s:x1_s, :], axis=1)), axis=(1, 2)).tolist())
+            h_row_means.extend(np.mean(np.abs(np.diff(full_pm[full_h - mb :, x0_s:x1_s, :], axis=1)), axis=(1, 2)).tolist())
         h_grad = float(max(h_row_means)) if h_row_means else 0.0
 
         # Measure worst-column pixel-to-pixel variation along the left & right stretchable molding strips
         v_col_means: list[float] = []
         if ml > 0 and y1_s > y0_s + 1:
-            v_col_means.extend(np.mean(np.abs(np.diff(full_arr[y0_s:y1_s, :ml, :], axis=0)), axis=(0, 2)).tolist())
+            v_col_means.extend(np.mean(np.abs(np.diff(full_pm[y0_s:y1_s, :ml, :], axis=0)), axis=(0, 2)).tolist())
         if mr > 0 and y1_s > y0_s + 1:
-            v_col_means.extend(np.mean(np.abs(np.diff(full_arr[y0_s:y1_s, full_w - mr :, :], axis=0)), axis=(0, 2)).tolist())
+            v_col_means.extend(np.mean(np.abs(np.diff(full_pm[y0_s:y1_s, full_w - mr :, :], axis=0)), axis=(0, 2)).tolist())
         v_grad = float(max(v_col_means)) if v_col_means else 0.0
 
         c_grad = 0.0
         if x1_s > x0_s + 1 and y1_s > y0_s + 1:
-            center_patch = full_arr[y0_s:y1_s, x0_s:x1_s, :]
+            center_patch = full_pm[y0_s:y1_s, x0_s:x1_s, :]
             c_grad = 0.5 * float(np.mean(np.abs(np.diff(center_patch, axis=0))) + np.mean(np.abs(np.diff(center_patch, axis=1))))
 
         ns_metric = NineSliceMetric(
@@ -2423,8 +2616,7 @@ def run_ui_optics(
     hov_metric: HoverStateMetric | None = None
     hov_pil_work: Image.Image | None = None
     if hover_path is not None:
-        with Image.open(hover_path) as _im_hov:
-            pil_hov_full = _im_hov.convert("RGBA")
+        pil_hov_full = _open_pil_rgba_u8(hover_path)
         if pil_hov_full.size != (full_w, full_h):
             pil_hov_full = pil_hov_full.resize((full_w, full_h), Image.Resampling.BILINEAR)
         hov_pil_work = pil_hov_full.resize((work_w, work_h), Image.Resampling.BILINEAR) if (work_w, work_h) != (full_w, full_h) else pil_hov_full
@@ -2488,32 +2680,40 @@ def run_ui_optics(
         if best_corr < zero_corr + 0.06:
             best_dx, best_dy = 0, 0
 
-        # Re-evaluate hover CIE LAB Delta-E after undoing any label jitter shift so shifted white text
-        # doesn't masquerade as a strong hover glow when the actual button highlight is invisible!
+        # Re-evaluate hover CIE LAB Delta-E on the interior after undoing any label jitter shift (edge-clamped,
+        # never toroidal np.roll) while preserving outer border pixels so frame focus-bars/glows remain intact!
         if best_dx != 0 or best_dy != 0:
             w_dx = int(round(best_dx * work_w / float(jw)))
             w_dy = int(round(best_dy * work_h / float(jh)))
-            c_hov_aligned = np.roll(np.roll(c_hov, -w_dy, axis=0), -w_dx, axis=1)
-            de_hov_clean = np.minimum(
-                de_hov,
-                np.linalg.norm(_srgb_to_lab_d65(c_hov_aligned) - _srgb_to_lab_d65(c_norm), axis=2),
-            )
+            ys_clamped = np.clip(np.arange(work_h) + w_dy, 0, work_h - 1)
+            xs_clamped = np.clip(np.arange(work_w) + w_dx, 0, work_w - 1)
+            c_hov_aligned = c_hov[ys_clamped[:, None], xs_clamped[None, :]]
+            de_hov_clean = de_hov.copy()
+            w_pad_x, w_pad_y = max(4, int(work_w * 0.14)), max(4, int(work_h * 0.18))
+            if work_h > 2 * w_pad_y and work_w > 2 * w_pad_x:
+                de_aligned = np.linalg.norm(_srgb_to_lab_d65(c_hov_aligned) - _srgb_to_lab_d65(c_norm), axis=2)
+                de_hov_clean[w_pad_y : work_h - w_pad_y, w_pad_x : work_w - w_pad_x] = np.minimum(
+                    de_hov[w_pad_y : work_h - w_pad_y, w_pad_x : work_w - w_pad_x],
+                    de_aligned[w_pad_y : work_h - w_pad_y, w_pad_x : work_w - w_pad_x],
+                )
             p95_de = float(np.percentile(de_hov_clean[active_u], 95)) if np.any(active_u) else 0.0
             chg_pct = 100.0 * float(np.sum(active_u & (de_hov_clean > 5.0))) / float(max(1, int(np.sum(active_u))))
 
+        native_dx = int(round(best_dx * full_w / float(jw)))
+        native_dy = int(round(best_dy * full_h / float(jh)))
         hov_metric = HoverStateMetric(
             hover_path=str(hover_path),
             hover_p95_delta_e=round(p95_de, 2),
             hover_changed_ink_pct=round(chg_pct, 2),
-            glyph_jitter_dx_dy_px=[best_dx, best_dy],
+            glyph_jitter_dx_dy_px=[native_dx, native_dy],
             zero_lag_edge_corr=round(zero_corr, 4),
         )
         if p95_de < 7.5 or chg_pct < 1.0:
             flags.append(
                 f"WEAK_HOVER_OR_GAMEPAD_FOCUS_STATE (p95 dE {p95_de:.1f}, changed {chg_pct:.1f}%; controller focus hard to spot)"
             )
-        if abs(best_dx) >= 1 or abs(best_dy) >= 1:
-            warns.append(f"HOVER_LABEL_OR_ICON_JITTER ({best_dx:+d}x, {best_dy:+d}y px shift between Normal and Hovered)")
+        if abs(native_dx) >= 1 or abs(native_dy) >= 1:
+            warns.append(f"HOVER_LABEL_OR_ICON_JITTER ({native_dx:+d}x, {native_dy:+d}y px shift between Normal and Hovered)")
 
     status = "FAIL" if flags else ("WARN" if warns else "PASS")
     rep = UiOpticsReport(
@@ -2680,7 +2880,11 @@ def run_ui_optics(
     elif hov_pil_work is not None and hov_metric is not None:
         ha = np.array(hov_pil_work, dtype=np.float32) / 255.0
         hc = ha[:, :, :3] * ha[:, :, 3:4] + 0.14 * (1.0 - ha[:, :, 3:4])
-        ok_hv = hov_metric.hover_p95_delta_e >= 7.5 and hov_metric.glyph_jitter_dx_dy_px == [0, 0]
+        ok_hv = (
+            hov_metric.hover_p95_delta_e >= 7.5
+            and hov_metric.hover_changed_ink_pct >= 1.0
+            and hov_metric.glyph_jitter_dx_dy_px == [0, 0]
+        )
         r2_panels.append(
             _fit_onto_panel(
                 hc,
@@ -2716,7 +2920,7 @@ def run_ui_optics(
     out_png = out_dir / "qa_ui_optics_strip.png"
     canvas.save(out_png)
     rep.contact_sheet_path = str(out_png)
-    (out_dir / "artcraft_optics_report.json").write_text(json.dumps(asdict(rep), indent=2), encoding="utf-8")
+    (out_dir / "artcraft_optics_report.json").write_text(_dumps_json(asdict(rep)), encoding="utf-8")
     return rep
 
 
@@ -2735,7 +2939,9 @@ def main() -> int:
     )
     parser.add_argument("--dir", "--input-dir", dest="dir", default="", help="Folder of exported PBR maps (for --mode material or --mode texture)")
     parser.add_argument("--mesh", default="", help="3D mesh path (.glb/.fbx/.obj) for --mode texture active-UV & seam-normal optics")
-    parser.add_argument("--material", default="", help="Optional material / Texture Set name filter for multi-material meshes (auto-detected when omitted)")
+    parser.add_argument("--material", default="", help="Optional material / Texture Set / slug filter for multi-material meshes or multi-material folders")
+    parser.add_argument("--no-tile-x", action="store_true", default=False, help="Skip horizontal (U/X) periodic wrap-seam check (for --mode material)")
+    parser.add_argument("--no-tile-y", action="store_true", default=False, help="Skip vertical (V/Y) periodic wrap-seam check (for --mode material)")
     parser.add_argument("--mask", default="", help="Optional exported layer mask PNG (from TextureCraft `mask.export`)")
     parser.add_argument("--input", default="", help="Input PNG icon/artboard/HUD/menu/frame (for --mode vector or --mode ui)")
     parser.add_argument("--nine-slice", default="", help="Optional 9-slice margins L,T,R,B in pixels or 0..0.49 fractions (for --mode ui)")
@@ -2755,21 +2961,37 @@ def main() -> int:
     parser.add_argument("--strict", action="store_true", help="Exit with code 1 when status == FAIL")
     args = parser.parse_args()
 
+    def _require_dir(p: Path, flag_name: str) -> Path:
+        if not p.is_dir():
+            raise ValueError(f"{flag_name} does not exist or is not a directory: {p}")
+        return p
+
+    def _require_file(p: Path, flag_name: str) -> Path:
+        if not p.is_file():
+            raise ValueError(f"{flag_name} does not exist or is not a file: {p}")
+        return p
+
     try:
         if args.mode == "material":
             if not args.dir:
                 sys.stderr.write("ERROR: --mode material requires --dir <outputs_export_folder>\n")
                 return 2
-            in_dir = Path(args.dir).resolve()
+            in_dir = _require_dir(Path(args.dir).resolve(), "--dir")
             out_dir = Path(args.out_dir).resolve() if args.out_dir else (Path.cwd() / "output" / f"optics_mat_{in_dir.name}").resolve()
-            rep: Any = run_material_optics(in_dir, out_dir)
+            rep: Any = run_material_optics(
+                in_dir,
+                out_dir,
+                material_filter=args.material,
+                tile_x=not args.no_tile_x,
+                tile_y=not args.no_tile_y,
+            )
 
         elif args.mode == "texture":
             if not args.dir or not args.mesh:
                 sys.stderr.write("ERROR: --mode texture requires --dir <textures_export_folder> and --mesh <model.glb>\n")
                 return 2
-            in_dir = Path(args.dir).resolve()
-            mesh_p = Path(args.mesh).resolve()
+            in_dir = _require_dir(Path(args.dir).resolve(), "--dir")
+            mesh_p = _require_file(Path(args.mesh).resolve(), "--mesh")
             mask_p = Path(args.mask).resolve() if args.mask else None
             out_dir = Path(args.out_dir).resolve() if args.out_dir else (Path.cwd() / "output" / f"optics_tex_{mesh_p.stem}").resolve()
             rep = run_texture_optics(in_dir, mesh_p, out_dir, mask_p, material_filter=args.material)
@@ -2778,7 +3000,7 @@ def main() -> int:
             if not args.input:
                 sys.stderr.write("ERROR: --mode vector requires --input <rendered_icon.png>\n")
                 return 2
-            in_p = Path(args.input).resolve()
+            in_p = _require_file(Path(args.input).resolve(), "--input")
             out_dir = Path(args.out_dir).resolve() if args.out_dir else (Path.cwd() / "output" / f"optics_vec_{in_p.stem}").resolve()
             rep = run_vector_optics(in_p, out_dir)
 
@@ -2786,8 +3008,10 @@ def main() -> int:
             if not args.before or not args.after:
                 sys.stderr.write("ERROR: --mode edit_drift requires --before <anchor.png> and --after <edited.png>\n")
                 return 2
-            bef_p = Path(args.before).resolve()
-            aft_p = Path(args.after).resolve()
+            if not (math.isfinite(args.max_mutated_pct) and 0.0 <= args.max_mutated_pct <= 100.0):
+                raise ValueError(f"--max-mutated-pct must be finite and within [0, 100], got {args.max_mutated_pct}")
+            bef_p = _require_file(Path(args.before).resolve(), "--before")
+            aft_p = _require_file(Path(args.after).resolve(), "--after")
             out_dir = Path(args.out_dir).resolve() if args.out_dir else (Path.cwd() / "output" / f"optics_drift_{aft_p.stem}").resolve()
             rep = run_edit_drift_optics(bef_p, aft_p, out_dir, max_mutated_pct=float(args.max_mutated_pct))
 
@@ -2795,9 +3019,9 @@ def main() -> int:
             if not args.front or not args.side:
                 sys.stderr.write("ERROR: --mode turnaround requires --front <01_front.png> and --side <02_left.png>\n")
                 return 2
-            front_p = Path(args.front).resolve()
-            side_p = Path(args.side).resolve()
-            back_p = Path(args.back).resolve() if args.back else None
+            front_p = _require_file(Path(args.front).resolve(), "--front")
+            side_p = _require_file(Path(args.side).resolve(), "--side")
+            back_p = _require_file(Path(args.back).resolve(), "--back") if args.back else None
             out_dir = Path(args.out_dir).resolve() if args.out_dir else (Path.cwd() / "output" / f"optics_turn_{front_p.stem}").resolve()
             rep = run_turnaround_optics(front_p, side_p, out_dir, back_p)
 
@@ -2805,16 +3029,18 @@ def main() -> int:
             if not args.input:
                 sys.stderr.write("ERROR: --mode ui requires --input <hud_menu_or_frame.png>\n")
                 return 2
-            in_p = Path(args.input).resolve()
-            hov_p = Path(args.hover).resolve() if args.hover else None
+            in_p = _require_file(Path(args.input).resolve(), "--input")
+            hov_p = _require_file(Path(args.hover).resolve(), "--hover") if args.hover else None
             out_dir = Path(args.out_dir).resolve() if args.out_dir else (Path.cwd() / "output" / f"optics_ui_{in_p.stem}").resolve()
             rep = run_ui_optics(in_p, out_dir, nine_slice_arg=args.nine_slice, hover_path=hov_p)
-    except ValueError as exc:
+
+        rendered_json = _dumps_json(asdict(rep))
+    except (OSError, RuntimeError, ValueError, Image.UnidentifiedImageError) as exc:
         sys.stderr.write(f"ERROR: {exc}\n")
         return 2
 
     print(f"\n=== DATA OPTICS ({args.mode.upper()}) ===")
-    print(json.dumps(asdict(rep), indent=2))
+    print(rendered_json)
     if args.strict and rep.status == "FAIL":
         return 1
     return 0

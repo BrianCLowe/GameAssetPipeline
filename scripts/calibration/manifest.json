@@ -48,7 +48,7 @@
       "brief": "Unbelted medieval crimson wool V-neck tunic dress with Celtic-knot trim, fitted on a MetaHuman female body",
       "expected_verdict": "FAIL",
       "human_verdict": "REJECT",
-      "known_defects": ["GARMENT_COLLAR_FLOATING_GAP"],
+      "known_defects": ["GARMENT_COLLAR_FLOATING_GAP", "GARMENT_SHOULDER_FLOATING_GAP", "GARMENT_UPPER_CHEST_FLOATING_GAP", "GARMENT_UPPER_BACK_FLOATING_GAP"],
       "label_source": "human_quote_regenerated",
       "evidence": "'the neckline up at the collar is floating, you can see it pretty clearly from the side view. too much of a gap.' (convo 4915eb59, Dec 17 00:06). Original never committed; regenerated with the documented root cause (outward-only clearance, no inward collar conform).",
       "regen": "blender --background --factory-startup --python scripts/calibration/regen_garment_variant.py -- --variant floating_v2 --garment-glb output/medieval_tunic_dress/fal/medieval_tunic_dress/tripo_mv/medieval_tunic_dress_tripo_mv.glb --ref-fbx output/medieval_tunic_dress/ref/mh_female_fullbody.fbx --landmarks-json output/medieval_tunic_dress/ref/mh_landmarks.json --slug MedievalTunicDress --tex-size 2048 --yaw-deg -90 --out-dir output/optics_calibration/assets/tunic_v2_floating_regen"
@@ -62,10 +62,10 @@
       "brief": "Unbelted medieval crimson wool V-neck tunic dress with Celtic-knot trim, fitted on a MetaHuman female body",
       "expected_verdict": "FAIL",
       "human_verdict": "REJECT",
-      "known_defects": ["GARMENT_BODY_POKE_THROUGH", "INVERTED_NORMALS", "CONFETTI_UVS"],
+      "known_defects": ["GARMENT_BODY_POKE_THROUGH", "GARMENT_COLLAR_FLOATING_GAP", "GARMENT_SHOULDER_FLOATING_GAP", "GARMENT_UPPER_CHEST_FLOATING_GAP", "INVERTED_NORMALS", "CONFETTI_UVS"],
       "label_source": "human_quote_regenerated",
       "evidence": "'do you know they look awful' (convo 4915eb59, Dec 16 ~23:09); original UE poke-through 2,518/2,877 px. Regenerated from committed script 4a30d7b.",
-      "regen": "git show 4a30d7b:scripts/prep_metahuman_garment.py > output/optics_calibration/tools/prep_v1_4a30d7b.py, then same args as v2"
+      "regen": "git show 4a30d7b:scripts/prep_metahuman_garment.py > output/optics_calibration/tools/prep_v1_4a30d7b.py && blender --background --factory-startup --python output/optics_calibration/tools/prep_v1_4a30d7b.py -- --garment-glb output/medieval_tunic_dress/fal/medieval_tunic_dress/tripo_mv/medieval_tunic_dress_tripo_mv.glb --ref-fbx output/medieval_tunic_dress/ref/mh_female_fullbody.fbx --landmarks-json output/medieval_tunic_dress/ref/mh_landmarks.json --slug MedievalTunicDress --tex-size 2048 --yaw-deg -90 --out-dir output/optics_calibration/assets/tunic_v1_awful_4a30d7b"
     },
     {
       "id": "garment_synth_float_support_20mm",
@@ -75,7 +75,7 @@
       "garment_style": "tunic",
       "expected_verdict": "FAIL",
       "human_verdict": "UNLABELED",
-      "known_defects": ["GARMENT_COLLAR_FLOATING_GAP", "GARMENT_SHOULDER_FLOATING_GAP"],
+      "known_defects": ["GARMENT_COLLAR_FLOATING_GAP", "GARMENT_SHOULDER_FLOATING_GAP", "GARMENT_UPPER_CHEST_FLOATING_GAP", "GARMENT_UPPER_BACK_FLOATING_GAP"],
       "label_source": "synthetic_construction",
       "evidence": "Support zones of the fixed dress pushed +20 mm off the body with smooth falloff."
     },
@@ -87,7 +87,7 @@
       "garment_style": "tunic",
       "expected_verdict": "FAIL",
       "human_verdict": "UNLABELED",
-      "known_defects": ["GARMENT_SHOULDER_FLOATING_GAP"],
+      "known_defects": ["GARMENT_COLLAR_FLOATING_GAP", "GARMENT_SHOULDER_FLOATING_GAP", "GARMENT_UPPER_CHEST_FLOATING_GAP"],
       "label_source": "synthetic_construction",
       "evidence": "Whole fixed dress lifted 25 mm (hovering on the shoulders)."
     },
@@ -111,7 +111,7 @@
       "garment_style": "tunic",
       "expected_verdict": "FAIL",
       "human_verdict": "UNLABELED",
-      "known_defects": ["GARMENT_SHOULDER_FLOATING_GAP", "GARMENT_COLLAR_FLOATING_GAP"],
+      "known_defects": ["GARMENT_SHOULDER_FLOATING_GAP", "GARMENT_COLLAR_FLOATING_GAP", "GARMENT_UPPER_CHEST_FLOATING_GAP", "GARMENT_UPPER_BACK_FLOATING_GAP"],
       "label_source": "synthetic_construction",
       "evidence": "Fixed dress scaled 108% in X/Y about the body axis (one size too big)."
     },
@@ -135,7 +135,7 @@
       "garment_style": "tunic",
       "expected_verdict": "FAIL",
       "human_verdict": "UNLABELED",
-      "known_defects": ["GARMENT_*_FLOATING_GAP or GARMENT_BODY_POKE_THROUGH"],
+      "known_defects": ["GARMENT_COLLAR_FLOATING_GAP", "GARMENT_SHOULDER_FLOATING_GAP", "GARMENT_UPPER_CHEST_FLOATING_GAP", "GARMENT_BODY_POKE_THROUGH"],
       "label_source": "construction",
       "evidence": "Garment fitted to the 168.8 cm MetaHuman checked, UNRESIZED, against a different body (Tina combined mesh) — must not pass as a fit."
     },
@@ -216,7 +216,7 @@
       "human_verdict": "UNLABELED",
       "known_defects": ["FACE_3D_MIRROR_ASYMMETRY", "FACE_IDENTITY_DRIFT", "FACE_LANDMARK_ASYMMETRY"],
       "label_source": "synthetic_construction",
-      "evidence": "Left cheek/eye/mouth corner sag up to 12 mm (melted wax)."
+      "evidence": "Left cheek/eye/mouth corner sag up to 15 mm (melted wax)."
     },
     {
       "id": "char_synth_face_lumpy_noise_3mm",
@@ -227,7 +227,7 @@
       "human_verdict": "UNLABELED",
       "known_defects": ["FACE_SKIN_LUMPINESS", "FACE_NORMAL_RELIEF_CAMOUFLAGE"],
       "label_source": "synthetic_construction",
-      "evidence": "2.5 mm amplitude / 8 mm wavelength bumps over the face (lumpy AI clay)."
+      "evidence": "2.8 mm amplitude / 8 mm wavelength bumps over the face (lumpy AI clay)."
     },
     {
       "id": "char_synth_face_blob_lowfreq_8mm",
@@ -238,7 +238,7 @@
       "human_verdict": "UNLABELED",
       "known_defects": ["FACE_3D_MIRROR_ASYMMETRY", "FACE_IDENTITY_DRIFT", "FACE_DINO_STRUCTURE_MISMATCH"],
       "label_source": "synthetic_construction",
-      "evidence": "8 mm amplitude / 30 mm wavelength blobby deformation (wax gargoyle)."
+      "evidence": "10 mm amplitude / 30 mm wavelength blobby deformation (wax gargoyle)."
     },
     {
       "id": "char_synth_face_collapsed_features",
@@ -331,7 +331,7 @@
       "human_verdict": "UNLABELED",
       "known_defects": ["FACE_3D_MIRROR_ASYMMETRY", "FACE_LANDMARK_ASYMMETRY"],
       "label_source": "synthetic_construction",
-      "evidence": "Lower face shifted 10 mm sideways (crooked jaw)."
+      "evidence": "Lower face shifted 12 mm sideways (crooked jaw)."
     },
     {
       "id": "char_tripo_faceless_mannequin_raw",

@@ -33,14 +33,17 @@ Examples:
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import math
+import mimetypes
 import os
 import random
-import shutil
+import re
 import subprocess
 import sys
 import time
+import uuid
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlencode, urlparse
@@ -53,9 +56,17 @@ from PIL import Image
 PIPELINE_ROOT = Path(__file__).resolve().parents[1]
 COMFY_ROOT = Path(os.environ.get("COMFYUI_ROOT", r"C:\ComfyUI\ComfyUI"))
 COMFY_PYTHON = Path(os.environ.get("COMFYUI_PYTHON", r"C:\ComfyUI\python_embeded\python.exe"))
-COMFY_INPUT = COMFY_ROOT / "input"
 COMFY_URL_DEFAULT = "http://127.0.0.1:8188"
 MATERIALCRAFT_ROOT = Path(os.environ.get("MATERIALCRAFT_ROOT", r"C:\Users\Brian\Projects"))
+_SAFE_SLUG_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+_MODEL_OBJECT_INFO_MAP: dict[str, tuple[str, str]] = {
+    "diffusion_models": ("UNETLoader", "unet_name"),
+    "text_encoders": ("CLIPLoader", "clip_name"),
+    "embeddings": ("ConditioningLoader", "conditioning_name"),
+    "vae": ("VAELoader", "vae_name"),
+    "loras": ("LoraLoaderModelOnly", "lora_name"),
+}
 
 TATAMI_REQUIRED_FILES = [
     ("diffusion_models", "qwen_image_edit_2509_int8_convrot.safetensors"),
@@ -71,6 +82,46 @@ TATAMI_REQUIRED_FILES = [
     ("loras", "comfy_tatami_height.safetensors"),
     ("loras", "comfy_tatami_normal.safetensors"),
 ]
+
+
+def _atomic_write_bytes(dest: Path, data: bytes) -> None:
+    """Atomically write bytes to `dest` via a PID-unique `.part` file + `os.replace`."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    part_path = dest.with_name(f"{dest.name}.{os.getpid()}.part")
+    try:
+        part_path.write_bytes(data)
+        os.replace(part_path, dest)
+    except BaseException:
+        try:
+            part_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def normalize_comfy_url(base_url: str, default_port: int = 8188) -> str:
+    """Normalize ComfyUI base URL to explicit scheme + port (defaulting HTTP omitted ports to :8188)."""
+    raw = base_url.strip().rstrip("/")
+    if not raw:
+        return COMFY_URL_DEFAULT
+    if "://" not in raw:
+        raw = f"http://{raw}"
+    parsed = urlparse(raw)
+    scheme = (parsed.scheme or "http").lower()
+    host = parsed.hostname or "127.0.0.1"
+    host_fmt = f"[{host}]" if ":" in host and not host.startswith("[") else host
+    path = parsed.path.rstrip("/")
+    if parsed.port is not None:
+        return f"{scheme}://{host_fmt}:{parsed.port}{path}"
+    if scheme == "https":
+        return f"{scheme}://{host_fmt}{path}"
+    return f"{scheme}://{host_fmt}:{default_port}{path}"
+
+
+def is_local_comfy_url(base_url: str) -> bool:
+    parsed = urlparse(normalize_comfy_url(base_url))
+    host = (parsed.hostname or "").lower()
+    return host in ("127.0.0.1", "localhost", "::1", "0.0.0.0")
 
 
 def _http_get_bytes(url: str, timeout: float = 30.0) -> tuple[int, bytes]:
@@ -94,8 +145,64 @@ def _http_post_json(url: str, payload: dict[str, Any], timeout: float = 30.0) ->
         return e.code, e.read()
 
 
-def is_comfy_alive(base_url: str) -> bool:
+def upload_image_to_comfy(base_url: str, src_path: Path, upload_name: str, timeout: float = 60.0) -> str:
+    """Upload an image to ComfyUI via multipart POST `/upload/image` and return LoadImage filename."""
     base_url = base_url.rstrip("/")
+    raw_bytes = src_path.read_bytes()
+    mime = mimetypes.guess_type(upload_name)[0] or "image/png"
+    boundary = f"----TatamiUpload{uuid.uuid4().hex}"
+    safe_name = upload_name.replace('"', "_")
+    parts: list[bytes] = []
+    for field_name, field_val in (("type", "input"), ("overwrite", "true")):
+        parts.append(
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="{field_name}"\r\n\r\n'
+            f"{field_val}\r\n".encode("utf-8")
+        )
+    parts.append(
+        f"--{boundary}\r\n"
+        f'Content-Disposition: form-data; name="image"; filename="{safe_name}"\r\n'
+        f"Content-Type: {mime}\r\n\r\n".encode("utf-8")
+        + raw_bytes
+        + b"\r\n"
+    )
+    parts.append(f"--{boundary}--\r\n".encode("utf-8"))
+    body = b"".join(parts)
+
+    url = f"{base_url}/upload/image"
+    headers = {
+        "Content-Type": f"multipart/form-data; boundary={boundary}",
+        "Content-Length": str(len(body)),
+    }
+    last_exc: Exception | None = None
+    for attempt in range(3):
+        try:
+            req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                st = resp.status
+                resp_bytes = resp.read()
+            if st != 200:
+                raise RuntimeError(f"ComfyUI /upload/image HTTP {st}: {resp_bytes.decode('utf-8', errors='replace')}")
+            info = json.loads(resp_bytes.decode("utf-8"))
+            name = info.get("name") or upload_name
+            sub = info.get("subfolder") or ""
+            return f"{sub}/{name}" if sub else name
+        except urllib.error.HTTPError as exc:
+            err_body = exc.read().decode("utf-8", errors="replace") if exc.fp else ""
+            code = exc.code
+            exc.close()
+            if code < 500:
+                raise RuntimeError(f"ComfyUI /upload/image HTTP {code}: {err_body}") from exc
+            last_exc = exc
+        except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException, json.JSONDecodeError) as exc:
+            last_exc = exc
+        if attempt < 2:
+            time.sleep(1.0)
+    raise RuntimeError(f"ComfyUI /upload/image failed after 3 attempts: {last_exc}") from last_exc
+
+
+def is_comfy_alive(base_url: str) -> bool:
+    base_url = normalize_comfy_url(base_url).rstrip("/")
     try:
         st, _ = _http_get_bytes(f"{base_url}/system_stats", timeout=3.0)
         return st == 200
@@ -108,7 +215,7 @@ def wait_for_comfy(
     timeout_s: float = 120.0,
     proc: subprocess.Popen[Any] | None = None,
 ) -> dict[str, Any]:
-    base_url = base_url.rstrip("/")
+    base_url = normalize_comfy_url(base_url).rstrip("/")
     t0 = time.time()
     while True:
         if proc is not None:
@@ -126,11 +233,14 @@ def wait_for_comfy(
         time.sleep(1.5)
 
 
-def start_headless_comfy(base_url: str, log_path: Path) -> subprocess.Popen[Any]:
-    base_url = base_url.rstrip("/")
-    parsed = urlparse(base_url)
+def start_headless_comfy(base_url: str, log_path: Path) -> tuple[subprocess.Popen[Any], str]:
+    """Start headless ComfyUI and return `(proc, normalized_base_url)` whose scheme+port matches `--port`."""
+    normalized = normalize_comfy_url(base_url)
+    parsed = urlparse(normalized)
     host = parsed.hostname or "127.0.0.1"
     port = parsed.port or 8188
+    host_fmt = f"[{host}]" if ":" in host and not host.startswith("[") else host
+    normalized = f"http://{host_fmt}:{port}"
     if not COMFY_PYTHON.is_file() or not (COMFY_ROOT / "main.py").is_file():
         raise FileNotFoundError(f"ComfyUI not found at {COMFY_ROOT} / {COMFY_PYTHON}")
     log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -145,7 +255,7 @@ def start_headless_comfy(base_url: str, log_path: Path) -> subprocess.Popen[Any]
         "--port",
         str(port),
     ]
-    print(f"[tatami] Starting headless ComfyUI on {base_url} (log: {log_path})", flush=True)
+    print(f"[tatami] Starting headless ComfyUI on {normalized} (log: {log_path})", flush=True)
     try:
         proc = subprocess.Popen(cmd, cwd=str(COMFY_ROOT), stdout=lf, stderr=subprocess.STDOUT)
     except BaseException:
@@ -153,11 +263,11 @@ def start_headless_comfy(base_url: str, log_path: Path) -> subprocess.Popen[Any]
         raise
     proc._log_handle = lf  # type: ignore[attr-defined]
     try:
-        wait_for_comfy(base_url, timeout_s=120.0, proc=proc)
+        wait_for_comfy(normalized, timeout_s=120.0, proc=proc)
     except BaseException:
         stop_headless_comfy(proc)
         raise
-    return proc
+    return proc, normalized
 
 
 def stop_headless_comfy(proc: subprocess.Popen[Any] | None) -> None:
@@ -169,6 +279,7 @@ def stop_headless_comfy(proc: subprocess.Popen[Any] | None) -> None:
     except Exception:
         try:
             proc.kill()
+            proc.wait(timeout=5)
         except Exception:
             pass
     lf = getattr(proc, "_log_handle", None)
@@ -190,21 +301,84 @@ def free_comfy_vram(base_url: str) -> None:
         pass
 
 
-def check_tatami_models() -> list[str]:
+def _get_remote_model_choices(base_url: str, subdir: str) -> set[str]:
+    node_field = _MODEL_OBJECT_INFO_MAP.get(subdir)
+    if not node_field:
+        return set()
+    node_type, field_name = node_field
+    _, payload = _http_get_json(f"{base_url.rstrip('/')}/object_info/{node_type}", timeout=15.0)
+    schema = payload.get(node_type, {}) if isinstance(payload, dict) else {}
+    spec = ((schema.get("input") or {}).get("required") or {}).get(field_name)
+    if isinstance(spec, list) and spec and isinstance(spec[0], list):
+        return {str(x) for x in spec[0]}
+    return set()
+
+
+def _matches_model_choice(target: str, choices: set[str]) -> bool:
+    if target in choices:
+        return True
+    norm_target = target.replace("\\", "/")
+    for c in choices:
+        nc = c.replace("\\", "/")
+        if nc == norm_target or nc.endswith(f"/{norm_target}"):
+            return True
+    return False
+
+
+def check_tatami_models(
+    *,
+    base_url: str | None = None,
+    comfy_root: Path | None = None,
+) -> list[str]:
+    """Verify Comfy-Tatami model availability locally (for localhost) or via `/object_info` (for remote servers)."""
+    root = comfy_root if comfy_root is not None else COMFY_ROOT
+    if base_url is None or is_local_comfy_url(base_url):
+        missing = []
+        for sub, fname in TATAMI_REQUIRED_FILES:
+            p = root / "models" / sub / fname
+            if not p.is_file() or p.stat().st_size < 1024:
+                missing.append(f"{sub}/{fname}")
+        return missing
+
+    # Remote ComfyUI server: query `/object_info` once per model category
+    cache: dict[str, set[str]] = {}
     missing = []
     for sub, fname in TATAMI_REQUIRED_FILES:
-        p = COMFY_ROOT / "models" / sub / fname
-        if not p.is_file() or p.stat().st_size < 1024:
+        if sub not in cache:
+            try:
+                cache[sub] = _get_remote_model_choices(base_url, sub)
+            except Exception as exc:
+                raise RuntimeError(
+                    f"Failed to query remote ComfyUI /object_info at {base_url} for {sub}: {exc}"
+                ) from exc
+        if not _matches_model_choice(fname, cache[sub]):
             missing.append(f"{sub}/{fname}")
     return missing
 
 
-def pick_installed_model(subdir: str, candidates: list[str]) -> str:
-    d = COMFY_ROOT / "models" / subdir
-    for c in candidates:
-        if (d / c).is_file():
-            return c
-    raise FileNotFoundError(f"None of {candidates} found in {d}")
+def pick_installed_model(
+    subdir: str,
+    candidates: list[str],
+    *,
+    comfy_root: Path | None = None,
+    base_url: str | None = None,
+) -> str:
+    root = comfy_root if comfy_root is not None else COMFY_ROOT
+    d = root / "models" / subdir
+    if base_url is None or is_local_comfy_url(base_url):
+        for c in candidates:
+            if (d / c).is_file():
+                return c
+    if base_url:
+        try:
+            choices = _get_remote_model_choices(base_url, subdir)
+            for c in candidates:
+                if _matches_model_choice(c, choices):
+                    return c
+        except Exception:
+            pass
+    where = str(d) if (base_url is None or is_local_comfy_url(base_url)) else f"remote ComfyUI ({base_url})"
+    raise FileNotFoundError(f"None of {candidates} found in {where}")
 
 
 def queue_and_collect(
@@ -226,7 +400,19 @@ def queue_and_collect(
         try:
             _, hist = _http_get_json(f"{base_url}/history/{pid}", timeout=15.0)
             transient_errors = 0
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        except urllib.error.HTTPError as exc:
+            code = exc.code
+            exc.close()
+            if code < 500:
+                raise RuntimeError(f"ComfyUI /history/{pid} HTTP {code}: {exc}") from exc
+            transient_errors += 1
+            if time.time() - t0 > timeout_s or transient_errors >= 10:
+                raise RuntimeError(
+                    f"ComfyUI /history/{pid} polling failed after {transient_errors} transient errors: {exc}"
+                ) from exc
+            time.sleep(1.5)
+            continue
+        except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException, json.JSONDecodeError) as exc:
             transient_errors += 1
             if time.time() - t0 > timeout_s or transient_errors >= 10:
                 raise RuntimeError(
@@ -235,12 +421,12 @@ def queue_and_collect(
             time.sleep(1.5)
             continue
 
-        if pid in hist:
-            entry = hist[pid]
-            status = entry.get("status", {})
+        if isinstance(hist, dict) and pid in hist:
+            entry = hist[pid] or {}
+            status = entry.get("status") or {}
             if status.get("status_str") == "error":
                 raise RuntimeError(f"ComfyUI execution error:\n{json.dumps(status, indent=2)}")
-            outputs = entry.get("outputs", {})
+            outputs = entry.get("outputs") or {}
             saved: dict[str, Path] = {}
             for nid, dest in node_to_dest.items():
                 imgs = (outputs.get(nid) or {}).get("images") or []
@@ -257,13 +443,18 @@ def queue_and_collect(
                     try:
                         _, img_bytes = _http_get_bytes(f"{base_url}/view?{qs}", timeout=60.0)
                         break
-                    except (urllib.error.URLError, TimeoutError, OSError):
+                    except urllib.error.HTTPError as exc:
+                        code = exc.code
+                        exc.close()
+                        if code < 500 or attempt == 2:
+                            raise
+                        time.sleep(1.0)
+                    except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException):
                         if attempt == 2:
                             raise
                         time.sleep(1.0)
                 assert img_bytes is not None
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                dest.write_bytes(img_bytes)
+                _atomic_write_bytes(dest, img_bytes)
                 saved[nid] = dest
                 print(f"  Saved {dest.name} ({len(img_bytes)/1024:.0f} KB)", flush=True)
             print(f"  Completed prompt_id={pid} in {time.time() - t0:.1f}s", flush=True)
@@ -290,7 +481,11 @@ def build_flux3_seamless_tile_graph(
     offset_check: bool,
     filename_prefix: str,
 ) -> dict[str, Any]:
-    shift = math.log(max(alpha, 1.0001))
+    if size < 16 or size % 16 != 0:
+        raise ValueError(f"size must be >= 16 and divisible by 16, got {size}")
+    if not math.isfinite(alpha) or alpha <= 1.0:
+        raise ValueError(f"alpha must be finite and > 1.0, got {alpha}")
+    shift = math.log(alpha)
     graph: dict[str, Any] = {
         "1": {"class_type": "UNETLoader", "inputs": {"unet_name": unet_name, "weight_dtype": "default"}},
         "2": {"class_type": "SeamlessTiling", "inputs": {"model": ["1", 0], "tile_x": tile_x, "tile_y": tile_y}},
@@ -557,15 +752,93 @@ def flip_normal_green_channel(normal_path: Path, dst_path: Path) -> None:
         raise
 
 
+def load_swatch_as_rgb(path: Path) -> Image.Image:
+    """Load an input texture swatch as 8-bit RGB, scaling 16-bit integer (I;16/I;16B/I) and float (F) modes properly."""
+    with Image.open(path) as im:
+        mode = im.mode
+        if mode.startswith("I;16") or mode == "I":
+            arr = np.asarray(im, dtype=np.float32)
+            if mode.startswith("I;16"):
+                scale_max = 65535.0
+            else:
+                amax = float(arr.max()) if arr.size else 0.0
+                if amax <= 255.0:
+                    scale_max = 255.0
+                elif amax <= 65535.0:
+                    scale_max = 65535.0
+                else:
+                    scale_max = amax
+            u8 = np.clip(np.round((arr / max(scale_max, 1e-6)) * 255.0), 0.0, 255.0).astype(np.uint8)
+            return Image.fromarray(u8, mode="L").convert("RGB")
+        if mode == "F":
+            arr = np.nan_to_num(np.asarray(im, dtype=np.float32), nan=0.0, posinf=1.0, neginf=0.0)
+            if arr.size == 0:
+                return Image.new("RGB", im.size)
+            amin = float(arr.min())
+            amax = float(arr.max())
+            if amin >= 0.0 and amax <= 1.0:
+                u8 = np.clip(np.round(arr * 255.0), 0.0, 255.0).astype(np.uint8)
+            elif amin >= 0.0 and amax <= 255.0:
+                u8 = np.clip(np.round(arr), 0.0, 255.0).astype(np.uint8)
+            elif amin >= 0.0 and amax <= 65535.0:
+                u8 = np.clip(np.round((arr / 65535.0) * 255.0), 0.0, 255.0).astype(np.uint8)
+            elif amax > amin:
+                u8 = np.clip(np.round(((arr - amin) / (amax - amin)) * 255.0), 0.0, 255.0).astype(np.uint8)
+            else:
+                u8 = np.zeros(arr.shape, dtype=np.uint8)
+            return Image.fromarray(u8, mode="L").convert("RGB")
+        return im.convert("RGB")
+
+
+def build_stage_c_optics_cmd(
+    pbr_dir: Path,
+    optics_dir: Path,
+    slug: str,
+    tile_x: bool,
+    tile_y: bool,
+    strict: bool,
+) -> list[str]:
+    cmd = [
+        sys.executable,
+        str(PIPELINE_ROOT / "scripts" / "artcraft_qa_inspect.py"),
+        "--mode",
+        "material",
+        "--dir",
+        str(pbr_dir),
+        "--material",
+        slug,
+        "--out-dir",
+        str(optics_dir),
+    ]
+    if not tile_x:
+        cmd.append("--no-tile-x")
+    if not tile_y:
+        cmd.append("--no-tile-y")
+    if strict:
+        cmd.append("--strict")
+    return cmd
+
+
 def pack_ue5_orm(ao_path: Path, rough_path: Path, out_path: Path, metallic_scalar: float = 0.0) -> None:
+    if not math.isfinite(metallic_scalar) or not (0.0 <= metallic_scalar <= 1.0):
+        raise ValueError(f"metallic_scalar must be finite and in [0.0, 1.0], got {metallic_scalar}")
     with Image.open(ao_path) as ao_im:
         ao = np.asarray(ao_im.convert("L"), dtype=np.uint8)
     with Image.open(rough_path) as r_im:
         rough = np.asarray(r_im.convert("L").resize((ao.shape[1], ao.shape[0])), dtype=np.uint8)
-    metal = np.full_like(ao, int(round(max(0.0, min(1.0, metallic_scalar)) * 255.0)))
+    metal = np.full_like(ao, int(round(metallic_scalar * 255.0)))
     orm = np.stack([ao, rough, metal], axis=-1)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    Image.fromarray(orm, mode="RGB").save(out_path)
+    tmp_path = out_path.with_name(f"{out_path.name}.{os.getpid()}.part")
+    try:
+        Image.fromarray(orm, mode="RGB").save(tmp_path, format="PNG")
+        os.replace(tmp_path, out_path)
+    except BaseException:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def build_materialcraft_handoff(slug: str, pbr_dir: Path, size: int) -> dict[str, Any]:
@@ -622,13 +895,35 @@ def main() -> int:
     ap.add_argument("--auto-start-comfy", action="store_true", help="Start headless ComfyUI if not already running and stop on exit")
     args = ap.parse_args()
 
-    missing = check_tatami_models()
-    if missing:
-        print("ERROR: Missing Comfy-Tatami weights in C:\\ComfyUI\\ComfyUI\\models\\:", file=sys.stderr)
-        for m in missing:
-            print(f"  - {m}", file=sys.stderr)
-        print("Download from https://huggingface.co/Comfy-Org/Comfy-Tatami", file=sys.stderr)
+    if args.slug in (".", "..") or not _SAFE_SLUG_RE.fullmatch(args.slug):
+        print(
+            f"ERROR: Invalid --slug {args.slug!r}. Must match ^[A-Za-z0-9._-]+$ and not be '.' or '..'.",
+            file=sys.stderr,
+        )
         return 2
+
+    if args.size < 16 or args.size % 16 != 0:
+        print(f"ERROR: --size must be >= 16 and divisible by 16, got {args.size}", file=sys.stderr)
+        return 2
+
+    if not math.isfinite(args.metallic_scalar) or not (0.0 <= args.metallic_scalar <= 1.0):
+        print(
+            f"ERROR: --metallic-scalar must be finite and in [0.0, 1.0], got {args.metallic_scalar}",
+            file=sys.stderr,
+        )
+        return 2
+
+    base_url = normalize_comfy_url(args.url)
+    is_local = is_local_comfy_url(base_url)
+
+    if is_local:
+        missing = check_tatami_models(base_url=base_url, comfy_root=COMFY_ROOT)
+        if missing:
+            print(f"ERROR: Missing Comfy-Tatami weights in {COMFY_ROOT / 'models'}:", file=sys.stderr)
+            for m in missing:
+                print(f"  - {m}", file=sys.stderr)
+            print("Download from https://huggingface.co/Comfy-Org/Comfy-Tatami", file=sys.stderr)
+            return 2
 
     out_dir = Path(args.out_dir).resolve() if args.out_dir else (PIPELINE_ROOT / "output" / "tatami" / args.slug).resolve()
     pbr_dir = out_dir / "pbr"
@@ -637,19 +932,28 @@ def main() -> int:
     pbr_dir.mkdir(parents=True, exist_ok=True)
     src_dir.mkdir(parents=True, exist_ok=True)
 
-    base_url = args.url.rstrip("/")
     tile_x = not args.no_tile_x
     tile_y = not args.no_tile_y
 
     comfy_proc: subprocess.Popen[Any] | None = None
-    staged_comfy_input: Path | None = None
     try:
         if not is_comfy_alive(base_url):
             if not args.auto_start_comfy:
                 raise RuntimeError(f"ComfyUI is not running at {base_url}; start it or pass --auto-start-comfy.")
-            comfy_proc = start_headless_comfy(base_url, out_dir / "comfyui_headless.log")
+            if not is_local:
+                raise RuntimeError(f"Cannot --auto-start-comfy for remote URL {base_url}; start the remote ComfyUI server first.")
+            comfy_proc, base_url = start_headless_comfy(base_url, out_dir / "comfyui_headless.log")
         else:
             print(f"[tatami] Using running ComfyUI at {base_url}", flush=True)
+
+        if not is_local:
+            missing = check_tatami_models(base_url=base_url, comfy_root=COMFY_ROOT)
+            if missing:
+                print(f"ERROR: Missing Comfy-Tatami weights on remote ComfyUI ({base_url}):", file=sys.stderr)
+                for m in missing:
+                    print(f"  - {m}", file=sys.stderr)
+                print("Download from https://huggingface.co/Comfy-Org/Comfy-Tatami", file=sys.stderr)
+                return 2
 
         t_total = time.time()
         seed = args.seed if args.seed is not None else random.randint(1, 2**31 - 1)
@@ -665,9 +969,14 @@ def main() -> int:
                 unet_cands = ["flux3-image-klein-bf16.safetensors", "flux3-image-klein-int8-convrot.safetensors"]
                 steps = args.steps if args.steps is not None else 16
                 cfg = args.cfg if args.cfg is not None else 1.0
-            unet = pick_installed_model("diffusion_models", unet_cands)
-            clip = pick_installed_model("text_encoders", ["qwen3vl_4b_int8_convrot.safetensors", "qwen3vl_4b_bf16.safetensors"])
-            vae = pick_installed_model("vae", ["flux2-vae.safetensors"])
+            unet = pick_installed_model("diffusion_models", unet_cands, comfy_root=COMFY_ROOT, base_url=base_url)
+            clip = pick_installed_model(
+                "text_encoders",
+                ["qwen3vl_4b_int8_convrot.safetensors", "qwen3vl_4b_bf16.safetensors"],
+                comfy_root=COMFY_ROOT,
+                base_url=base_url,
+            )
+            vae = pick_installed_model("vae", ["flux2-vae.safetensors"], comfy_root=COMFY_ROOT, base_url=base_url)
             print(f"[tatami] Stage A: FLUX.3 Klein Seamless T2I ({args.size}x{args.size}, steps={steps}, cfg={cfg}, seed={seed})", flush=True)
             t2i_graph = build_flux3_seamless_tile_graph(
                 prompt_text=args.prompt,
@@ -693,20 +1002,29 @@ def main() -> int:
             in_p = Path(args.image).resolve()
             if not in_p.is_file():
                 raise FileNotFoundError(f"Input swatch not found: {in_p}")
-            if in_p != source_swatch.resolve():
-                with Image.open(in_p) as im:
-                    im.convert("RGB").save(source_swatch, "PNG")
+            with Image.open(in_p) as im_chk:
+                needs_convert = (in_p != source_swatch.resolve()) or (im_chk.mode != "RGB")
+            if needs_convert:
+                rgb_im = load_swatch_as_rgb(in_p)
+                tmp_sw = source_swatch.with_name(f"{source_swatch.name}.{os.getpid()}.part")
+                try:
+                    rgb_im.save(tmp_sw, format="PNG")
+                    os.replace(tmp_sw, source_swatch)
+                except BaseException:
+                    try:
+                        tmp_sw.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    raise
 
-        # Stage input swatch into ComfyUI/input/ under a unique per-run filename
-        COMFY_INPUT.mkdir(parents=True, exist_ok=True)
+        # Upload input swatch via multipart POST /upload/image (works for local and remote ComfyUI servers)
         comfy_in_name = f"tatami_in_{os.getpid()}_{int(time.time() * 1000)}_{args.slug}.png"
-        staged_comfy_input = COMFY_INPUT / comfy_in_name
-        shutil.copy2(source_swatch, staged_comfy_input)
+        uploaded_in_name = upload_image_to_comfy(base_url, source_swatch, comfy_in_name)
 
         # ---- Stage B: Comfy Tatami 5-LoRA 1-step PBR estimation ----
         print(f"[tatami] Stage B: Comfy Tatami 5-LoRA PBR estimation (tile_x={tile_x}, tile_y={tile_y})...", flush=True)
         i2mat_graph = build_tatami_i2mat_graph(
-            input_image_name=comfy_in_name,
+            input_image_name=uploaded_in_name,
             tile_x=tile_x,
             tile_y=tile_y,
             prefix=f"tatami_{args.slug}",
@@ -767,18 +1085,14 @@ def main() -> int:
             rep_file = optics_dir / "artcraft_optics_report.json"
             if rep_file.exists():
                 rep_file.unlink()
-            qa_cmd = [
-                sys.executable,
-                str(PIPELINE_ROOT / "scripts" / "artcraft_qa_inspect.py"),
-                "--mode",
-                "material",
-                "--dir",
-                str(pbr_dir),
-                "--out-dir",
-                str(optics_dir),
-            ]
-            if args.strict:
-                qa_cmd.append("--strict")
+            qa_cmd = build_stage_c_optics_cmd(
+                pbr_dir=pbr_dir,
+                optics_dir=optics_dir,
+                slug=args.slug,
+                tile_x=tile_x,
+                tile_y=tile_y,
+                strict=args.strict,
+            )
             print(f"[tatami] Stage C: Running Data Optics material QA...", flush=True)
             qa_proc = subprocess.run(qa_cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
             optics_rc = qa_proc.returncode
@@ -828,11 +1142,6 @@ def main() -> int:
             return optics_rc if optics_rc != 0 else 2
         return optics_rc if args.strict else 0
     finally:
-        if staged_comfy_input is not None:
-            try:
-                staged_comfy_input.unlink(missing_ok=True)
-            except OSError:
-                pass
         stop_headless_comfy(comfy_proc)
 
 

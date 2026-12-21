@@ -118,8 +118,10 @@ FLAG_FAMILY = {
     "FACE_MULTIVIEW_NORMAL_COLLAPSE": "dsine_normal_prior",
     "HAND_ANATOMY_COLLAPSE": "mediapipe_hands",
     "BODY_POSE_ANATOMY_COLLAPSE": "mediapipe_pose",
-    "BODY_STRUCTURE_MISMATCH": "dinov2_lpips",
+    "BODY_STRUCTURE_MISMATCH": "dinov2_body",
 }
+BODY_FAMILIES = frozenset({"mediapipe_pose", "dinov2_body"})
+HAND_FAMILIES = frozenset({"mediapipe_hands"})
 
 
 def _log(msg: str) -> None:
@@ -138,6 +140,21 @@ def _f(x, nd=4):
     if not math.isfinite(x):
         return None
     return round(x, nd)
+
+
+def _sanitize_json(obj):
+    """Recursively replace non-finite floats (NaN/Inf) and NumPy scalars with strict-JSON-safe values."""
+    if obj is None or isinstance(obj, (bool, str, int)):
+        return obj
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
+    if hasattr(obj, "item") and callable(obj.item) and getattr(obj, "ndim", 1) == 0:
+        return _sanitize_json(obj.item())
+    if isinstance(obj, dict):
+        return {str(k): _sanitize_json(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_sanitize_json(v) for v in obj]
+    return obj
 
 
 # ---------------------------------------------------------------------------------------------
@@ -216,7 +233,9 @@ def umeyama_similarity(src, dst):
     var_s = float((s0 ** 2).sum() / len(src))
     if not math.isfinite(var_s) or var_s < 1e-12:
         raise ValueError("degenerate source keypoints (near-zero variance) in umeyama_similarity")
-    scale = (S * np.diag(D)).sum() / var_s
+    scale = float((S * np.diag(D)).sum() / var_s)
+    if not math.isfinite(scale) or scale <= 1e-6:
+        raise ValueError("degenerate similarity scale")
     t = mu_d - scale * R @ mu_s
     M = np.zeros((2, 3))
     M[:, :2] = scale * R
@@ -347,14 +366,47 @@ ROI_PAD = 0.5  # SCRFD under-scores faces that fill the frame (tight 512 ROI: 0.
 ROI_PAD_RETRY_BELOW = 0.50  # retry detection on a padded canvas when the unpadded score is below this
 
 
+def _imread_unicode(path: str | os.PathLike, flags: int | None = None):
+    """Read an image from any Unicode / non-ASCII Windows path via np.fromfile + cv2.imdecode."""
+    import cv2
+    np = _np()
+    if flags is None:
+        flags = cv2.IMREAD_UNCHANGED
+    p = Path(path)
+    try:
+        raw = np.fromfile(str(p), dtype=np.uint8)
+    except OSError as e:
+        raise OSError(f"cannot read {p}: {e}") from e
+    if raw.size == 0:
+        raise OSError(f"cannot read {p}: empty file")
+    im = cv2.imdecode(raw, flags)
+    if im is None:
+        raise OSError(f"cannot decode image {p}")
+    return im
+
+
+def _imwrite_png_unicode(path: str | os.PathLike, img, compression: int = 1) -> None:
+    """Write a PNG to any Unicode / non-ASCII Windows path via cv2.imencode + buf.tofile."""
+    import cv2
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    ok, buf = cv2.imencode(".png", img, [cv2.IMWRITE_PNG_COMPRESSION, int(compression)])
+    if not ok or buf is None or buf.size == 0:
+        raise OSError(f"cv2.imencode('.png') failed for {p}")
+    try:
+        buf.tofile(str(p))
+    except OSError as e:
+        raise OSError(f"cannot write PNG {p}: {e}") from e
+    if not p.is_file() or p.stat().st_size == 0:
+        raise OSError(f"wrote empty PNG {p}")
+
+
 def read_rgba(path: str, want_float: bool = False):
     """-> (bgr uint8 composited over BG, raw rgb float [0,1] (H,W,3) or None, alpha float [0,1] (H,W)).
     Integer compositing keeps a 512px tile at ~3 ms; the float RGB is only decoded for the normal AOV."""
     import cv2
     np = _np()
-    im = cv2.imread(path, cv2.IMREAD_UNCHANGED)
-    if im is None:
-        raise IOError(f"cannot read {path}")
+    im = _imread_unicode(path, cv2.IMREAD_UNCHANGED)
     if im.ndim == 2:
         im = cv2.cvtColor(im, cv2.COLOR_GRAY2BGR)
     scale = 65535.0 if im.dtype == np.uint16 else 255.0
@@ -490,7 +542,7 @@ class Engine:
             _log(f"downloading {HAND_TASK_URL}")
             _download_atomic(HAND_TASK_URL, task)
         opts = vision.HandLandmarkerOptions(
-            base_options=mpt.BaseOptions(model_asset_path=str(task)),
+            base_options=mpt.BaseOptions(model_asset_buffer=task.read_bytes()),
             running_mode=vision.RunningMode.IMAGE, num_hands=1,
             min_hand_detection_confidence=0.1, min_hand_presence_confidence=0.1, min_tracking_confidence=0.1)
         self.mp = mp
@@ -546,13 +598,16 @@ class Engine:
 
     # -- primitives ----------------------------------------------------------------------------
     def detect(self, bgr):
-        """Best face (largest area x score) -> dict or None. Detection only."""
+        """Best face (largest area x score, gated to score >= 0.30 when any passes) -> dict or None."""
         np = self.np
         bboxes, kpss = self.face_app.det_model.detect(bgr, input_size=(640, 640), max_num=0)
         if bboxes is None or len(bboxes) == 0:
             return None
-        area = (bboxes[:, 2] - bboxes[:, 0]) * (bboxes[:, 3] - bboxes[:, 1])
-        i = int(np.argmax(area * bboxes[:, 4]))
+        scores = bboxes[:, 4]
+        area = np.maximum(0.0, bboxes[:, 2] - bboxes[:, 0]) * np.maximum(0.0, bboxes[:, 3] - bboxes[:, 1])
+        high = np.where(scores >= 0.30)[0]
+        cand = high if len(high) > 0 else np.arange(len(bboxes))
+        i = int(cand[int(np.argmax(area[cand] * scores[cand]))])
         return {"bbox": bboxes[i, :4].astype(np.float64), "det_score": float(bboxes[i, 4]),
                 "kps": None if kpss is None else kpss[i].astype(np.float64), "n_faces": int(len(bboxes))}
 
@@ -604,7 +659,7 @@ class Engine:
         out["l106"] = np.asarray(face.landmark_2d_106, np.float64) if face.get("landmark_2d_106") is not None else None
         out["l68"] = np.asarray(face.landmark_3d_68, np.float64) if face.get("landmark_3d_68") is not None else None
         pose = face.get("pose")
-        out["pose_pitch_yaw_roll"] = [float(v) for v in pose] if pose is not None else None
+        out["pose_pitch_yaw_roll"] = [_f(v, 3) for v in pose] if pose is not None else None
         if want_embedding and "recognition" in self.face_app.models:
             emb = self.face_app.models["recognition"].get(bgr, face)
             emb = np.asarray(emb, np.float64).ravel()
@@ -671,7 +726,7 @@ class Engine:
             _log(f"downloading {POSE_TASK_URL}")
             _download_atomic(POSE_TASK_URL, task)
         opts = vision.PoseLandmarkerOptions(
-            base_options=mpt.BaseOptions(model_asset_path=str(task)),
+            base_options=mpt.BaseOptions(model_asset_buffer=task.read_bytes()),
             running_mode=vision.RunningMode.IMAGE, num_poses=1,
             min_pose_detection_confidence=0.2, min_pose_presence_confidence=0.2, min_tracking_confidence=0.2)
         self.pose_landmarker = vision.PoseLandmarker.create_from_options(opts)
@@ -776,32 +831,54 @@ class Judge:
         label = label or name
         if value is None:
             return
+        try:
+            fv = float(value)
+        except (TypeError, ValueError):
+            return
+        if not math.isfinite(fv):
+            return
         fk, wk = fail_key or f"{name}_fail", warn_key or f"{name}_warn"
-        if fk in self.th and value < self.th[fk]:
-            self.add(flag, "FAIL", f"{label}={value:.3f} < fail {self.th[fk]}", **{name: value})
-        elif wk in self.th and value < self.th[wk]:
-            self.add(flag, "WARN", f"{label}={value:.3f} < warn {self.th[wk]}", **{name: value})
+        if fk in self.th and fv < self.th[fk]:
+            self.add(flag, "FAIL", f"{label}={fv:.3f} < fail {self.th[fk]}", **{name: _f(fv)})
+        elif wk in self.th and fv < self.th[wk]:
+            self.add(flag, "WARN", f"{label}={fv:.3f} < warn {self.th[wk]}", **{name: _f(fv)})
 
     def hi(self, flag, name, value, warn_key=None, fail_key=None, label=None, absval=False):
         """value above threshold is bad."""
         label = label or name
         if value is None:
             return
-        v = abs(value) if absval else value
+        try:
+            fv = float(value)
+        except (TypeError, ValueError):
+            return
+        if not math.isfinite(fv):
+            return
+        v = abs(fv) if absval else fv
         fk, wk = fail_key or f"{name}_fail", warn_key or f"{name}_warn"
         if fk in self.th and v > self.th[fk]:
-            self.add(flag, "FAIL", f"|{label}|={v:.3f} > fail {self.th[fk]}", **{name: value})
+            self.add(flag, "FAIL", f"|{label}|={v:.3f} > fail {self.th[fk]}", **{name: _f(fv)})
         elif wk in self.th and v > self.th[wk]:
-            self.add(flag, "WARN", f"|{label}|={v:.3f} > warn {self.th[wk]}", **{name: value})
+            self.add(flag, "WARN", f"|{label}|={v:.3f} > warn {self.th[wk]}", **{name: _f(fv)})
 
     def finalize(self) -> tuple[str, list, list, dict]:
         if self.style == "stylized":
             fam_fail = {i["family"] for i in self.items if i["severity"] == "FAIL" and i["family"] != "info"}
-            face_fams = {f for f in fam_fail if f not in ("mediapipe_hands", "mediapipe_pose")}
+            body_fams = fam_fail & BODY_FAMILIES
+            hand_fams = fam_fail & HAND_FAMILIES
+            face_fams = fam_fail - BODY_FAMILIES - HAND_FAMILIES
             for i in self.items:
                 if i["severity"] != "FAIL":
                     continue
-                single = (i["family"] in ("mediapipe_hands", "mediapipe_pose")) or (len(face_fams) < 2)
+                fam = i["family"]
+                if fam in BODY_FAMILIES:
+                    single = len(body_fams) < 2
+                elif fam in HAND_FAMILIES:
+                    single = len(hand_fams) < 2
+                elif fam == "info":
+                    single = False
+                else:
+                    single = len(face_fams) < 2
                 if single:
                     i["severity"] = "WARN"
                     i["downgraded"] = True
@@ -823,9 +900,47 @@ class Judge:
         return status, sorted(flags), sorted(warns), details
 
 
+def _is_fullbody_reference(eng: Engine, ref_full, R: dict | None = None) -> tuple[bool, str]:
+    """Verify ref_full depicts a full body rather than a vertical portrait headshot:
+    requires detected face bbox height < 0.28 * image height AND MediaPipe Pose detecting hips + legs."""
+    H_r, W_r = ref_full.shape[:2]
+    ref_det = eng.detect(ref_full)
+    face_h_frac = None
+    if ref_det is not None and ref_det.get("bbox") is not None:
+        b = ref_det["bbox"]
+        face_h_frac = float(b[3] - b[1]) / max(float(H_r), 1.0)
+    elif R is not None and R.get("face") is not None and R["face"].get("bbox") is not None:
+        crop_name = R.get("crop")
+        b = R["face"]["bbox"]
+        if crop_name in ("full", "top40_center60", "top25_center40"):
+            face_h_frac = float(b[3] - b[1]) / max(float(H_r), 1.0)
+        elif crop_name == "full_padded":
+            sc = 1.0 if max(H_r, W_r) <= 1024 else (1024.0 / float(max(H_r, W_r)))
+            face_h_frac = float(b[3] - b[1]) / max(float(H_r) * sc, 1.0)
+    if face_h_frac is None:
+        return False, "no face detected in --ref-face to verify full-body framing"
+    if face_h_frac >= 0.28:
+        return False, f"--ref-face is a portrait/bust crop (face height {face_h_frac:.2f} >= 0.28 of image height)"
+    ref_pose = eng.pose(ref_full)
+    if ref_pose is None:
+        return False, "MediaPipe Pose did not detect a body in --ref-face"
+    rlm = ref_pose["lm"]
+
+    def _rvis(idx: int) -> bool:
+        x, y, _, v = rlm[idx]
+        return bool(v >= 0.45 and -0.02 <= x <= 1.02 and -0.02 <= y <= 1.02)
+
+    hips_vis = _rvis(23) and _rvis(24)
+    legs_vis = (_rvis(25) and _rvis(26)) or (_rvis(27) and _rvis(28))
+    if not (hips_vis and legs_vis):
+        return False, "hips/legs not visible in --ref-face (portrait/upper-body crop)"
+    return True, "verified_fullbody"
+
+
 def run_character(eng: Engine, roi_dir: str, ref_face: str | None = None, style: str = "realistic",
                   out_dir: str | None = None, thresholds: str | None = None, strict: bool = False,
-                  debug: bool = False, fullbody_pbr: str | None = None) -> tuple[dict, int]:
+                  debug: bool = False, fullbody_pbr: str | None = None,
+                  ref_fullbody: str | None = None) -> tuple[dict, int]:
     import cv2
     np = eng.np
     with eng.lock:
@@ -844,7 +959,8 @@ def run_character(eng: Engine, roi_dir: str, ref_face: str | None = None, style:
         skipped: dict = {}
         rep: dict = {
             "tool": "learned_optics", "lens": "character", "version": TOOL_VERSION, "style": style, "strict": strict,
-            "inputs": {"roi_dir": str(roi), "ref_face": ref_face, "out_dir": str(out)},
+            "inputs": {"roi_dir": str(roi), "ref_face": ref_face, "ref_fullbody": ref_fullbody,
+                       "fullbody_pbr": fullbody_pbr, "out_dir": str(out)},
         }
         t = time.perf_counter()
         found = discover_roi(roi)
@@ -1010,7 +1126,7 @@ def run_character(eng: Engine, roi_dir: str, ref_face: str | None = None, style:
                 cos = float(np.dot(A3["emb"], R["face"]["emb"]))
                 ident = {"arcface_cosine": _f(cos), "ref_det_score": _f(R["face"]["det_score"]),
                          "ref_crop": R.get("crop"), "ref_cached": R.get("cached")}
-                J.lo("FACE_IDENTITY_DRIFT", "identity_cos", cos, label="arcface_cosine")
+                J.lo("FACE_IDENTITY_DRIFT", "identity_cos", ident["arcface_cosine"], label="arcface_cosine")
             else:
                 skipped["identity"] = skipped.get("ref_face") or skipped.get("landmarks") or "missing face embedding"
             rep["identity"] = ident
@@ -1202,13 +1318,17 @@ def run_character(eng: Engine, roi_dir: str, ref_face: str | None = None, style:
             t = lap("hands_ms", t)
 
             # ---- 6b. optional full-body pose / limb symmetry & 2D-ref DINO structure check -----------
+            fb_explicit = bool(fullbody_pbr)
             fb_path = fullbody_pbr
             if not fb_path:
                 cand_fb = roi / "fullbody_front_pbr.png"
                 if cand_fb.is_file():
                     fb_path = str(cand_fb)
             body_rep: dict = {}
-            if fb_path and os.path.isfile(fb_path):
+            if fb_explicit and not os.path.isfile(fb_path):
+                skipped["fullbody_pose"] = f"fullbody_pbr not found: {fb_path}"
+                J.add("FULLBODY_PBR_NOT_FOUND", "WARN", skipped["fullbody_pose"])
+            elif fb_path and os.path.isfile(fb_path):
                 try:
                     fb_bgr, _, _ = read_rgba(fb_path)
                     pres = eng.pose(fb_bgr)
@@ -1273,22 +1393,43 @@ def run_character(eng: Engine, roi_dir: str, ref_face: str | None = None, style:
                                 J.add("BODY_POSE_ANATOMY_COLLAPSE", "FAIL", "full-body keypoint vertical ordering inverted (nose/shoulders/hips/knees/ankles)")
                             if max_asym is not None:
                                 J.hi("BODY_POSE_ANATOMY_COLLAPSE", "body_limb_asym", max_asym, label="max_limb_asym")
-                    # Full-body DINOv2 global structure similarity if --ref-face is a full-body 2D concept
-                    if ref_face and os.path.isfile(ref_face):
+                    # Full-body DINOv2 global structure similarity: use explicit --ref-fullbody, or verify --ref-face depicts a full body
+                    ref_full = None
+                    ref_full_src = None
+                    if ref_fullbody:
+                        if not os.path.isfile(ref_fullbody):
+                            skipped["fullbody_dino"] = f"ref_fullbody not found: {ref_fullbody}"
+                            J.add("REF_FULLBODY_NOT_FOUND", "WARN", skipped["fullbody_dino"])
+                        else:
+                            try:
+                                ref_full = read_rgba(ref_fullbody)[0]
+                                ref_full_src = "ref_fullbody"
+                            except OSError as e:
+                                skipped["fullbody_dino"] = f"cannot read ref_fullbody {ref_fullbody}: {e}"
+                                J.add("REF_FULLBODY_NOT_FOUND", "WARN", skipped["fullbody_dino"])
+                    elif ref_face and os.path.isfile(ref_face):
                         try:
-                            ref_full = read_rgba(ref_face)[0]
+                            cand_ref = read_rgba(ref_face)[0]
                         except OSError:
-                            ref_full = None
-                        if ref_full is not None and ref_full.shape[0] > ref_full.shape[1] * 1.15:
-                            fb224 = _letterbox_square(fb_bgr, ALIGN_SIZE)
-                            rf224 = _letterbox_square(ref_full, ALIGN_SIZE)
-                            f_fb = eng.dino_tokens(fb224).mean(dim=0)
-                            f_rf = eng.dino_tokens(rf224).mean(dim=0)
-                            f_fb = f_fb / (f_fb.norm() + 1e-8)
-                            f_rf = f_rf / (f_rf.norm() + 1e-8)
-                            b_cos = float((f_fb * f_rf).sum().cpu().item())
-                            body_rep["fullbody_dino_cos"] = _f(b_cos)
-                            J.lo("BODY_STRUCTURE_MISMATCH", "body_dino_cos", b_cos, label="fullbody_dino_cos")
+                            cand_ref = None
+                        if cand_ref is not None:
+                            is_fb, fb_reason = _is_fullbody_reference(eng, cand_ref, R)
+                            if is_fb:
+                                ref_full = cand_ref
+                                ref_full_src = "ref_face"
+                            else:
+                                skipped["fullbody_dino"] = f"skipped fullbody_dino_cos: {fb_reason}"
+                    if ref_full is not None:
+                        fb224 = _letterbox_square(fb_bgr, ALIGN_SIZE)
+                        rf224 = _letterbox_square(ref_full, ALIGN_SIZE)
+                        f_fb = eng.dino_tokens(fb224).mean(dim=0)
+                        f_rf = eng.dino_tokens(rf224).mean(dim=0)
+                        f_fb = f_fb / (f_fb.norm() + 1e-8)
+                        f_rf = f_rf / (f_rf.norm() + 1e-8)
+                        b_cos = float((f_fb * f_rf).sum().cpu().item())
+                        body_rep["fullbody_dino_cos"] = _f(b_cos)
+                        body_rep["fullbody_ref_source"] = ref_full_src
+                        J.lo("BODY_STRUCTURE_MISMATCH", "body_dino_cos", body_rep["fullbody_dino_cos"], label="fullbody_dino_cos")
                 except Exception as e:  # noqa: BLE001
                     skipped["fullbody_pose"] = f"pose evaluation error: {type(e).__name__}: {e}"
             else:
@@ -1306,13 +1447,14 @@ def run_character(eng: Engine, roi_dir: str, ref_face: str | None = None, style:
             # ---- 7. strip (annotated for humans + clean unannotated for Tier-3 blind critic) -----------
             strip_path = out / "qa_learned_face_strip.png"
             clean_strip_path = out / "qa_learned_face_strip_clean.png"
-            try:
-                strip = render_strip(eng, rep, imgs, A3, Am, R, primary_key, annotate=True)
-                cv2.imwrite(str(strip_path), strip, [cv2.IMWRITE_PNG_COMPRESSION, 1])
-                strip_clean = render_strip(eng, rep, imgs, A3, Am, R, primary_key, annotate=False)
-                cv2.imwrite(str(clean_strip_path), strip_clean, [cv2.IMWRITE_PNG_COMPRESSION, 1])
-            except Exception as e:  # never lose the JSON because of a drawing bug
-                rep.setdefault("errors", []).append(f"strip: {type(e).__name__}: {e}")
+            written_strips: dict[str, str] = {}
+            for is_ann, spath, key_name in ((True, strip_path, "strip"), (False, clean_strip_path, "strip_clean")):
+                try:
+                    im_s = render_strip(eng, rep, imgs, A3, Am, R, primary_key, annotate=is_ann)
+                    _imwrite_png_unicode(spath, im_s, compression=1)
+                    written_strips[key_name] = str(spath)
+                except Exception as e:  # never lose the JSON because of a drawing/IO bug
+                    rep.setdefault("errors", []).append(f"{key_name}: {type(e).__name__}: {e}")
             if debug:
                 try:
                     write_debug(out, crops3, dbg_normals, R)
@@ -1322,8 +1464,9 @@ def run_character(eng: Engine, roi_dir: str, ref_face: str | None = None, style:
             tm["total_ms"] = _f((time.perf_counter() - t0) * 1000, 1)
             rep["timings_ms"] = tm
             rep_path = out / "learned_optics_report.json"
-            rep["outputs"] = {"report": str(rep_path), "strip": str(strip_path), "strip_clean": str(clean_strip_path)}
-            rep_path.write_text(json.dumps(rep, indent=2), encoding="utf-8")
+            rep["outputs"] = {"report": str(rep_path), **written_strips}
+            rep = _sanitize_json(rep)
+            rep_path.write_text(json.dumps(rep, indent=2, allow_nan=False), encoding="utf-8")
             code = 1 if (strict and status == "FAIL") else 0
             return rep, code
         finally:
@@ -1572,7 +1715,7 @@ def write_debug(out: Path, crops3, dbg_normals, R):
         heat[~mask] = 0
         tiles += [viz(npri), viz(n3), heat]
     if tiles:
-        cv2.imwrite(str(out / "qa_learned_debug_aligned.png"), np.concatenate(tiles, 1))
+        _imwrite_png_unicode(out / "qa_learned_debug_aligned.png", np.concatenate(tiles, 1), compression=1)
 
 
 # ---------------------------------------------------------------------------------------------
@@ -1584,7 +1727,7 @@ def selftest(device: str) -> int:
     eng = Engine(device)
     eng._ensure_pose()  # pre-download + load pose_landmarker_lite.task so offline --fullbody-pbr works
     info = eng.info()
-    print(json.dumps(info, indent=2))
+    print(json.dumps(_sanitize_json(info), indent=2, allow_nan=False))
     rng = np.random.default_rng(0)
     img = (rng.random((512, 512, 3)) * 255).astype(np.uint8)
     bench = {}
@@ -1601,10 +1744,56 @@ def selftest(device: str) -> int:
         if eng.device == "cuda":
             eng.torch.cuda.synchronize()
         bench[name] = _f((time.perf_counter() - t1) * 1000 / 3, 2)
-    ok = eng.device != "cuda" or all(v == "CUDAExecutionProvider" for v in eng.ort_providers.values() if v != "n/a")
-    print(json.dumps({"selftest": "OK" if ok else "DEGRADED (ORT not on CUDA)", "warm_ms": bench,
-                      "total_s": _f(time.perf_counter() - t, 2)}, indent=2))
+    if device == "cuda":
+        cuda_provs = [v for v in eng.ort_providers.values() if v != "n/a"]
+        ok = (eng.device == "cuda") and bool(cuda_provs) and all(v == "CUDAExecutionProvider" for v in cuda_provs)
+        if ok:
+            status_msg = "OK"
+        elif eng.device != "cuda":
+            status_msg = "DEGRADED (CUDA requested but fell back to CPU)"
+        elif not cuda_provs:
+            status_msg = "DEGRADED (no active ORT execution providers found)"
+        else:
+            status_msg = "DEGRADED (ORT not on CUDA)"
+    else:
+        ok = True
+        status_msg = "OK"
+    print(json.dumps(_sanitize_json({"selftest": status_msg, "warm_ms": bench,
+                                     "total_s": _f(time.perf_counter() - t, 2)}), indent=2, allow_nan=False))
     return 0 if ok else 1
+
+
+def _parse_hostport(hostport: str) -> tuple[str, int]:
+    """Parse HOST, PORT, HOST:PORT, or [IPv6]:PORT cleanly."""
+    s = (hostport or "").strip()
+    if not s:
+        return "127.0.0.1", DEFAULT_PORT
+    if s.startswith("["):
+        rb = s.find("]")
+        if rb < 0:
+            raise ValueError(f"invalid --serve address (unclosed '['): {hostport!r}")
+        host = s[1:rb] or "127.0.0.1"
+        rest = s[rb + 1:]
+        if not rest:
+            port = DEFAULT_PORT
+        elif rest.startswith(":"):
+            port_s = rest[1:].strip()
+            port = int(port_s) if port_s else DEFAULT_PORT
+        else:
+            raise ValueError(f"invalid --serve address: {hostport!r}")
+    elif ":" in s:
+        host, _, port_s = s.rpartition(":")
+        host = host.strip() or "127.0.0.1"
+        port = int(port_s.strip()) if port_s.strip() else DEFAULT_PORT
+    elif s.isdigit():
+        host = "127.0.0.1"
+        port = int(s)
+    else:
+        host = s
+        port = DEFAULT_PORT
+    if not (1 <= port <= 65535):
+        raise ValueError(f"invalid --serve port {port} (must be 1..65535)")
+    return host, port
 
 
 def serve(hostport: str, device: str) -> int:
@@ -1612,9 +1801,11 @@ def serve(hostport: str, device: str) -> int:
     from fastapi import FastAPI, HTTPException
     from pydantic import BaseModel
 
-    host, _, port = hostport.rpartition(":")
-    host = host or "127.0.0.1"
-    port = int(port or DEFAULT_PORT)
+    try:
+        host, port = _parse_hostport(hostport)
+    except ValueError as e:
+        sys.stderr.write(f"error: {e}\n")
+        return 2
     eng = Engine(device)
     eng.warmup()
     _log(f"models warm on {eng.device} (load {eng.timings_load_ms.get('total')} ms, warmup {eng.timings_load_ms.get('warmup')} ms); "
@@ -1630,10 +1821,11 @@ def serve(hostport: str, device: str) -> int:
         strict: bool = False
         debug: bool = False
         fullbody_pbr: str | None = None
+        ref_fullbody: str | None = None
 
     @app.get("/health")
     def health():
-        return {"ok": True, "tool": "learned_optics", "version": TOOL_VERSION, **eng.info()}
+        return _sanitize_json({"ok": True, "tool": "learned_optics", "version": TOOL_VERSION, **eng.info()})
 
     def character(req):
         if not Path(req.roi_dir).is_dir():
@@ -1641,9 +1833,12 @@ def serve(hostport: str, device: str) -> int:
         if req.style not in ("realistic", "stylized"):
             raise HTTPException(status_code=400, detail="style must be realistic|stylized")
         t = time.perf_counter()
-        rep, code = run_character(eng, req.roi_dir, req.ref_face, req.style, req.out_dir, req.thresholds, req.strict, req.debug, req.fullbody_pbr)
+        rep, code = run_character(
+            eng, req.roi_dir, req.ref_face, req.style, req.out_dir, req.thresholds,
+            req.strict, req.debug, req.fullbody_pbr, req.ref_fullbody,
+        )
         rep["server_ms"] = _f((time.perf_counter() - t) * 1000, 1)
-        return {"exit_code": code, "report": rep}
+        return _sanitize_json({"exit_code": code, "report": rep})
 
     # real (non-string) annotation: `from __future__ import annotations` + a locally defined model would otherwise
     # make FastAPI treat `req` as a query parameter (HTTP 422)
@@ -1658,11 +1853,12 @@ def call_server(url: str, payload: dict, timeout: float = 180.0) -> dict | None:
     if not isinstance(url, str) or not url.lower().startswith(("http://", "https://")):
         sys.stderr.write(f"error: invalid --server URL (must start with http:// or https://): {url!r}\n")
         raise SystemExit(2)
-    req = urllib.request.Request(url.rstrip("/") + "/character", data=json.dumps(payload).encode("utf-8"),
+    req = urllib.request.Request(url.rstrip("/") + "/character",
+                                 data=json.dumps(_sanitize_json(payload), allow_nan=False).encode("utf-8"),
                                  headers={"Content-Type": "application/json"}, method="POST")
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
-            return json.loads(r.read().decode("utf-8"))
+            data = json.loads(r.read().decode("utf-8"))
     except urllib.error.HTTPError as e:
         sys.stderr.write(f"learned_optics server error {e.code}: {e.read().decode('utf-8', 'replace')}\n")
         raise SystemExit(2)
@@ -1672,6 +1868,21 @@ def call_server(url: str, payload: dict, timeout: float = 180.0) -> dict | None:
     except (urllib.error.URLError, ConnectionError, TimeoutError) as e:
         _log(f"server {url} unreachable ({e}); running locally (cold start)")
         return None
+    if (
+        not isinstance(data, dict)
+        or not isinstance(data.get("report"), dict)
+        or "exit_code" not in data
+        or isinstance(data.get("exit_code"), bool)
+    ):
+        got = list(data.keys()) if isinstance(data, dict) else type(data).__name__
+        sys.stderr.write(f"error: learned_optics server returned invalid payload (expected 'report' dict and 'exit_code', got {got})\n")
+        raise SystemExit(2)
+    try:
+        data["exit_code"] = int(data["exit_code"])
+    except (TypeError, ValueError):
+        sys.stderr.write(f"error: learned_optics server returned non-integer 'exit_code': {data.get('exit_code')!r}\n")
+        raise SystemExit(2)
+    return data
 
 
 def print_summary(rep: dict) -> None:
@@ -1697,6 +1908,7 @@ def main(argv=None) -> int:
     ap.add_argument("lens", nargs="?", choices=["character"], help="lens to run")
     ap.add_argument("--roi-dir")
     ap.add_argument("--ref-face")
+    ap.add_argument("--ref-fullbody", default=None, help="optional full-body 2D reference concept for fullbody_dino_cos comparison")
     ap.add_argument("--fullbody-pbr", default=None, help="optional full-body front PBR render for MediaPipe Pose + full-body DINO check")
     ap.add_argument("--style", choices=["realistic", "stylized"], default="realistic")
     ap.add_argument("--out-dir")
@@ -1729,7 +1941,7 @@ def main(argv=None) -> int:
     abspath = lambda p: str(Path(p).resolve()) if p else None  # noqa: E731
     payload = {"roi_dir": abspath(a.roi_dir), "ref_face": abspath(a.ref_face), "style": a.style, "out_dir": abspath(a.out_dir),
                "thresholds": abspath(a.thresholds), "strict": a.strict, "debug": a.debug,
-               "fullbody_pbr": abspath(a.fullbody_pbr)}
+               "fullbody_pbr": abspath(a.fullbody_pbr), "ref_fullbody": abspath(a.ref_fullbody)}
     server = a.server or os.environ.get("LEARNED_OPTICS_SERVER")
     resp = call_server(server, payload) if server else None
     if resp is not None:
@@ -1737,9 +1949,9 @@ def main(argv=None) -> int:
     else:
         eng = Engine(a.device)
         rep, code = run_character(eng, payload["roi_dir"], payload["ref_face"], a.style, payload["out_dir"],
-                                  payload["thresholds"], a.strict, a.debug, payload["fullbody_pbr"])
+                                  payload["thresholds"], a.strict, a.debug, payload["fullbody_pbr"], payload["ref_fullbody"])
     if a.json:
-        print(json.dumps(rep, indent=2))
+        print(json.dumps(_sanitize_json(rep), indent=2, allow_nan=False))
     else:
         print_summary(rep)
     return code

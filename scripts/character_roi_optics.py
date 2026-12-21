@@ -273,12 +273,18 @@ def face_heightfield_metrics(
     zs = hmax[2] - np.arange(nz, dtype=np.float64) * eff_step
     y0 = info["face_front_y"] - 0.06
     depth = np.full((len(zs), len(xs)), np.nan)
+    mirror_yaw = float(info.get("mirror_yaw_deg", 0.0))
+    r_inv = _yaw_mat(-mirror_yaw)  # inverse of _yaw_mat(mirror_yaw) used in _mirror_dists
+    pivot = np.array(info["head_center"], dtype=np.float64)
     from_can = to_can.T
-    d_world = Vector(from_can @ np.array([0.0, 1.0, 0.0]))
-    max_d = (hmax[1] - y0) + 0.01
+    from_aligned = from_can @ r_inv
+    pivot_world = from_can @ pivot
+    d_world = Vector(from_aligned @ np.array([0.0, 1.0, 0.0]))
+    max_d = (hmax[1] - y0) + 0.04
     for i, z in enumerate(zs):
         for j, x in enumerate(xs):
-            o = Vector(from_can @ np.array([x, y0, z]))
+            p_rel = np.array([x, y0, z], dtype=np.float64) - pivot
+            o = Vector(from_aligned @ p_rel + pivot_world)
             hit = bvh.ray_cast(o, d_world, max_d)
             if hit[0] is not None:
                 depth[i, j] = hit[3]
@@ -391,13 +397,18 @@ class _RoiStudio:
             r.film_transparent,
             r.filepath,
             r.use_border,
+            r.use_crop_to_border,
+            r.use_compositing,
+            r.use_sequencer,
         )
         self.prev_img = (im_set.file_format, im_set.color_mode, im_set.color_depth)
         self.prev_view = (vs.view_transform, vs.look, vs.exposure, vs.gamma, vs.use_curve_mapping)
         self.prev_cycles = None
         keep = set(o.name for o in mesh_objs)
         for o in sc.objects:
-            if o.name not in keep and o.type in ("MESH", "LIGHT", "CURVE", "SURFACE", "META", "FONT", "VOLUME", "GPENCIL", "GREASEPENCIL"):
+            if o.name in keep:
+                o.hide_render = False
+            elif o.type in ("MESH", "LIGHT", "CURVE", "SURFACE", "META", "FONT", "VOLUME", "GPENCIL", "GREASEPENCIL", "LIGHT_PROBE"):
                 o.hide_render = True
         try:
             import addon_utils
@@ -436,6 +447,9 @@ class _RoiStudio:
         r.resolution_percentage = 100
         r.film_transparent = True
         r.use_border = False
+        r.use_crop_to_border = False
+        r.use_compositing = False
+        r.use_sequencer = False
         im_set.file_format = "PNG"
         im_set.color_mode = "RGBA"
         im_set.color_depth = "8"
@@ -504,6 +518,8 @@ class _RoiStudio:
         off_can = np.array([dist * math.cos(er) * math.sin(yr), -dist * math.cos(er) * math.cos(yr), dist * math.sin(er)])
         c_w = to_world @ center
         p_w = to_world @ (center + off_can)
+        self.cam.data.clip_start = max(0.002, float(dist) * 0.01)
+        self.cam.data.clip_end = max(100.0, float(dist) * 20.0)
         self.cam.location = Vector(p_w)
         self.cam.rotation_euler = Vector(c_w - p_w).normalized().to_track_quat("-Z", "Y").to_euler()
         self.rig.location = Vector(c_w)
@@ -557,6 +573,9 @@ class _RoiStudio:
             r.film_transparent,
             r.filepath,
             r.use_border,
+            r.use_crop_to_border,
+            r.use_compositing,
+            r.use_sequencer,
         ) = self.prev
         im_set = r.image_settings
         im_set.file_format, im_set.color_mode, im_set.color_depth = self.prev_img
@@ -647,10 +666,11 @@ def render_roi_tiles(mesh_objs, info: dict[str, Any], out_dir: Path, samples: in
                 tiles[f"face_{key}_{pass_name}"] = studio.render(p, backdrop=(pass_name != "normal"))
                 manifest["face"].setdefault(key, {"yaw_deg": yaw, "elev_deg": 4.0, "dist_m": round(dist, 4)})[pass_name] = p.name
         # Hands (outside-front view so A-pose palms/fingers are visible)
+        h_scale = max(0.2, float(info["height_m"]) / 1.7)
         for side, hinfo in (info.get("hands") or {}).items():
             c = np.array(hinfo["center"])
             yaw = 62.0 if side == "l" else -62.0
-            hd = (0.26 * 0.5) / math.tan(fov * 0.5)
+            hd = (0.26 * h_scale * 0.5) / math.tan(fov * 0.5)
             for pass_name in ("clay", "pbr"):
                 _swap_materials(mesh_objs, mats.get(pass_name), mat_snapshot)
                 studio.set_pass(pass_name)
@@ -659,8 +679,8 @@ def render_roi_tiles(mesh_objs, info: dict[str, Any], out_dir: Path, samples: in
                 tiles[f"hand_{side}_{pass_name}"] = studio.render(p, backdrop=True)
                 manifest["hands"].setdefault(side, {"yaw_deg": yaw, "source": hinfo["source"]})[pass_name] = p.name
         # Collar / bust ROI (dressed characters)
-        cb = np.array([center[0], 0.5 * (hmin[1] + hmax[1]), hmin[2] - 0.12 * info["height_m"] / 1.7])
-        cd = (0.42 * 0.5) / math.tan(fov * 0.5)
+        cb = np.array([center[0], 0.5 * (hmin[1] + hmax[1]), hmin[2] - 0.12 * h_scale])
+        cd = (0.42 * h_scale * 0.5) / math.tan(fov * 0.5)
         for pass_name in ("clay", "pbr"):
             _swap_materials(mesh_objs, mats.get(pass_name), mat_snapshot)
             studio.set_pass(pass_name)
@@ -783,6 +803,7 @@ def run_character_roi_optics(
         res["face_3d_symmetry"] = face_sym
         res["face_3d_symmetry_p95_mm"] = face_sym.get("p95_mm")
         info["mirror_cx"] = face_sym.get("plane_x_m", info["head_center_x"])
+        info["mirror_yaw_deg"] = float(face_sym.get("plane_yaw_deg", 0.0))
         face_mask_w = np.zeros(len(vw), dtype=bool)
         idx_head = np.flatnonzero(hmask)
         face_mask_w[idx_head[front_half]] = True

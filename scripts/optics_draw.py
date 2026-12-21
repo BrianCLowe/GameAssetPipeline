@@ -244,15 +244,26 @@ def draw_segments(canvas: np.ndarray, seg_px: np.ndarray, seg_colors: np.ndarray
 
 def fill_even_odd(canvas: np.ndarray, seg_px: np.ndarray, color, alpha: float = 1.0) -> None:
     """Scanline even-odd polygon fill from an unordered soup of closed-loop boundary segments."""
-    if len(seg_px) == 0:
-        return
     h, w = canvas.shape[:2]
+    seg_px = np.asarray(seg_px, dtype=np.float64)
+    if h <= 0 or w <= 0 or seg_px.size == 0:
+        return
+    if seg_px.ndim != 3 or seg_px.shape[1:] != (2, 2):
+        return
+    finite = np.all(np.isfinite(seg_px), axis=(1, 2))
+    if not np.any(finite):
+        return
+    seg_px = seg_px[finite]
     y0s = seg_px[:, 0, 1]
     y1s = seg_px[:, 1, 1]
     x0s = seg_px[:, 0, 0]
     x1s = seg_px[:, 1, 0]
-    ymin = int(max(0, np.floor(min(y0s.min(), y1s.min()))))
-    ymax = int(min(h - 1, np.ceil(max(y0s.max(), y1s.max()))))
+    y_lo = min(float(y0s.min()), float(y1s.min()))
+    y_hi = max(float(y0s.max()), float(y1s.max()))
+    if y_hi < 0.0 or y_lo > (h - 1):
+        return
+    ymin = int(max(0, math.floor(y_lo)))
+    ymax = int(min(h - 1, math.ceil(y_hi)))
     col = np.array(color[:3], dtype=np.float32)
     for row in range(ymin, ymax + 1):
         yc = row + 0.5
@@ -263,10 +274,15 @@ def fill_even_odd(canvas: np.ndarray, seg_px: np.ndarray, color, alpha: float = 
         yb = y1s[crosses]
         xa = x0s[crosses]
         xb = x1s[crosses]
-        xs = np.sort(xa + (yc - ya) * (xb - xa) / (yb - ya))
+        xs = xa + (yc - ya) * (xb - xa) / (yb - ya)
+        xs = np.sort(xs[np.isfinite(xs)])
         for i in range(0, len(xs) - 1, 2):
-            c0 = int(max(0, np.ceil(xs[i] - 0.5)))
-            c1 = int(min(w - 1, np.floor(xs[i + 1] - 0.5)))
+            x_lo = float(xs[i])
+            x_hi = float(xs[i + 1])
+            if not (math.isfinite(x_lo) and math.isfinite(x_hi)):
+                continue
+            c0 = int(max(0, math.ceil(x_lo - 0.5)))
+            c1 = int(min(w - 1, math.floor(x_hi - 0.5)))
             if c1 >= c0:
                 if alpha >= 1.0:
                     canvas[row, c0 : c1 + 1, :3] = col
@@ -276,15 +292,26 @@ def fill_even_odd(canvas: np.ndarray, seg_px: np.ndarray, color, alpha: float = 
 
 def draw_ring(canvas: np.ndarray, cx: float, cy: float, radius: float, color, thickness: int = 2) -> None:
     h, w = canvas.shape[:2]
-    n = int(max(24, radius * 8))
+    if (
+        h <= 0
+        or w <= 0
+        or thickness <= 0
+        or not (math.isfinite(cx) and math.isfinite(cy) and math.isfinite(radius))
+        or radius <= 0.0
+    ):
+        return
+    max_r = radius + thickness - 1
+    cap_n = max(w, h) * 8
+    n = cap_n if (max_r * 8.0 >= cap_n) else min(cap_n, int(max(24, max_r * 8.0)))
     ang = np.linspace(0.0, 2.0 * np.pi, n)
     col = np.array(color[:3], dtype=np.float32)
     for tr in range(thickness):
         rr = radius + tr
-        xi = np.round(cx + rr * np.cos(ang)).astype(np.int64)
-        yi = np.round(cy + rr * np.sin(ang)).astype(np.int64)
-        ok = (xi >= 0) & (xi < w) & (yi >= 0) & (yi < h)
-        canvas[yi[ok], xi[ok], :3] = col
+        xf = np.round(cx + rr * np.cos(ang))
+        yf = np.round(cy + rr * np.sin(ang))
+        ok = np.isfinite(xf) & np.isfinite(yf) & (xf >= 0) & (xf < w) & (yf >= 0) & (yf < h)
+        if np.any(ok):
+            canvas[yf[ok].astype(np.int64), xf[ok].astype(np.int64), :3] = col
 
 
 def srgb_to_linear(c: np.ndarray) -> np.ndarray:

@@ -18,19 +18,36 @@ if ($remainingArgs.Count -gt 0 -and $remainingArgs[0] -eq "--") {
 }
 
 $blenderExe = $env:BLENDER_EXE
-if (-not $blenderExe -or -not (Test-Path $blenderExe)) {
-    $candidates = @(
-        "C:\Program Files\Blender Foundation\Blender 5.3\blender.exe",
-        (Get-Command blender -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source)
-    )
-    $blenderExe = $candidates | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
+if (-not $blenderExe -or -not (Test-Path -LiteralPath $blenderExe -PathType Leaf)) {
+    $discovered5 = @()
+    $bfRoot = "C:\Program Files\Blender Foundation"
+    if (Test-Path -LiteralPath $bfRoot -PathType Container) {
+        $discovered5 = @(
+            Get-ChildItem -LiteralPath $bfRoot -Directory -Filter "Blender 5.*" -ErrorAction SilentlyContinue |
+            Sort-Object -Descending -Property {
+                if ($_.Name -match 'Blender\s+(\d+(?:\.\d+)*)') {
+                    try { [version]$Matches[1] } catch { [version]"0.0" }
+                }
+                else {
+                    [version]"0.0"
+                }
+            }, Name |
+            ForEach-Object { Join-Path $_.FullName "blender.exe" }
+        )
+    }
+    $cmdBlender = Get-Command blender -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
+    $candidates = @($discovered5) + @($cmdBlender)
+    $blenderExe = $candidates | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) } | Select-Object -First 1
 }
 
 if (-not $blenderExe) {
-    throw "Blender executable not found. Set BLENDER_EXE or install Blender 5.3."
+    throw "Blender executable not found. Set BLENDER_EXE or install Blender 5.x."
 }
 
-$resolvedScript = (Resolve-Path $ScriptPath).Path
+if (-not (Test-Path -LiteralPath $ScriptPath -PathType Leaf)) {
+    throw "Script file not found: $ScriptPath"
+}
+$resolvedScript = (Resolve-Path -LiteralPath $ScriptPath).Path
 
 $prevOptixCache = $env:OPTIX_CACHE_PATH
 $setOptixCache = $false
@@ -53,11 +70,23 @@ if ($remainingArgs.Count -gt 0) {
     $argsList += $remainingArgs
 }
 
+$prevEap = $ErrorActionPreference
+$hasNativePref = Test-Path Variable:\PSNativeCommandUseErrorActionPreference
+$prevNativePref = if ($hasNativePref) { $PSNativeCommandUseErrorActionPreference } else { $null }
+$exitCode = 1
 try {
+    $ErrorActionPreference = "Continue"
+    if ($hasNativePref) {
+        $PSNativeCommandUseErrorActionPreference = $false
+    }
     & $blenderExe @argsList
-    $exitCode = $LASTEXITCODE
+    $exitCode = if ($null -ne $LASTEXITCODE) { [int]$LASTEXITCODE } else { 0 }
 }
 finally {
+    $ErrorActionPreference = $prevEap
+    if ($hasNativePref) {
+        $PSNativeCommandUseErrorActionPreference = $prevNativePref
+    }
     if ($setOptixCache) {
         if ($null -eq $prevOptixCache) {
             Remove-Item Env:OPTIX_CACHE_PATH -ErrorAction SilentlyContinue
@@ -67,6 +96,4 @@ finally {
         }
     }
 }
-if ($exitCode -ne 0) {
-    exit $exitCode
-}
+exit $exitCode

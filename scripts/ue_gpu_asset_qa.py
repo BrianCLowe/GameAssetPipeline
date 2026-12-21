@@ -331,15 +331,193 @@ def _decode_gbuffer_normals(
     return decoded_normals, norm_vecs, is_signed
 
 
-def _run_host_cli() -> int:
+def _build_cli_parser(*, require_uproject: bool) -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Gate 2 UE 5.9 Headless GPU G-Buffer & Motion QA Validator")
-    parser.add_argument("--uproject", required=True, help="Path to target .uproject file")
-    parser.add_argument("--asset", required=True, help="UE asset package path (e.g. /Game/Art/SM_Prop or /Game/Chars/SK_Hero)")
+    parser.add_argument("--uproject", required=require_uproject, default="", help="Path to target .uproject file")
+    parser.add_argument(
+        "--asset",
+        required=require_uproject,
+        default="",
+        help="UE asset package path (e.g. /Game/Art/SM_Prop or /Game/Chars/SK_Hero)",
+    )
     parser.add_argument("--anim", default="", help="Optional UAnimSequence path for multi-frame GPU motion & skinning-spike QA")
     parser.add_argument("--out-dir", default="", help="Output directory for ue_gpu_qa_report.json and qa_ue_gpu_strip.png")
     parser.add_argument("--res", type=int, default=384, help="Per-tile G-Buffer capture resolution (default: 384)")
     parser.add_argument("--warmup-frames", type=int, default=14, help="Warmup captures per view for VT/PSO/Lumen convergence")
     parser.add_argument("--strict", action="store_true", help="Exit with code 1 if QA status == FAIL")
+    return parser
+
+
+def _select_primary_skeletal_component(skel_comps: list[Any], skm_editor_sub: Any = None) -> Any | None:
+    """
+    Deterministically pick the primary body SkeletalMeshComponent on a multi-component Actor:
+      1. Name containing 'body' (excluding 'face'/'hair'/'groom'/facial accessories)
+      2. Root driver component (no leader_pose_component)
+      3. Largest LOD0 vertex count (or bounds diagonal fallback)
+      4. Deterministic alphabetical component name
+    """
+    if not skel_comps:
+        return None
+    exclude_tokens = ("face", "hair", "beard", "eyebrow", "eyelash", "mustache", "fuzz", "groom")
+
+    def _sort_key(comp: Any) -> tuple[int, int, int, str]:
+        name = str(comp.get_name()).lower() if hasattr(comp, "get_name") else ""
+        is_body = ("body" in name) and not any(tok in name for tok in exclude_tokens)
+        leader = None
+        try:
+            leader = comp.get_editor_property("leader_pose_component")
+        except Exception:
+            leader = getattr(comp, "leader_pose_component", None)
+        has_no_leader = leader is None
+
+        vert_count = 0
+        try:
+            skm = (
+                comp.get_skeletal_mesh_asset()
+                if hasattr(comp, "get_skeletal_mesh_asset")
+                else comp.get_editor_property("skinned_asset")
+            )
+            if skm is not None:
+                if skm_editor_sub is not None and hasattr(skm_editor_sub, "get_num_verts"):
+                    vert_count = int(skm_editor_sub.get_num_verts(skm, 0))
+                elif hasattr(skm, "get_num_verts"):
+                    vert_count = int(skm.get_num_verts(0))
+                elif hasattr(skm, "get_bounds"):
+                    b = skm.get_bounds()
+                    vert_count = int(float(b.box_extent.length()) * 100.0)
+        except Exception:
+            vert_count = 0
+        return (0 if is_body else 1, 0 if has_no_leader else 1, -vert_count, name)
+
+    return min(skel_comps, key=_sort_key)
+
+
+def _compute_worldgrid_checkerboard_score(
+    base_samples: list[Any],
+    fg_mask: list[bool],
+    width: int,
+    height: int,
+    min_ps_instructions: int | None = None,
+) -> tuple[float, float, float, float]:
+    """
+    Compute foreground BaseColor stats AND spatial checkerboard WorldGridMaterial detection score.
+    Returns `(bc_mean, dark_ratio, white_ratio, checker_score)`.
+
+    UE5's WorldGridMaterial renders strictly achromatic (mean_sat < 0.003) two-tone linear grey
+    squares (~0.103 dark & ~0.119 light, mean ~0.111, std ~0.008) with tight bimodal clustering
+    and sharp adjacent-pixel luminance transitions between flat tile interiors — distinguishing it
+    from smooth matte neutral-grey concrete/stone props with identical mean & std.
+    """
+    n_total = width * height
+    lum_grid = [-1.0] * n_total
+    bc_lums: list[float] = []
+    bc_sats: list[float] = []
+
+    for idx, is_fg in enumerate(fg_mask):
+        if not is_fg:
+            continue
+        bc = base_samples[idx]
+        br, bg, bb = float(bc.r), float(bc.g), float(bc.b)
+        lum = 0.2126 * br + 0.7152 * bg + 0.0722 * bb
+        lum_grid[idx] = lum
+        bc_lums.append(lum)
+        cmax = max(br, bg, bb)
+        cmin = min(br, bg, bb)
+        bc_sats.append((cmax - cmin) / max(cmax, 1e-4))
+
+    if not bc_lums:
+        return 0.0, 0.0, 0.0, 0.0
+
+    n_fg = len(bc_lums)
+    bc_mean = sum(bc_lums) / n_fg
+    dark_ratio = sum(1 for v in bc_lums if v < 0.015) / n_fg
+    white_ratio = sum(1 for v in bc_lums if v > 0.85) / n_fg
+    mean_sat = sum(bc_sats) / n_fg
+    bc_var = sum((v - bc_mean) ** 2 for v in bc_lums) / n_fg
+    bc_std = math.sqrt(bc_var)
+
+    # Fast reject if chromatic or clearly outside WorldGridMaterial's achromatic linear-grey band
+    if mean_sat >= 0.04 or bc_std < 0.0035:
+        return bc_mean, dark_ratio, white_ratio, 0.0
+
+    if mean_sat < 0.003 and 0.090 <= bc_mean <= 0.135 and 0.0040 <= bc_std <= 0.032:
+        low_vals = [v for v in bc_lums if v < bc_mean]
+        high_vals = [v for v in bc_lums if v >= bc_mean]
+        low_frac = len(low_vals) / n_fg
+        bimodal_ok = False
+        worldgrid_tones_ok = False
+        if 0.20 <= low_frac <= 0.80 and low_vals and high_vals:
+            low_mean = sum(low_vals) / len(low_vals)
+            high_mean = sum(high_vals) / len(high_vals)
+            gap = high_mean - low_mean
+            low_std = math.sqrt(sum((v - low_mean) ** 2 for v in low_vals) / len(low_vals))
+            high_std = math.sqrt(sum((v - high_mean) ** 2 for v in high_vals) / len(high_vals))
+            within_std = 0.5 * (low_std + high_std)
+            # Tight two-mode separation: WorldGrid tiles sit near ~0.103 and ~0.119 (gap ~0.016)
+            bimodal_ok = (0.009 <= gap <= 0.032) and ((within_std / max(gap, 1e-6)) < 0.42)
+            worldgrid_tones_ok = (0.088 <= low_mean <= 0.114) and (0.110 <= high_mean <= 0.136)
+
+        # Measure 4-connected spatial neighbor transitions across foreground
+        pair_count = 0
+        flat_pairs = 0
+        step_pairs = 0
+        cross_step_pairs = 0
+        for y in range(height):
+            row = y * width
+            for x in range(width):
+                idx = row + x
+                l0 = lum_grid[idx]
+                if l0 < 0.0:
+                    continue
+                if x + 1 < width:
+                    l1 = lum_grid[idx + 1]
+                    if l1 >= 0.0:
+                        pair_count += 1
+                        dl = abs(l0 - l1)
+                        if dl <= 0.0025:
+                            flat_pairs += 1
+                        elif dl >= 0.008:
+                            step_pairs += 1
+                            if (l0 < bc_mean) != (l1 < bc_mean):
+                                cross_step_pairs += 1
+                if y + 1 < height:
+                    l2 = lum_grid[idx + width]
+                    if l2 >= 0.0:
+                        pair_count += 1
+                        dl = abs(l0 - l2)
+                        if dl <= 0.0025:
+                            flat_pairs += 1
+                        elif dl >= 0.008:
+                            step_pairs += 1
+                            if (l0 < bc_mean) != (l2 < bc_mean):
+                                cross_step_pairs += 1
+
+        if pair_count > 0:
+            flat_ratio = flat_pairs / pair_count
+            cross_step_ratio = cross_step_pairs / pair_count
+            step_ratio = step_pairs / pair_count
+        else:
+            flat_ratio = cross_step_ratio = step_ratio = 0.0
+
+        spatial_checker_ok = (
+            cross_step_ratio >= 0.012
+            and ((flat_ratio + step_ratio) >= 0.72 or cross_step_ratio >= 0.10)
+        )
+        low_instr_hint = (min_ps_instructions is not None) and (min_ps_instructions <= 45)
+
+        if bimodal_ok and worldgrid_tones_ok and spatial_checker_ok:
+            return bc_mean, dark_ratio, white_ratio, 0.95
+        if bimodal_ok and worldgrid_tones_ok and low_instr_hint:
+            return bc_mean, dark_ratio, white_ratio, 0.92
+        if spatial_checker_ok and worldgrid_tones_ok:
+            return bc_mean, dark_ratio, white_ratio, 0.12
+
+    # Smooth/noisy matte grey stone/concrete fails bimodal + spatial step evidence -> keep score low
+    return bc_mean, dark_ratio, white_ratio, min(0.05, bc_std * (1.0 - min(1.0, mean_sat * 12.0)))
+
+
+def _run_host_cli() -> int:
+    parser = _build_cli_parser(require_uproject=True)
     args = parser.parse_args()
 
     uproject = Path(args.uproject).resolve()
@@ -604,11 +782,83 @@ def inspect_ue_asset(
     asset_cls = asset.get_class().get_name()
     ue_sub = unreal.get_editor_subsystem(unreal.UnrealEditorSubsystem)
     actor_sub = unreal.get_editor_subsystem(unreal.EditorActorSubsystem)
-    world = ue_sub.get_editor_world()
+    skm_ed_sub = (
+        unreal.get_editor_subsystem(unreal.SkeletalMeshEditorSubsystem)
+        if hasattr(unreal, "SkeletalMeshEditorSubsystem")
+        else None
+    )
+
+    # Use an isolated transient blank map in headless/commandlet mode so startup-map sun/fog/PPVs
+    # never double-light HDR captures; also hide any pre-existing world lights/fog/PPVs & restore in finally.
+    is_headless_run = bool(os.environ.get(ENV_CONFIG_KEY, "").strip()) or any(
+        a.lower().startswith(("-allowcommandletrendering", "-executepythonscript", "-unattended", "-run="))
+        for a in sys.argv
+    )
+    world = None
+    if is_headless_run and hasattr(unreal, "EditorLoadingAndSavingUtils"):
+        try:
+            world = unreal.EditorLoadingAndSavingUtils.new_blank_map(False)
+        except Exception as exc:
+            unreal.log_warning(f"[Gate2] EditorLoadingAndSavingUtils.new_blank_map(False) note: {exc}")
+    if world is None:
+        world = ue_sub.get_editor_world()
 
     spawned_actors: list[Any] = []
     rts_to_release: list[Any] = []
+    hidden_env_actors: list[tuple[Any, dict[str, Any]]] = []
     stage_origin = unreal.Vector(0.0, 0.0, 65000.0)
+
+    # Temporarily disable/hide any pre-existing world lighting, fog, atmosphere, or post-process volumes
+    env_classes = tuple(
+        cls
+        for cls in (
+            getattr(unreal, "Light", None),
+            getattr(unreal, "SkyLight", None),
+            getattr(unreal, "DirectionalLight", None),
+            getattr(unreal, "SkyAtmosphere", None),
+            getattr(unreal, "ExponentialHeightFog", None),
+            getattr(unreal, "VolumetricCloud", None),
+            getattr(unreal, "PostProcessVolume", None),
+        )
+        if cls is not None
+    )
+    if env_classes and actor_sub is not None:
+        try:
+            for existing_act in actor_sub.get_all_level_actors():
+                if existing_act is None or not isinstance(existing_act, env_classes):
+                    continue
+                saved: dict[str, Any] = {}
+                if hasattr(unreal, "PostProcessVolume") and isinstance(existing_act, unreal.PostProcessVolume):
+                    try:
+                        saved["ppv_enabled"] = bool(existing_act.get_editor_property("enabled"))
+                        existing_act.set_editor_property("enabled", False)
+                    except Exception:
+                        pass
+                else:
+                    try:
+                        saved["hidden_in_game"] = bool(existing_act.is_hidden())
+                        existing_act.set_actor_hidden_in_game(True)
+                    except Exception:
+                        pass
+                    try:
+                        if hasattr(existing_act, "is_temporarily_hidden_in_editor"):
+                            saved["hidden_in_editor"] = bool(existing_act.is_temporarily_hidden_in_editor(False))
+                        existing_act.set_is_temporarily_hidden_in_editor(True)
+                    except Exception:
+                        pass
+                    comp_vis: list[tuple[Any, bool]] = []
+                    try:
+                        for sc in existing_act.get_components_by_class(unreal.SceneComponent):
+                            comp_vis.append((sc, bool(sc.is_visible())))
+                            sc.set_visibility(False, False)
+                    except Exception:
+                        pass
+                    if comp_vis:
+                        saved["comp_vis"] = comp_vis
+                if saved:
+                    hidden_env_actors.append((existing_act, saved))
+        except Exception as exc:
+            unreal.log_warning(f"[Gate2] Pre-existing world lighting isolation note: {exc}")
 
     try:
         # 1. Spawn target asset into isolated high-altitude studio rig
@@ -671,10 +921,15 @@ def inspect_ue_asset(
                 (out_path / "ue_gpu_qa_report.json").write_text(json.dumps(asdict(rep), indent=2), encoding="utf-8")
                 return rep
             spawned_actors.append(target_actor)
-            for comp in target_actor.get_components_by_class(unreal.MeshComponent):
-                if isinstance(comp, unreal.SkeletalMeshComponent) and target_skel_comp is None:
-                    target_skel_comp = comp
-                    comp.set_update_animation_in_editor(True)
+            mesh_comps_sorted = sorted(
+                list(target_actor.get_components_by_class(unreal.MeshComponent)),
+                key=lambda c: str(c.get_name()).lower(),
+            )
+            skel_comps = [c for c in mesh_comps_sorted if isinstance(c, unreal.SkeletalMeshComponent)]
+            target_skel_comp = _select_primary_skeletal_component(skel_comps, skm_editor_sub=skm_ed_sub)
+            for skc in skel_comps:
+                skc.set_update_animation_in_editor(True)
+            for comp in mesh_comps_sorted:
                 for idx in range(comp.get_num_materials()):
                     mat_interfaces.append((f"{comp.get_name()}[{idx}]", comp.get_material(idx)))
         else:
@@ -817,6 +1072,7 @@ def inspect_ue_asset(
         view_metrics: list[ViewGbufferMetric] = []
         front_buffers: dict[str, Any] = {}
         lit_tiles_rgb: list[bytearray] = []
+        min_ps_instructions: int | None = None
 
         for v_idx, (v_name, v_yaw) in enumerate(views_spec):
             _aim_camera(v_yaw, elev_deg=8.0)
@@ -843,10 +1099,15 @@ def inspect_ue_asset(
                         tex_desc = [f"tex_err:{tex_exc}"]
                     try:
                         st = unreal.MaterialEditingLibrary.get_statistics(mat_iface)
+                        ps_instr = int(st.num_pixel_shader_instructions)
+                        if ps_instr > 0:
+                            min_ps_instructions = (
+                                ps_instr if min_ps_instructions is None else min(min_ps_instructions, ps_instr)
+                            )
                         unreal.log(
-                            f"[Gate2] {slot_label} ({mat_iface.get_path_name()}): ps_instr={st.num_pixel_shader_instructions}, samplers={st.num_samplers}, textures={tex_desc}"
+                            f"[Gate2] {slot_label} ({mat_iface.get_path_name()}): ps_instr={ps_instr}, samplers={st.num_samplers}, textures={tex_desc}"
                         )
-                        if st.num_pixel_shader_instructions <= 0 and f"{slot_label}:CompileFailed" not in fallback_slots:
+                        if ps_instr <= 0 and f"{slot_label}:CompileFailed" not in fallback_slots:
                             fallback_slots.append(f"{slot_label}:CompileFailed")
                     except Exception as comp_exc:
                         fallback_slots.append(f"{slot_label}:CompileError({comp_exc})")
@@ -871,42 +1132,23 @@ def inspect_ue_asset(
                 fg_mask, depth_floats, res, res, coplanar_tol, normals_xyz=decoded_normals
             )
 
-            # Foreground photometric & G-Buffer statistics
-            bc_lums: list[float] = []
-            bc_sats: list[float] = []
+            # Foreground photometric & G-Buffer statistics (with spatial checkerboard WorldGridMaterial verification)
+            bc_mean, dark_ratio, white_ratio, checker_score = _compute_worldgrid_checkerboard_score(
+                base_samples, fg_mask, res, res, min_ps_instructions=min_ps_instructions
+            )
             hdr_lums: list[float] = []
             fin_lums: list[float] = []
 
             for idx, is_fg in enumerate(fg_mask):
                 if not is_fg:
                     continue
-                bc = base_samples[idx]
-                br, bg, bb = float(bc.r), float(bc.g), float(bc.b)
-                bc_lums.append(0.2126 * br + 0.7152 * bg + 0.0722 * bb)
-                cmax = max(br, bg, bb)
-                cmin = min(br, bg, bb)
-                bc_sats.append((cmax - cmin) / max(cmax, 1e-4))
-
                 hc = hdr_samples[idx]
                 hdr_lums.append(0.2126 * float(hc.r) + 0.7152 * float(hc.g) + 0.0722 * float(hc.b))
 
                 fc = final_samples[idx]
                 fin_lums.append(0.2126 * float(fc.r) + 0.7152 * float(fc.g) + 0.0722 * float(fc.b))
 
-            n_fg = max(1, len(bc_lums))
-            bc_mean = sum(bc_lums) / n_fg if bc_lums else 0.0
-            dark_ratio = sum(1 for v in bc_lums if v < 0.015) / n_fg if bc_lums else 0.0
-            white_ratio = sum(1 for v in bc_lums if v > 0.85) / n_fg if bc_lums else 0.0
-
-            # Grey-on-grey checkerboard heuristic:
-            # UE5's WorldGridMaterial fallback renders strictly achromatic (mean_sat < 0.002) two-tone linear grey (~0.103 & ~0.119 -> mean ~0.111, std ~0.008)
-            mean_sat = sum(bc_sats) / n_fg if bc_sats else 1.0
-            bc_var = sum((v - bc_mean) ** 2 for v in bc_lums) / n_fg if bc_lums else 0.0
-            bc_std = math.sqrt(bc_var)
-            if mean_sat < 0.0025 and 0.095 <= bc_mean <= 0.130 and 0.0045 <= bc_std <= 0.030:
-                checker_score = 0.95
-            else:
-                checker_score = (bc_std * (1.0 - min(1.0, mean_sat * 12.0))) if mean_sat < 0.04 else 0.0
+            n_fg = max(1, len(fin_lums))
 
             if hdr_lums:
                 hdr_sorted = sorted(hdr_lums)
@@ -981,71 +1223,9 @@ def inspect_ue_asset(
                     "depth": depth_samples,
                 }
 
-        # 4. Optional Multi-Frame GPU Motion & Skinning-Spike Proof (SkeletalMesh + AnimSequence)
-        motion_metric: MotionGpuMetric | None = None
-        anim_missing = False
-        anim_no_skel_warning = ""
-        if anim_path:
-            anim_asset = unreal.load_asset(anim_path)
-            if not anim_asset:
-                anim_missing = True
-            elif target_skel_comp is None:
-                anim_no_skel_warning = (
-                    f"ANIM_IGNORED_NO_SKELETAL_COMPONENT ({anim_path}: asset {asset_cls} has no SkeletalMeshComponent)"
-                )
-            else:
-                _aim_camera(38.0, elev_deg=8.0)
-                try:
-                    play_len = float(anim_asset.get_play_length())
-                except Exception:
-                    play_len = float(anim_asset.get_editor_property("sequence_length"))
-                play_len = max(0.05, play_len)
-
-                phases = [0.0, 0.25, 0.50, 0.75]
-                phase_depths: list[list[float]] = []
-                bbox_areas: list[int] = []
-                max_needles = 0
-
-                for ph in phases:
-                    t_sec = ph * play_len
-                    # Toggle mode -> OverrideAnimationData runs C++ InitializeAnimScriptInstance + TickAnimation(0) + RefreshBoneTransforms,
-                    # and visibility toggle recreates the scene proxy so GPU skinning buffers update synchronously in single-frame Python!
-                    target_skel_comp.set_animation_mode(unreal.AnimationMode.ANIMATION_BLUEPRINT)
-                    target_skel_comp.override_animation_data(anim_asset, False, False, t_sec, 0.0)
-                    target_skel_comp.set_visibility(False, True)
-                    target_skel_comp.set_visibility(True, True)
-                    d_samp = _capture_raw(unreal.SceneCaptureSource.SCS_SCENE_DEPTH, rt_f32, warmup=2)
-                    d_vals = [float(x.r) if 0.05 < float(x.r) < fg_max_depth_cm else fg_max_depth_cm for x in d_samp]
-                    fg_m = [v < fg_max_depth_cm for v in d_vals]
-                    _, ndl, bb, _ = _analyze_depth_mask(fg_m, d_vals, res, res, coplanar_tol)
-                    max_needles = max(max_needles, ndl)
-                    area = max(1, (bb[2] - bb[0] + 1) * (bb[3] - bb[1] + 1)) if bb[2] >= bb[0] else 1
-                    bbox_areas.append(area)
-                    phase_depths.append(d_vals)
-
-                # Compute RMS depth delta across consecutive phases on union of foreground pixels
-                rms_list: list[float] = []
-                for i in range(1, len(phase_depths)):
-                    d0, d1 = phase_depths[i - 1], phase_depths[i]
-                    diffs = [
-                        (a - b) ** 2
-                        for a, b in zip(d0, d1)
-                        if (a < fg_max_depth_cm or b < fg_max_depth_cm)
-                    ]
-                    if diffs:
-                        rms_list.append(math.sqrt(sum(diffs) / len(diffs)))
-
-                mean_rms = sum(rms_list) / len(rms_list) if rms_list else 0.0
-                max_area_ratio = max(bbox_areas) / max(1, bbox_areas[0])
-                motion_metric = MotionGpuMetric(
-                    anim_asset_path=anim_path,
-                    sampled_phases=len(phases),
-                    mean_depth_delta_rms_cm=round(mean_rms, 3),
-                    max_bbox_area_ratio_vs_rest=round(max_area_ratio, 3),
-                    max_detached_needle_pixels=max_needles,
-                )
-
-        # 5. Optional Automatic AgentDataOptics / PhysicsDirector C++ VRAM & Modular Seam Hook (Zero-Plugin Safe!)
+        # 4. Optional Automatic AgentDataOptics / PhysicsDirector C++ VRAM & Modular Seam Hook (Zero-Plugin Safe!)
+        # Run BEFORE the animation sweep so Body, Face, and all followers remain in exact bind pose matching
+        # box_origin / radius_cm (never comparing a posed Body against a bind-pose Face).
         ado_stamp: dict[str, Any] | None = None
         seam_audit: dict[str, Any] | None = None
         optics_warnings: list[str] = []
@@ -1064,7 +1244,10 @@ def inspect_ue_asset(
 
         target_prim_comp = target_skel_comp
         if target_prim_comp is None and target_actor is not None:
-            mesh_comps = target_actor.get_components_by_class(unreal.MeshComponent)
+            mesh_comps = sorted(
+                list(target_actor.get_components_by_class(unreal.MeshComponent)),
+                key=lambda c: str(c.get_name()).lower(),
+            )
             if mesh_comps:
                 target_prim_comp = mesh_comps[0]
 
@@ -1108,7 +1291,10 @@ def inspect_ue_asset(
             if target_actor is not None and hasattr(optics_sub, "run_modular_seam_differential_optics"):
                 try:
                     body_c = face_c = None
-                    for skc in target_actor.get_components_by_class(unreal.SkeletalMeshComponent):
+                    for skc in sorted(
+                        list(target_actor.get_components_by_class(unreal.SkeletalMeshComponent)),
+                        key=lambda c: str(c.get_name()).lower(),
+                    ):
                         nm = skc.get_name().lower()
                         if nm == "body":
                             body_c = skc
@@ -1132,6 +1318,72 @@ def inspect_ue_asset(
                 except Exception as exc:
                     seam_audit = None
                     optics_warnings.append(f"MODULAR_SEAM_AUDIT_ERROR ({optics_provider}: {type(exc).__name__}: {exc})")
+
+        # 5. Optional Multi-Frame GPU Motion & Skinning-Spike Proof (SkeletalMesh + AnimSequence)
+        motion_metric: MotionGpuMetric | None = None
+        anim_missing = False
+        anim_no_skel_warning = ""
+        if anim_path:
+            anim_asset = unreal.load_asset(anim_path)
+            if not anim_asset:
+                anim_missing = True
+            elif target_skel_comp is None:
+                anim_no_skel_warning = (
+                    f"ANIM_IGNORED_NO_SKELETAL_COMPONENT ({anim_path}: asset {asset_cls} has no SkeletalMeshComponent)"
+                )
+            else:
+                _aim_camera(38.0, elev_deg=8.0)
+                try:
+                    play_len = float(anim_asset.get_play_length())
+                except Exception:
+                    play_len = float(anim_asset.get_editor_property("sequence_length"))
+                play_len = max(0.05, play_len)
+
+                phases = [0.0, 0.25, 0.50, 0.75]
+                phase_depths: list[list[float]] = []
+                bbox_areas: list[int] = []
+                max_needles = 0
+                all_skc = list(target_actor.get_components_by_class(unreal.SkeletalMeshComponent))
+
+                for ph in phases:
+                    t_sec = ph * play_len
+                    # Toggle mode -> OverrideAnimationData runs C++ InitializeAnimScriptInstance + TickAnimation(0) + RefreshBoneTransforms,
+                    # and visibility toggle recreates scene proxies so GPU skinning buffers (and followers) update synchronously!
+                    target_skel_comp.set_animation_mode(unreal.AnimationMode.ANIMATION_BLUEPRINT)
+                    target_skel_comp.override_animation_data(anim_asset, False, False, t_sec, 0.0)
+                    for skc in all_skc:
+                        skc.set_visibility(False, True)
+                        skc.set_visibility(True, True)
+                    d_samp = _capture_raw(unreal.SceneCaptureSource.SCS_SCENE_DEPTH, rt_f32, warmup=2)
+                    d_vals = [float(x.r) if 0.05 < float(x.r) < fg_max_depth_cm else fg_max_depth_cm for x in d_samp]
+                    fg_m = [v < fg_max_depth_cm for v in d_vals]
+                    _, ndl, bb, _ = _analyze_depth_mask(fg_m, d_vals, res, res, coplanar_tol)
+                    max_needles = max(max_needles, ndl)
+                    area = max(1, (bb[2] - bb[0] + 1) * (bb[3] - bb[1] + 1)) if bb[2] >= bb[0] else 1
+                    bbox_areas.append(area)
+                    phase_depths.append(d_vals)
+
+                # Compute RMS depth delta across consecutive phases on union of foreground pixels
+                rms_list: list[float] = []
+                for i in range(1, len(phase_depths)):
+                    d0, d1 = phase_depths[i - 1], phase_depths[i]
+                    diffs = [
+                        (a - b) ** 2
+                        for a, b in zip(d0, d1)
+                        if (a < fg_max_depth_cm or b < fg_max_depth_cm)
+                    ]
+                    if diffs:
+                        rms_list.append(math.sqrt(sum(diffs) / len(diffs)))
+
+                mean_rms = sum(rms_list) / len(rms_list) if rms_list else 0.0
+                max_area_ratio = max(bbox_areas) / max(1, bbox_areas[0])
+                motion_metric = MotionGpuMetric(
+                    anim_asset_path=anim_path,
+                    sampled_phases=len(phases),
+                    mean_depth_delta_rms_cm=round(mean_rms, 3),
+                    max_bbox_area_ratio_vs_rest=round(max_area_ratio, 3),
+                    max_detached_needle_pixels=max_needles,
+                )
 
         # 6. Evaluate Pass / Warn / Fail Rules
         rep = UEGpuAssetQAReport(
@@ -1335,13 +1587,59 @@ def inspect_ue_asset(
                 actor_sub.destroy_actor(act)
             except Exception:
                 pass
+        for env_act, saved in reversed(hidden_env_actors):
+            try:
+                if "ppv_enabled" in saved:
+                    env_act.set_editor_property("enabled", saved["ppv_enabled"])
+                if "hidden_in_game" in saved:
+                    env_act.set_actor_hidden_in_game(saved["hidden_in_game"])
+                if "hidden_in_editor" in saved:
+                    env_act.set_is_temporarily_hidden_in_editor(saved["hidden_in_editor"])
+                for sc, was_vis in saved.get("comp_vis", []):
+                    try:
+                        sc.set_visibility(was_vis, False)
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+
+
+def _resolve_in_engine_config(argv: list[str] | None = None) -> dict[str, Any] | None:
+    """Resolve run config inside Unreal from ENV_CONFIG_KEY or direct -ExecutePythonScript CLI args."""
+    raw = os.environ.get(ENV_CONFIG_KEY, "").strip()
+    if raw:
+        return json.loads(raw)
+    parser = _build_cli_parser(require_uproject=False)
+    args, _ = parser.parse_known_args(sys.argv[1:] if argv is None else argv)
+    if not args.asset:
+        return None
+    slug = args.asset.rstrip("/").split("/")[-1]
+    out_dir = Path(args.out_dir).resolve() if args.out_dir else (Path.cwd() / "output" / f"ue_qa_{slug}").resolve()
+    return {
+        "asset_path": args.asset,
+        "anim_path": args.anim,
+        "out_dir": str(out_dir),
+        "res": max(128, min(1024, int(args.res))),
+        "warmup_frames": max(4, min(48, int(args.warmup_frames))),
+        "strict": bool(args.strict),
+    }
 
 
 def _run_inside_unreal_from_env() -> int:
-    raw = os.environ.get(ENV_CONFIG_KEY, "")
-    if not raw:
-        return 0
-    cfg = json.loads(raw)
+    cfg = _resolve_in_engine_config()
+    if cfg is None:
+        msg = (
+            f"[Gate2] ERROR: Neither {ENV_CONFIG_KEY} nor --asset CLI argument was provided. "
+            'Pass --asset "/Game/Path/To/Asset" (and optional --out-dir, --anim, --res, --warmup-frames, --strict).'
+        )
+        try:
+            import unreal as _ue_log
+
+            _ue_log.log_error(msg)
+        except Exception:
+            pass
+        sys.stderr.write(msg + "\n")
+        return 2
     rep = inspect_ue_asset(
         asset_path=cfg["asset_path"],
         out_dir=cfg["out_dir"],

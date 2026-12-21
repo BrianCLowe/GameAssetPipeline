@@ -62,18 +62,24 @@ Because plugins like `PhysicsDirector` must have **zero plugin dependency** on `
    - **Feature-sliced headers & `.cpp` units with compile-time opt-in macros**, so a consumer plugin never pulls in unnecessary engine modules:
      - Always-on base modules (`Core`, `Engine`, `RenderCore`, `RHI`, `UnrealEd`, `ImageCore`, `ImageWrapper`, `Json`):
        - `ADO_Types.h` — plain C++ result structs + JSON serialization
-       - `ADO_RhiGuards.h/.cpp` — CPU buffer accessibility guards (`IsMultiSizeIndexContainerCPUAccessible`, etc.), synchronous PSO/VT/Texture compilation & mip-0 residency flush, `PRM_USE_SHOW_ONLY_LIST` capture helpers
+       - `ADO_OptionalBackends.h/.cpp` — compile-time/runtime probes for optional Chaos Cloth, Groom, GeometryCollection, and GeometryCache backends
+       - `ADO_RhiGuards.h/.cpp` — CPU buffer accessibility guards (`IsMultiSizeIndexContainerCPUAccessible`, etc.), synchronous PSO/VT/Texture compilation & mip-0 residency flush, `PRM_USE_SHOW_ONLY_LIST` capture & float32 G-Buffer readback helpers
        - `ADO_PngStrip.h/.cpp` — pure-C++ 5×7 font, diagnostic heatmap/cutaway/4-panel strip renderer
-       - `ADO_SkinCache.h/.cpp` — post-compute `GPUSkinCache` / `FCachedGeometry` VRAM readback, triangle fold/edge-stretch/CPU-vs-GPU divergence
-       - `ADO_Gbuffer.h/.cpp` — float32 `SCS_SceneDepth`, `SCS_Normal`, `SCS_BaseColor`, `SCS_SceneColorHDR` readback, 8-connected pinhole/slit solver, Substrate albedo & `WorldGridMaterial` checks
+       - `ADO_SkinCache.h/.cpp` — post-compute `GPUSkinCache` / `FCachedGeometry` VRAM readback, float32 `SCS_SceneDepth`/`SCS_Normal`/`SCS_BaseColor`/`SCS_SceneColorHDR` readback, 8-connected pinhole/slit solver, Substrate albedo & `WorldGridMaterial` checks, triangle fold/edge-stretch/CPU-vs-GPU divergence
        - `ADO_MultiComponent.h/.cpp` — deep Z-stack pixel-owner analysis, modular seam steps, **two-sided clearance & hovering detector**, 3D open-rim clearance
-       - `ADO_GarmentFit.h/.cpp` — support-zone vs. free-drape zone stratification, **pre-sim vs. post-sim VRAM settle delta**, 2D orthographic cutaway slice generator
+       - `ADO_GarmentFit.h/.cpp` — support-zone vs. free-drape zone stratification, **pre-sim vs. post-sim Chaos Cloth VRAM settle delta** (`ADO_WITH_CHAOS_CLOTH`), 2D orthographic cutaway slice generator
        - `ADO_ContourSymmetry.h/.cpp` — whole-silhouette cross-section peaks, true 3D mirrored-surface symmetry, face ROI auto-zoom camera framing & glossy matcap pass
+       - `ADO_SeamDiff.h/.cpp` — modular character / MetaHuman multi-LOD seam differential AOV attribution & baked skin UV-gutter seam audit
+       - `ADO_TopologyAudit.h/.cpp` — zero-spawn Stage-0 mesh/garment topology audit
+       - `ADO_DeformationDiff.h/.cpp` — pre-vs-post surface deformation diff & ground-truth `UGeometryCache` RMSE (`ADO_WITH_GEOMETRY_CACHE`)
+       - `ADO_LodPoseParity.h/.cpp` — Skeletal/MetaHuman corrective-bone & breast LOD pose parity audit
+       - `ADO_NaniteOptics.h/.cpp` — Nanite Assembly negative-scale & hidden-shadow VSM audit
      - Optional feature-gated slices:
-       - `ADO_WITH_CHAOS_CLOTH` (`ChaosClothAssetEngine`): `ADO_ChaosCloth.h/.cpp`
+       - `ADO_WITH_CHAOS_CLOTH` (`ChaosClothAssetEngine`): wired via `ADO_OptionalBackends.h/.cpp` & `ADO_GarmentFit.h/.cpp` (pre-sim vs. post-sim cloth settle delta)
        - `ADO_WITH_GROOM` (`HairStrandsCore`): `ADO_Groom.h/.cpp`
-       - `ADO_WITH_GEOMETRY_COLLECTION` (`GeometryCollectionEngine`, `GeometryCache`): `ADO_Destructible.h/.cpp`
-       - Future roadmap slices (only in full `AgentDataOptics` plugin unless opted in): `ADO_LevelGrounding`, `ADO_LocomotionVat`, `ADO_LumenLookdev`, `ADO_UmgHud`, `ADO_NiagaraVfx`
+       - `ADO_WITH_GEOMETRY_COLLECTION` (`GeometryCollectionEngine`): `ADO_Destructible.h/.cpp`
+       - `ADO_WITH_GEOMETRY_CACHE` (`GeometryCache`): `ADO_DeformationDiff.h/.cpp`
+       - Additional standalone plugin slices (opt-in when vendoring): `ADO_LevelGrounding`, `ADO_LocomotionVat`, `ADO_LumenLookdev`, `ADO_UmgHud`, `ADO_NiagaraVfx`
 
 2. **Layer B — Thin UE Editor / Python / MCP Wrapper (`Source/AgentDataOpticsEditor/`):**
    - Lives **only** in the standalone `AgentDataOptics` plugin.
@@ -83,8 +89,8 @@ Because plugins like `PhysicsDirector` must have **zero plugin dependency** on `
    - Each consumer plugin records its vendoring config (e.g., `Plugins/PhysicsDirector/ado_vendor.json`) specifying:
      - `namespace`: `"PhysicsDirectorADO"`
      - `dest`: `"Source/PhysicsDirectorEditor/Private/ThirdParty/AgentDataOptics"`
-     - `slices`: `["core", "multicomp", "garment", "contour", "groom", "destructible", "seam_diff"]`
-     - `update_command`: `python tools/vendor_ado.py --dest "<PhysicsDirector>/Plugins/PhysicsDirector/Source/PhysicsDirectorEditor/Private/ThirdParty/AgentDataOptics" --namespace PhysicsDirectorADO --slices core,multicomp,garment,contour,groom,destructible,seam_diff`
+     - `slices`: `["core", "multicomp", "garment", "contour", "groom", "destructible", "seam_diff", "lod_pose_parity", "nanite_optics"]`
+     - `update_command`: `python tools/vendor_ado.py --dest "<PhysicsDirector>/Plugins/PhysicsDirector/Source/PhysicsDirectorEditor/Private/ThirdParty/AgentDataOptics" --namespace PhysicsDirectorADO --slices core,multicomp,garment,contour,groom,destructible,seam_diff,lod_pose_parity,nanite_optics`
    - `vendor_ado.py` copies only those slices, stamps an `ADO_VENDOR_STAMP.json` with upstream commit SHA + file hashes, and supports `--check` for CI/pre-commit drift checks.
 
 ---
@@ -102,16 +108,25 @@ AgentDataOptics/
 │   │   ├── Public/ADO/
 │   │   │   ├── ADO_Config.h
 │   │   │   ├── ADO_Types.h
+│   │   │   ├── ADO_OptionalBackends.h
 │   │   │   ├── ADO_RhiGuards.h
 │   │   │   ├── ADO_PngStrip.h
 │   │   │   ├── ADO_SkinCache.h
-│   │   │   ├── ADO_Gbuffer.h
 │   │   │   ├── ADO_MultiComponent.h
 │   │   │   ├── ADO_GarmentFit.h
 │   │   │   ├── ADO_ContourSymmetry.h
-│   │   │   ├── ADO_ChaosCloth.h
+│   │   │   ├── ADO_SeamDiff.h
+│   │   │   ├── ADO_TopologyAudit.h
+│   │   │   ├── ADO_DeformationDiff.h
+│   │   │   ├── ADO_LodPoseParity.h
+│   │   │   ├── ADO_NaniteOptics.h
 │   │   │   ├── ADO_Groom.h
-│   │   │   └── ADO_Destructible.h
+│   │   │   ├── ADO_Destructible.h
+│   │   │   ├── ADO_LevelGrounding.h
+│   │   │   ├── ADO_LocomotionVat.h
+│   │   │   ├── ADO_LumenLookdev.h
+│   │   │   ├── ADO_UmgHud.h
+│   │   │   └── ADO_NiagaraVfx.h
 │   │   └── Private/ADO/
 │   │       └── (*.cpp mirrors of the above)
 │   └── AgentDataOpticsEditor/
@@ -137,13 +152,13 @@ Refactor `Plugins/PhysicsDirector/Source/PhysicsDirectorEditor/Private/PhysicsDi
 | Existing `PhysicsDirector` Method | Destination Core Slice | Notes |
 | :--- | :--- | :--- |
 | Low-level CPU buffer guards + PNG utilities | `ADO_RhiGuards` + `ADO_PngStrip` | Keep exact UE 5.9 `FMultiSizeIndexContainer`, `FStaticMeshVertexBuffer`, `FSkinWeightVertexBuffer` safety checks. |
-| `RunMeshDataOptics` / `ValidateActualRenderedMesh` | `ADO_SkinCache` + `ADO_Gbuffer` | Preserve `RTF_RGBA32F` / `RTF_RGBA16F` readback (never `RTF_R32F`), `PRM_USE_SHOW_ONLY_LIST`, and synchronous texture/shader flush. |
+| `RunMeshDataOptics` / `ValidateActualRenderedMesh` | `ADO_SkinCache` + `ADO_RhiGuards` | Preserve `RTF_RGBA32F` / `RTF_RGBA16F` readback (never `RTF_R32F`), `PRM_USE_SHOW_ONLY_LIST`, and synchronous texture/shader flush. |
 | `RunAnimationDataOptics` / `ValidateActualRenderedAnimation` | `ADO_SkinCache` | Keep multi-frame local focus-frame vertex jump (`mm`) & speed (`cm/s`) tracking. |
 | `RunActorMultiComponentDataOptics` | `ADO_MultiComponent` + `ADO_GarmentFit` | Upgrade with Phase 2 two-sided clearance & hovering metrics. |
 | `RunContourAndSymmetryDataOptics` | `ADO_ContourSymmetry` | Upgrade with Phase 3 true 3D surface mirror symmetry + face ROI auto-zoom. |
 | `InspectGroomDataOptics` | `ADO_Groom` (`ADO_WITH_GROOM`) | Keep Niagara strand VRAM readback + headgear poke-through + differential hair pass. |
 | `RenderDataOpticsDiagnosticStrip` + `CaptureFullDetailShowcaseScreenshot` | `ADO_PngStrip` + `ADO_RhiGuards` | Keep `bCastContactShadow = false` option and neutral lookdev camera framing. |
-| `InspectDomainDataOptics` (`Deformable`, `Destructible`, `Muscle`, `HairPhysicsDirectorComponent`) | **Split:** generic `Destructible` / `GeometryCache` metrics go to `ADO_Destructible`; `PhysicsDirectorRuntime`-specific component hooks stay in `PhysicsDirector` and call `ADO_Gbuffer` / `ADO_SkinCache` primitives. | Keeps `AgentDataOptics` 100% independent of `PhysicsDirectorRuntime`. |
+| `InspectDomainDataOptics` (`Deformable`, `Destructible`, `Muscle`, `HairPhysicsDirectorComponent`) | **Split:** generic `Destructible` / `GeometryCache` metrics go to `ADO_Destructible` / `ADO_DeformationDiff`; `PhysicsDirectorRuntime`-specific component hooks stay in `PhysicsDirector` and call `ADO_RhiGuards` / `ADO_SkinCache` primitives. | Keeps `AgentDataOptics` 100% independent of `PhysicsDirectorRuntime`. |
 
 ### Phase 1 Exit Gate
 - `AgentDataOptics.uplugin` compiles cleanly on UE 5.9 Win64 (`Development Editor`) with zero warnings and zero `.uasset` dependencies.
@@ -168,11 +183,10 @@ Refactor `Plugins/PhysicsDirector/Source/PhysicsDirectorEditor/Private/PhysicsDi
    Classify garment vertices/pixels using body skeleton bone heights (or normalized body Z fractions when unrigged):
    - **Support Zones (must sit *on* the body):**
      - `collar_rim` (open boundary ring around neck/clavicles): `min >= 1.5 mm`, `p95 <= 12.0 mm`
-     - `shoulder_trapezius` (upper deltoid/acromion/clavicle top): `min >= 2.0 mm`, `p90 <= 14.0 mm`
-     - `upper_back_scapula` / `upper_chest`: `min >= 2.0 mm`, `p90 <= 18.0 mm`
+     - `shoulders` (upper deltoid/acromion/clavicle top): `min >= 2.0 mm`, `p90 <= 14.0 mm`
+     - `upper_back` / `upper_chest`: `min >= 2.0 mm`, `p90 <= 18.0 mm` (`fitted`) / `<= 20.0 mm` (`tunic`)
    - **Tailored Ease Zones:**
-     - `sleeves` (upperarm/forearm): `min >= 2.0 mm`, `p90 <= 25.0 mm` (relaxed for bell sleeves via optional `--garment-style`)
-     - `waist_hips`: `min >= 2.0 mm`, `p90 <= 35.0 mm`
+     - `bust`, `underbust`, `underarm_side`, `sleeves` (upperarm/forearm: `min >= 2.0 mm`, `p90 <= 25.0 mm` fitted; relaxed per `--garment-style`), and `waist_hips` (`min >= 2.0 mm`, `p90 <= 35.0 mm` fitted; relaxed per `--garment-style`)
    - **Free-Drape Zones (allowed wide positive clearance, checked for gravity hang):**
      - `skirt_drape` (below hip line): `min >= 2.0 mm`, plus **radial-flare monotonicity / gravity-plumb check** (flags rigid horizontal "lampshade" ballooning or upward-curled hems).
 
@@ -193,7 +207,7 @@ Refactor `Plugins/PhysicsDirector/Source/PhysicsDirectorEditor/Private/PhysicsDi
 
 1. **`scripts/mesh_qa_inspect.py` (`--mode garment --ref-body <path>`):**
    - Add optional `--ref-body` flag accepting the MetaHuman/character body `.fbx` or `.glb`.
-   - Compute exact 3D BVH signed clearance from every garment vertex to `ref_body`, broken down by anatomical zone (`collar_rim`, `shoulders`, `upper_back`, `bust`, `sleeves`, `skirt`) with `min`, `p50`, `p90`, `p95`, `max` in `mesh_qa_report.json`.
+   - Compute exact 3D BVH signed clearance from every garment vertex to `ref_body`, broken down by anatomical zone (`collar_rim`, `shoulders`, `upper_chest`, `upper_back`, `bust`, `underbust`, `underarm_side`, `sleeves`, `waist_hips`, `skirt_drape`) with `min`, `p50`, `p90`, `p95`, `max` in `mesh_qa_report.json`.
    - Add strict FAIL/WARN rules:
      - `GARMENT_BODY_POKE_THROUGH` (`> 0.5%` verts `< 0 mm` or `>= 3` verts `< -1.0 mm`; `0 <= min < 1.0 mm` emits `WARN: GARMENT_CONTACT_TOO_TIGHT`)
      - `GARMENT_COLLAR_FLOATING_GAP` (`collar_rim_p95 > 12.0 mm`)
@@ -303,8 +317,8 @@ Do **not** hard-code arbitrary thresholds on day one:
 
 ## 7. Phase 5 — Re-Vendor Core into `Solarian-Industries/PhysicsDirector` & Co-Existence Verification
 
-1. Add `Plugins/PhysicsDirector/ado_vendor.json` documenting the exact slices `PhysicsDirector` uses (`core`, `multicomp`, `garment`, `contour`, `groom`, `destructible`, `seam_diff`) under `namespace: "PhysicsDirectorADO"`.
-2. Run `python tools/vendor_ado.py --dest "<PhysicsDirector>/Plugins/PhysicsDirector/Source/PhysicsDirectorEditor/Private/ThirdParty/AgentDataOptics" --namespace PhysicsDirectorADO --slices core,multicomp,garment,contour,groom,destructible,seam_diff`.
+1. Add `Plugins/PhysicsDirector/ado_vendor.json` documenting the exact slices `PhysicsDirector` uses (`core`, `multicomp`, `garment`, `contour`, `groom`, `destructible`, `seam_diff`, `lod_pose_parity`, `nanite_optics`) under `namespace: "PhysicsDirectorADO"`.
+2. Run `python tools/vendor_ado.py --dest "<PhysicsDirector>/Plugins/PhysicsDirector/Source/PhysicsDirectorEditor/Private/ThirdParty/AgentDataOptics" --namespace PhysicsDirectorADO --slices core,multicomp,garment,contour,groom,destructible,seam_diff,lod_pose_parity,nanite_optics`.
 3. Refactor `PhysicsDirectorAgentSubsystem_DataOptics.cpp` to become a thin adapter (~500–800 lines instead of 5,268 lines):
    - Keeps every existing `UPhysicsDirectorAgentSubsystem` Blueprint/Python method signature (`RunMeshDataOptics`, `RunAnimationDataOptics`, `RunActorMultiComponentDataOptics`, `RunContourAndSymmetryDataOptics`, `InspectGroomDataOptics`, `InspectDomainDataOptics`, `RenderDataOpticsDiagnosticStrip`) backward-compatible.
    - Delegates core GPU readback, two-sided garment clearance, cutaway strips, seam differential, and contour/symmetry math to `PhysicsDirectorADO::*`.
@@ -347,7 +361,7 @@ Execute in this dependency order on any UE 5.9 + Blender development environment
 
 ### Milestone 6 — Re-Vendor into `Solarian-Industries/PhysicsDirector` & Co-Existence Test
 - [x] Renamed & migrated `BrianCLowe/PhysicsPainter` -> `Solarian-Industries/PhysicsDirector` (complete UE `[CoreRedirects]`, 3 plugin modules, host project, skills/docs).
-- [x] Added `Plugins/PhysicsDirector/ado_vendor.json`, ran `python tools/vendor_ado.py --dest "Source/PhysicsDirectorEditor/Private/ThirdParty/AgentDataOptics" --namespace PhysicsDirectorADO --slices core,multicomp,garment,contour,groom,destructible,seam_diff`, and wired `UPhysicsDirectorAgentSubsystem` to delegate `CaptureFullDetailShowcaseScreenshot`, `InspectGroomDataOptics`, `RunGarmentFitDataOptics`, `RunClothSettleDeltaOptics`, `RunModularSeamDifferentialOptics`, plus hover/3D-mirror-symmetry metrics on `RunActorMultiComponentDataOptics` & `RunContourAndSymmetryDataOptics` to `PhysicsDirectorADO::*` (`vendor_ado.py --check` green).
+- [x] Added `Plugins/PhysicsDirector/ado_vendor.json`, ran `python tools/vendor_ado.py --dest "Source/PhysicsDirectorEditor/Private/ThirdParty/AgentDataOptics" --namespace PhysicsDirectorADO --slices core,multicomp,garment,contour,groom,destructible,seam_diff,lod_pose_parity,nanite_optics`, and wired `UPhysicsDirectorAgentSubsystem` to delegate `CaptureFullDetailShowcaseScreenshot`, `InspectGroomDataOptics`, `RunGarmentFitDataOptics`, `RunClothSettleDeltaOptics`, `RunModularSeamDifferentialOptics`, plus hover/3D-mirror-symmetry metrics on `RunActorMultiComponentDataOptics` & `RunContourAndSymmetryDataOptics` to `PhysicsDirectorADO::*` (`vendor_ado.py --check` green).
 - [x] **Verify:** Test A (`PhysicsDirector` standalone, zero `AgentDataOptics` dep: 0 warnings/errors, 4/4 `PhysicsDirector.DataOptics.*` automation tests pass under `-NullRHI`) and Test B (`PhysicsDirector` + standalone `AgentDataOptics` enabled together in one UE 5.9 project: 0 UHT/symbol/linker collisions, 8/8 combined `AgentDataOptics+PhysicsDirector.DataOptics` automation tests pass in the same UE 5.9 process).
 
 ---

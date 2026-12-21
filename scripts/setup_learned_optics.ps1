@@ -73,16 +73,52 @@ Step "Sidecar requirements ($Req)"
 & $uv pip install --python $py -r $Req; Check "requirements install"
 
 Step "Removing shadowing wheels & installing target ONNX / headless OpenCV runtime"
-Invoke-UvUninstall @("onnxruntime", "opencv-python", "opencv-contrib-python")
+$shadowPkgs = @("onnxruntime", "opencv-python", "opencv-contrib-python")
+if ($Cpu) { $shadowPkgs += "onnxruntime-gpu" }
+Invoke-UvUninstall $shadowPkgs
+
+$verifyAbsencePy = @'
+import importlib.metadata as md, sys
+still = []
+for name in sys.argv[1:]:
+    try:
+        md.distribution(name)
+        still.append(name)
+    except md.PackageNotFoundError:
+        pass
+if still:
+    sys.stderr.write(
+        "ERROR: shadowing wheel(s) still present after uninstall: "
+        + ", ".join(still)
+        + "\nStop any running `learned_optics.py --serve` or Python process locking DLLs in the venv and re-run setup_learned_optics.ps1 (or pass -Force).\n"
+    )
+    sys.exit(1)
+'@
+$verifyAbsencePy | & $py - @shadowPkgs
+Check "shadowing wheel removal check"
+
 if ($Cpu) {
-    Invoke-UvUninstall @("onnxruntime-gpu")
     & $uv pip install --python $py --no-deps --reinstall "onnxruntime==1.32.0" "opencv-python-headless==5.1.0.95"; Check "cpu runtime reinstall"
 } else {
     & $uv pip install --python $py --no-deps --reinstall "onnxruntime-gpu==1.32.0" "opencv-python-headless==5.1.0.95"; Check "gpu runtime reinstall"
 }
 
 Step "Verifying imports + GPU providers"
-& $py -c "import torch, onnxruntime as ort, cv2, insightface, timm, lpips, mediapipe, geffnet, fastapi; ort.preload_dlls(directory='') if hasattr(ort,'preload_dlls') and torch.cuda.is_available() else None; print('torch', torch.__version__, 'cuda', torch.cuda.is_available(), torch.version.cuda); print('onnxruntime', ort.__version__, ort.get_available_providers()); print('insightface', insightface.__version__, 'mediapipe', mediapipe.__version__, 'timm', timm.__version__, 'cv2', cv2.__version__)"
+$requireCuda = if ($Cpu) { "0" } else { "1" }
+$verifyImportsPy = @'
+import sys, torch, onnxruntime as ort, cv2, insightface, timm, lpips, mediapipe, geffnet, fastapi
+require_cuda = sys.argv[1] == "1"
+if hasattr(ort, "preload_dlls") and torch.cuda.is_available():
+    ort.preload_dlls(directory="")
+provs = ort.get_available_providers()
+print("torch", torch.__version__, "cuda", torch.cuda.is_available(), torch.version.cuda)
+print("onnxruntime", ort.__version__, provs)
+print("insightface", insightface.__version__, "mediapipe", mediapipe.__version__, "timm", timm.__version__, "cv2", cv2.__version__)
+if require_cuda:
+    assert torch.cuda.is_available(), "CUDA requested but torch.cuda.is_available() is False"
+    assert "CUDAExecutionProvider" in provs, f"CUDA requested but CUDAExecutionProvider missing from {provs}"
+'@
+$verifyImportsPy | & $py - $requireCuda
 Check "import check"
 
 if (-not $SkipSelftest) {

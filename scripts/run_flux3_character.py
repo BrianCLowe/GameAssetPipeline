@@ -16,9 +16,10 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import mimetypes
 import os
 import random
-import shutil
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -27,7 +28,66 @@ import httpx
 
 COMFY_URL_DEFAULT = "http://127.0.0.1:8188"
 COMFY_ROOT = Path(os.environ.get("COMFYUI_ROOT", r"C:\ComfyUI\ComfyUI"))
-COMFY_INPUT = COMFY_ROOT / "input"
+
+
+def _atomic_write_bytes(dest: Path, data: bytes) -> None:
+    """Atomically write bytes to `dest` via a PID-unique `.part` file + `os.replace`."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    part_path = dest.with_name(f"{dest.name}.{os.getpid()}.part")
+    try:
+        part_path.write_bytes(data)
+        os.replace(part_path, dest)
+    except BaseException:
+        try:
+            part_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def upload_image_to_comfy(
+    base_url: str,
+    src_path: Path,
+    upload_name: str,
+    client: httpx.Client | None = None,
+    timeout_s: float = 60.0,
+) -> str:
+    """Upload a local image to ComfyUI via multipart POST `/upload/image` (works for local and remote URLs)."""
+    base_url = base_url.rstrip("/")
+    raw_bytes = src_path.read_bytes()
+    mime = mimetypes.guess_type(upload_name)[0] or "image/png"
+    own_client = client is None
+    http = client if client is not None else httpx.Client()
+    last_exc: Exception | None = None
+    try:
+        for attempt in range(3):
+            try:
+                r = http.post(
+                    f"{base_url}/upload/image",
+                    files={"image": (upload_name, raw_bytes, mime)},
+                    data={"type": "input", "overwrite": "true"},
+                    timeout=timeout_s,
+                )
+                r.raise_for_status()
+                info = r.json()
+                name = info.get("name") or upload_name
+                subfolder = info.get("subfolder") or ""
+                return f"{subfolder}/{name}" if subfolder else name
+            except httpx.HTTPStatusError as exc:
+                status_code = exc.response.status_code if exc.response is not None else 0
+                if status_code < 500:
+                    raise RuntimeError(
+                        f"ComfyUI /upload/image HTTP {status_code}: {exc.response.text if exc.response is not None else exc}"
+                    ) from exc
+                last_exc = exc
+            except (httpx.RequestError, ValueError) as exc:
+                last_exc = exc
+            if attempt < 2:
+                time.sleep(0.5)
+        raise RuntimeError(f"ComfyUI /upload/image failed after 3 attempts: {last_exc}") from last_exc
+    finally:
+        if own_client:
+            http.close()
 
 
 def wait_for_comfy(
@@ -120,7 +180,13 @@ def build_flux3_prompt_graph(
     ref_image_names: list[str] | None,
     filename_prefix: str,
 ) -> dict[str, Any]:
-    shift = math.log(max(alpha, 1.0001))
+    if width < 16 or width % 16 != 0:
+        raise ValueError(f"width must be >= 16 and divisible by 16, got {width}")
+    if height < 16 or height % 16 != 0:
+        raise ValueError(f"height must be >= 16 and divisible by 16, got {height}")
+    if not math.isfinite(alpha) or alpha <= 1.0:
+        raise ValueError(f"alpha must be finite and > 1.0, got {alpha}")
+    shift = math.log(alpha)
     graph: dict[str, Any] = {
         "1": {
             "class_type": "UNETLoader",
@@ -214,6 +280,7 @@ def queue_and_wait(
     out_path: Path,
     timeout_s: float = 300.0,
     client: httpx.Client | None = None,
+    save_node_id: str = "12",
 ) -> Path:
     base_url = base_url.rstrip("/")
     own_client = client is None
@@ -233,7 +300,18 @@ def queue_and_wait(
                 hr.raise_for_status()
                 hist = hr.json()
                 transient_errors = 0
-            except httpx.RequestError as exc:
+            except httpx.HTTPStatusError as exc:
+                status_code = exc.response.status_code if exc.response is not None else 0
+                if status_code < 500:
+                    raise RuntimeError(f"ComfyUI /history/{pid} HTTP {status_code}: {exc}") from exc
+                transient_errors += 1
+                if time.time() - t0 > timeout_s or transient_errors >= 10:
+                    raise RuntimeError(
+                        f"ComfyUI /history/{pid} polling failed after {transient_errors} transient errors: {exc}"
+                    ) from exc
+                time.sleep(1.5)
+                continue
+            except (httpx.RequestError, ValueError) as exc:
                 transient_errors += 1
                 if time.time() - t0 > timeout_s or transient_errors >= 10:
                     raise RuntimeError(
@@ -242,29 +320,53 @@ def queue_and_wait(
                 time.sleep(1.5)
                 continue
 
-            if pid in hist:
-                entry = hist[pid]
-                status = entry.get("status", {})
+            if isinstance(hist, dict) and pid in hist:
+                entry = hist[pid] or {}
+                status = entry.get("status") or {}
                 status_str = status.get("status_str")
                 if status_str == "error":
                     raise RuntimeError(f"ComfyUI execution error: {json.dumps(status, indent=2)}")
-                outputs = entry.get("outputs", {})
-                for node_out in outputs.values():
+                outputs = entry.get("outputs") or {}
+                ordered_outputs: list[dict[str, Any]] = []
+                if isinstance(outputs.get(save_node_id), dict):
+                    ordered_outputs.append(outputs[save_node_id])
+                for nid, node_out in outputs.items():
+                    if nid != save_node_id and isinstance(node_out, dict):
+                        ordered_outputs.append(node_out)
+                for node_out in ordered_outputs:
                     imgs = node_out.get("images") or []
                     if imgs:
                         img_info = imgs[0]
                         fn = img_info["filename"]
                         sub = img_info.get("subfolder", "")
                         itype = img_info.get("type", "output")
-                        vr = http.get(
-                            f"{base_url}/view",
-                            params={"filename": fn, "subfolder": sub, "type": itype},
-                            timeout=30.0,
-                        )
-                        vr.raise_for_status()
-                        out_path.parent.mkdir(parents=True, exist_ok=True)
-                        out_path.write_bytes(vr.content)
-                        print(f"  Saved {out_path} ({len(vr.content)/1024:.0f} KB) in {time.time()-t0:.1f}s", flush=True)
+                        img_bytes: bytes | None = None
+                        last_dl_exc: Exception | None = None
+                        for attempt in range(3):
+                            try:
+                                vr = http.get(
+                                    f"{base_url}/view",
+                                    params={"filename": fn, "subfolder": sub, "type": itype},
+                                    timeout=30.0,
+                                )
+                                vr.raise_for_status()
+                                img_bytes = vr.content
+                                break
+                            except httpx.HTTPStatusError as exc:
+                                status_code = exc.response.status_code if exc.response is not None else 0
+                                if status_code < 500:
+                                    raise
+                                last_dl_exc = exc
+                            except httpx.RequestError as exc:
+                                last_dl_exc = exc
+                            if attempt < 2:
+                                time.sleep(1.0)
+                        if img_bytes is None:
+                            raise RuntimeError(
+                                f"ComfyUI /view download failed after 3 attempts: {last_dl_exc}"
+                            ) from last_dl_exc
+                        _atomic_write_bytes(out_path, img_bytes)
+                        print(f"  Saved {out_path} ({len(img_bytes)/1024:.0f} KB) in {time.time()-t0:.1f}s", flush=True)
                         return out_path
                 raise RuntimeError(
                     f"ComfyUI prompt_id={pid} finished (status={status_str!r}, completed={status.get('completed')}) "
@@ -296,9 +398,18 @@ def main() -> None:
     ap.add_argument("--prefix", default="flux3_blight")
     args = ap.parse_args()
 
+    if args.width < 16 or args.width % 16 != 0:
+        print(f"ERROR: --width must be >= 16 and divisible by 16, got {args.width}", file=sys.stderr)
+        sys.exit(2)
+    if args.height < 16 or args.height % 16 != 0:
+        print(f"ERROR: --height must be >= 16 and divisible by 16, got {args.height}", file=sys.stderr)
+        sys.exit(2)
+    if not math.isfinite(args.alpha) or args.alpha <= 1.0:
+        print(f"ERROR: --alpha must be finite and > 1.0, got {args.alpha}", file=sys.stderr)
+        sys.exit(2)
+
     base_url = args.url.rstrip("/")
     comfy_root = Path(args.comfy_root)
-    comfy_input = comfy_root / "input"
 
     with httpx.Client() as client:
         wait_for_comfy(base_url, client=client)
@@ -322,45 +433,34 @@ def main() -> None:
         vae = pick_installed_model("vae", ["flux2-vae.safetensors"], comfy_root=comfy_root, base_url=base_url, client=client)
 
         ref_names: list[str] = []
-        staged_paths: list[Path] = []
-        try:
-            if args.ref:
-                comfy_input.mkdir(parents=True, exist_ok=True)
-                for idx, rp in enumerate(args.ref):
-                    src = Path(rp).resolve()
-                    if not src.is_file():
-                        raise FileNotFoundError(f"Reference image not found: {src}")
-                    unique_name = f"flux3_{os.getpid()}_{idx}_{int(time.time() * 1000)}_{src.name}"
-                    dest_in = comfy_input / unique_name
-                    shutil.copy2(src, dest_in)
-                    staged_paths.append(dest_in)
-                    ref_names.append(unique_name)
+        if args.ref:
+            for idx, rp in enumerate(args.ref):
+                src = Path(rp).resolve()
+                if not src.is_file():
+                    raise FileNotFoundError(f"Reference image not found: {src}")
+                unique_name = f"flux3_{os.getpid()}_{idx}_{int(time.time() * 1000)}_{src.name}"
+                uploaded_name = upload_image_to_comfy(base_url, src, unique_name, client=client)
+                ref_names.append(uploaded_name)
 
-            seed = args.seed if args.seed is not None else random.randint(1, 2**31 - 1)
-            print(f"Running FLUX.3 Klein [{args.variant}] ({unet} + {clip}) {args.width}x{args.height} steps={steps} cfg={cfg} seed={seed} refs={ref_names}")
-            graph = build_flux3_prompt_graph(
-                base_url=base_url,
-                prompt_text=args.prompt,
-                negative_text=args.negative,
-                width=args.width,
-                height=args.height,
-                seed=seed,
-                steps=steps,
-                cfg=cfg,
-                alpha=args.alpha,
-                unet_name=unet,
-                clip_name=clip,
-                vae_name=vae,
-                ref_image_names=ref_names or None,
-                filename_prefix=args.prefix,
-            )
-            queue_and_wait(base_url, graph, Path(args.out), client=client)
-        finally:
-            for sp in staged_paths:
-                try:
-                    sp.unlink(missing_ok=True)
-                except OSError:
-                    pass
+        seed = args.seed if args.seed is not None else random.randint(1, 2**31 - 1)
+        print(f"Running FLUX.3 Klein [{args.variant}] ({unet} + {clip}) {args.width}x{args.height} steps={steps} cfg={cfg} seed={seed} refs={ref_names}")
+        graph = build_flux3_prompt_graph(
+            base_url=base_url,
+            prompt_text=args.prompt,
+            negative_text=args.negative,
+            width=args.width,
+            height=args.height,
+            seed=seed,
+            steps=steps,
+            cfg=cfg,
+            alpha=args.alpha,
+            unet_name=unet,
+            clip_name=clip,
+            vae_name=vae,
+            ref_image_names=ref_names or None,
+            filename_prefix=args.prefix,
+        )
+        queue_and_wait(base_url, graph, Path(args.out), client=client)
 
 
 if __name__ == "__main__":

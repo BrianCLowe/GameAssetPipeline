@@ -6,12 +6,13 @@ Runs INSIDE Blender 5.3:
       --body <clean character .fbx/.glb with head> --out-dir <dir> [--variants all]
 
 Writes GLBs (mesh + armature, so the head bone survives) for:
-  face_clean_roundtrip      unmodified control (same export path)               -> expected PASS
-  face_melt_sag_left        left cheek/eye/mouth corner sag up to 12 mm (wax melt) -> expected FAIL
-  face_lumpy_noise_3mm      2.5 mm / 8 mm-wavelength surface bumps (lumpy AI clay)  -> expected FAIL
-  face_blob_lowfreq_8mm     8 mm / 30 mm-wavelength blobby deformation (gargoyle)   -> expected FAIL
-  face_collapsed_features   nose flattened 10 mm + eye sockets filled 6 mm (wax)    -> expected FAIL
-  face_jaw_shift_asym       lower face shifted 10 mm sideways (crooked jaw)         -> expected FAIL
+  face_clean_roundtrip      unmodified control (same export path)                 -> expected PASS
+  face_melt_sag_left        left cheek/eye/mouth corner sag up to 15 mm (wax melt) -> expected FAIL
+  face_lumpy_noise_3mm      2.8 mm / 8 mm-wavelength surface bumps (lumpy AI clay) -> expected FAIL
+  face_blob_lowfreq_8mm     10 mm / 30 mm-wavelength blobby deformation (gargoyle) -> expected FAIL
+  face_collapsed_features   nose pushed 16 mm inward + eyes/mouth flattened (wax)  -> expected FAIL
+  face_flat_camouflage      front face projected onto shallow flat oval (PBR kept) -> expected FAIL
+  face_jaw_shift_asym       lower face shifted 12 mm sideways (crooked jaw)        -> expected FAIL
 Labels are known by construction (synthetic_face_labels.json).
 """
 

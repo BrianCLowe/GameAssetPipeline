@@ -154,31 +154,52 @@ def create_dual_wired_cloth_material(
     # eliminating 85-90 deg grazing-angle chrome Fresnel glare under Lumen Hardware Ray-Traced reflections!
     c_spec.set_editor_property("r", 0.025)
 
+    def _connect_prop(from_expr, from_pin: str, prop) -> None:
+        if not MEL.connect_material_property(from_expr, from_pin, prop):
+            raise RuntimeError(
+                f"MEL.connect_material_property failed on {mat_name}: "
+                f"{from_expr.get_name()}.{from_pin or '<default>'} -> {prop}"
+            )
+
+    def _connect_expr(from_expr, from_pin: str, to_expr, to_pin: str) -> None:
+        if not MEL.connect_material_expressions(from_expr, from_pin, to_expr, to_pin):
+            raise RuntimeError(
+                f"MEL.connect_material_expressions failed on {mat_name}: "
+                f"{from_expr.get_name()}.{from_pin or '<default>'} -> {to_expr.get_name()}.{to_pin or '<default>'}"
+            )
+
     use_substrate = unreal.SystemLibrary.get_console_variable_int_value("r.Substrate") != 0
     if not use_substrate:
-        MEL.connect_material_property(s_bc, "RGB", unreal.MaterialProperty.MP_BASE_COLOR)
-        MEL.connect_material_property(s_orm, "B", unreal.MaterialProperty.MP_METALLIC)
-        MEL.connect_material_property(c_spec, "", unreal.MaterialProperty.MP_SPECULAR)
-        MEL.connect_material_property(s_orm, "G", unreal.MaterialProperty.MP_ROUGHNESS)
-        MEL.connect_material_property(s_orm, "R", unreal.MaterialProperty.MP_AMBIENT_OCCLUSION)
-        MEL.connect_material_property(s_n, "RGB", unreal.MaterialProperty.MP_NORMAL)
+        _connect_prop(s_bc, "RGB", unreal.MaterialProperty.MP_BASE_COLOR)
+        _connect_prop(s_orm, "B", unreal.MaterialProperty.MP_METALLIC)
+        _connect_prop(c_spec, "", unreal.MaterialProperty.MP_SPECULAR)
+        _connect_prop(s_orm, "G", unreal.MaterialProperty.MP_ROUGHNESS)
+        _connect_prop(s_orm, "R", unreal.MaterialProperty.MP_AMBIENT_OCCLUSION)
+        _connect_prop(s_n, "RGB", unreal.MaterialProperty.MP_NORMAL)
     else:
         ssm = MEL.create_material_expression(mat, unreal.MaterialExpressionSubstrateShadingModels, -120, -80)
-        MEL.connect_material_expressions(s_bc, "RGB", ssm, "BaseColor")
-        MEL.connect_material_expressions(s_orm, "B", ssm, "Metallic")
-        MEL.connect_material_expressions(c_spec, "", ssm, "Specular")
-        MEL.connect_material_expressions(s_orm, "G", ssm, "Roughness")
-        MEL.connect_material_expressions(s_n, "RGB", ssm, "Normal")
-        ok_front = MEL.connect_material_property(ssm, "", unreal.MaterialProperty.MP_FRONT_MATERIAL)
-        MEL.connect_material_property(s_orm, "R", unreal.MaterialProperty.MP_AMBIENT_OCCLUSION)
-        log(f"Substrate MP_FRONT_MATERIAL connected: {ok_front}")
+        _connect_expr(s_bc, "RGB", ssm, "BaseColor")
+        _connect_expr(s_orm, "B", ssm, "Metallic")
+        _connect_expr(c_spec, "", ssm, "Specular")
+        _connect_expr(s_orm, "G", ssm, "Roughness")
+        _connect_expr(s_n, "RGB", ssm, "Normal")
+        _connect_prop(ssm, "", unreal.MaterialProperty.MP_FRONT_MATERIAL)
+        _connect_prop(s_orm, "R", unreal.MaterialProperty.MP_AMBIENT_OCCLUSION)
+        log("Substrate MP_FRONT_MATERIAL connected: True")
 
+    compile_errors: list[str] = []
     try:
-        MEL.recompile_material(mat)
+        raw_errors = MEL.recompile_material(mat)
+        compile_errors = [str(e) for e in (raw_errors or []) if str(e).strip()]
     except Exception as exc:
         unreal.log_warning(
             f"[MH_OUTFIT] MEL.recompile_material({mat.get_name()}) skipped (likely -NullRHI / !CanEverRender): {exc}. "
             "Re-run with -AllowCommandletRendering -ExecutePythonScript= to compile shaders headlessly."
+        )
+    if compile_errors:
+        raise RuntimeError(
+            f"MEL.recompile_material({mat.get_name()}) failed with {len(compile_errors)} error(s): "
+            + "; ".join(compile_errors)
         )
     unreal.EditorAssetLibrary.save_loaded_asset(mat)
     log(f"Created Material {mat.get_path_name()}")
@@ -187,17 +208,12 @@ def create_dual_wired_cloth_material(
 
 def assign_material_to_skm(mesh: unreal.SkeletalMesh, mat: unreal.Material) -> None:
     mats = list(mesh.get_editor_property("materials"))
-    new_mats = []
     if not mats:
-        new_mats.append(unreal.SkeletalMaterial(material_interface=mat, material_slot_name="Garment"))
+        mats = [unreal.SkeletalMaterial(material_interface=mat, material_slot_name="Garment")]
     else:
         for smat in mats:
-            smat_copy = unreal.SkeletalMaterial(
-                material_interface=mat,
-                material_slot_name=smat.get_editor_property("material_slot_name"),
-            )
-            new_mats.append(smat_copy)
-    mesh.set_editor_property("materials", new_mats)
+            smat.set_editor_property("material_interface", mat)
+    mesh.set_editor_property("materials", mats)
     unreal.EditorAssetLibrary.save_loaded_asset(mesh)
 
 
@@ -230,13 +246,20 @@ def parse_args() -> argparse.Namespace:
     )
     ap.add_argument(
         "--mh-ref-fullbody",
-        default=os.environ.get("MH_REF_FULLBODY_PATH", DEFAULT_MH_REF_FULLBODY_PATH),
-        help="MetaHuman combined Body+Head reference SkeletalMesh path (env: MH_REF_FULLBODY_PATH).",
+        default=os.environ.get("MH_REF_FULLBODY_PATH")
+        or os.environ.get("MH_FULLBODY_ASSET")
+        or DEFAULT_MH_REF_FULLBODY_PATH,
+        help="MetaHuman combined Body+Head reference SkeletalMesh path (env: MH_REF_FULLBODY_PATH / MH_FULLBODY_ASSET).",
     )
     ap.add_argument(
         "--mh-ref-phys",
         default=os.environ.get("MH_REF_PHYS_PATH", DEFAULT_MH_REF_PHYS_PATH),
         help="MetaHuman reference UPhysicsAsset path (env: MH_REF_PHYS_PATH).",
+    )
+    ap.add_argument(
+        "--force-refresh-ref",
+        action="store_true",
+        help="Fail immediately if --mh-ref-fullbody is missing instead of keeping an existing SKM_MH_Ref_CombinedSkelMesh.",
     )
     args, _ = ap.parse_known_args(sys.argv[1:])
     return args
@@ -292,14 +315,36 @@ def main() -> None:
     assign_material_to_skm(render_skm, mat)
     assign_material_to_skm(sim_skm, mat)
 
-    # Duplicate reference combined body mesh (name ending in CombinedSkelMesh per Epic verifier 2007)
+    # Duplicate/refresh reference combined body mesh (name ending in CombinedSkelMesh per Epic verifier 2007)
     ref_body_path = f"{binding_dir}/SKM_MH_Ref_CombinedSkelMesh"
-    if not unreal.EditorAssetLibrary.does_asset_exist(ref_body_path):
-        unreal.EditorAssetLibrary.duplicate_asset(mh_ref_fullbody_path, ref_body_path)
+    src_norm = mh_ref_fullbody_path.split(".")[0].rstrip("/")
+    dst_norm = ref_body_path.split(".")[0].rstrip("/")
+    if src_norm != dst_norm:
+        src_exists = unreal.EditorAssetLibrary.does_asset_exist(mh_ref_fullbody_path)
+        if not src_exists:
+            if args.force_refresh_ref or not unreal.EditorAssetLibrary.does_asset_exist(ref_body_path):
+                raise RuntimeError(
+                    f"Source reference body '{mh_ref_fullbody_path}' does not exist; "
+                    "pass --mh-ref-fullbody or set MH_REF_FULLBODY_PATH / MH_FULLBODY_ASSET."
+                )
+            unreal.log_warning(
+                f"[MH_OUTFIT] Source reference body '{mh_ref_fullbody_path}' not found; "
+                f"retaining existing {ref_body_path}."
+            )
+        else:
+            if unreal.EditorAssetLibrary.does_asset_exist(ref_body_path):
+                if not unreal.EditorAssetLibrary.delete_asset(ref_body_path):
+                    raise RuntimeError(
+                        f"Failed to delete stale reference body {ref_body_path} before refreshing from '{mh_ref_fullbody_path}'"
+                    )
+            if not unreal.EditorAssetLibrary.duplicate_asset(mh_ref_fullbody_path, ref_body_path):
+                raise RuntimeError(
+                    f"Failed to duplicate reference body '{mh_ref_fullbody_path}' to {ref_body_path}"
+                )
     ref_body = unreal.load_asset(ref_body_path)
     if not ref_body:
         raise RuntimeError(
-            f"Failed to duplicate reference body '{mh_ref_fullbody_path}' to {ref_body_path}"
+            f"Failed to load reference body '{mh_ref_fullbody_path}' at {ref_body_path}"
         )
     log(f"Reference CombinedSkelMesh: {ref_body.get_path_name()}")
 

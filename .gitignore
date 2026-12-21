@@ -80,6 +80,9 @@ tmp/
 .cache/
 runs/
 jobs/
+qa_escalation_state.json
+blind_critic_verdict.json
+blind_critic_packet/
 *.blend1
 *.blend2
 

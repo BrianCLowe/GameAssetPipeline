@@ -302,12 +302,25 @@ def validate_verdict(verdict: Any, panel_names: Iterable[str] | None = None) -> 
 
 
 def extract_json_object(text: str) -> Any:
-    """Parse a critic reply that may be wrapped in markdown fences or prose (rejects NaN/Infinity)."""
+    """Parse a critic reply that may be wrapped in markdown fences or prose (rejects NaN/Infinity).
+
+    Reasoning models may quote the prompt schema skeleton or emit scratch JSON before their final
+    verdict. Prefer the LAST schema-valid verdict object across fenced and unfenced blocks, else
+    the LAST object containing 'player_ship_verdict', else the last fenced / decoded JSON object.
+    """
     text = text.strip()
     dec = json.JSONDecoder(parse_constant=_reject_nan_constant)
     last_err: Exception | None = None
 
-    # 1. Scan non-greedy fenced code blocks first (handles multi-block replies)
+    # 1. Try parsing the entire reply directly (fast path for pure JSON replies)
+    try:
+        val = json.loads(text, parse_constant=_reject_nan_constant)
+        if isinstance(val, dict):
+            return val
+    except (json.JSONDecodeError, ValueError) as e:
+        last_err = e
+
+    # 2. Scan non-greedy fenced code blocks (handles multi-block replies)
     fenced_objs: list[dict[str, Any]] = []
     for m in re.finditer(r"```(?:json)?\s*(.*?)\s*```", text, re.DOTALL | re.IGNORECASE):
         block = m.group(1).strip()
@@ -319,21 +332,8 @@ def extract_json_object(text: str) -> Any:
                 fenced_objs.append(val)
         except (json.JSONDecodeError, ValueError) as e:
             last_err = e
-    if fenced_objs:
-        for obj in fenced_objs:
-            if "player_ship_verdict" in obj:
-                return obj
-        return fenced_objs[0]
 
-    # 2. Try parsing the entire reply directly
-    try:
-        val = json.loads(text, parse_constant=_reject_nan_constant)
-        if isinstance(val, dict):
-            return val
-    except (json.JSONDecodeError, ValueError) as e:
-        last_err = e
-
-    # 3. Fallback: scan '{' offsets with JSONDecoder.raw_decode
+    # 3. Scan '{' offsets across the full reply in chronological order with JSONDecoder.raw_decode
     decoded_objs: list[dict[str, Any]] = []
     pos = 0
     while True:
@@ -349,11 +349,20 @@ def extract_json_object(text: str) -> Any:
         except (json.JSONDecodeError, ValueError) as e:
             last_err = e
         pos = idx + 1
+
+    # Prefer the LAST schema-valid verdict object, then the LAST verdict-like object
+    for pool in (decoded_objs, fenced_objs):
+        valid = [o for o in pool if "player_ship_verdict" in o and not schema_validate(o, VERDICT_SCHEMA)]
+        if valid:
+            return valid[-1]
+    for pool in (decoded_objs, fenced_objs):
+        verdict_like = [o for o in pool if "player_ship_verdict" in o]
+        if verdict_like:
+            return verdict_like[-1]
+    if fenced_objs:
+        return fenced_objs[-1]
     if decoded_objs:
-        for obj in decoded_objs:
-            if "player_ship_verdict" in obj:
-                return obj
-        return decoded_objs[0]
+        return decoded_objs[-1]
 
     if last_err is not None:
         raise last_err
@@ -364,12 +373,19 @@ def extract_json_object(text: str) -> Any:
 # Escalation gate
 # ---------------------------------------------------------------------------------------------
 def leading_token(flag: Any) -> str:
-    """'GARMENT_COLLAR_FLOATING_GAP (collar_rim p95 18.3 mm > 12.0 mm)' -> 'GARMENT_COLLAR_FLOATING_GAP'."""
+    """'GARMENT_COLLAR_FLOATING_GAP (collar_rim p95 18.3 mm > 12.0 mm)' -> 'GARMENT_COLLAR_FLOATING_GAP'.
+    Preserves SLOT_<Material Name With Spaces>_<ISSUE> tokens by stripping trailing '(...)' first
+    and normalizing internal spaces in SLOT_ tokens to '_'."""
     if isinstance(flag, dict):
         flag = next((flag[k] for k in ("flag", "code", "name", "id") if isinstance(flag.get(k), str)), "")
     s = str(flag).strip()
-    m = re.match(r"[^\s(:\[]+", s)
-    return (m.group(0) if m else s).upper()
+    if not s:
+        return ""
+    head = re.split(r"\s*[(:\[]", s, maxsplit=1)[0].strip()
+    if head.upper().startswith("SLOT_"):
+        return re.sub(r"\s+", "_", head).upper()
+    m = re.match(r"[^\s(:\[]+", head)
+    return (m.group(0) if m else head).upper()
 
 
 _UP_HARD = [
@@ -479,35 +495,47 @@ def route_failures(
         )
 
     critic_summary = None
-    if critic_verdict:
+    critic_low_conf = False
+    critic_conf = 0.0
+    if critic_verdict is not None:
         ship = critic_verdict.get("player_ship_verdict")
-        conf = float(critic_verdict.get("confidence", 0.0))
+        try:
+            conf = float(critic_verdict.get("confidence", 0.0))
+        except (TypeError, ValueError):
+            conf = 0.0
+        critic_conf = conf
         face_v = (critic_verdict.get("face_appeal_and_anatomy") or {}).get("verdict")
         garm = critic_verdict.get("garment_contact_and_drape") or {}
         ref_v = (critic_verdict.get("reference_fidelity") or {}).get("verdict")
-        critic_summary = {"player_ship_verdict": ship, "confidence": conf, "face": face_v,
-                          "garment": garm.get("verdict"), "reference": ref_v}
-        if ship == ROUTE_UP:
-            if conf >= critic_min_confidence:
+        critic_low_conf = (not math.isfinite(conf)) or (conf < critic_min_confidence)
+        critic_summary = {"player_ship_verdict": ship, "confidence": conf if math.isfinite(conf) else None,
+                          "face": face_v, "garment": garm.get("verdict"), "reference": ref_v,
+                          "below_min_confidence": critic_low_conf}
+        if critic_low_conf:
+            suspects.append(
+                f"tier3 critic {ship} at low confidence {conf:.2f} < critic_min_confidence {critic_min_confidence:.2f}"
+            )
+            if face_v == "REJECT":
+                suspects.append("tier3 critic face_appeal_and_anatomy REJECT (low confidence)")
+        else:
+            if ship == ROUTE_UP:
                 up_hard.append(f"tier3 critic REJECT_UPSTREAM_REROLL (confidence {conf:.2f}; face {face_v}, reference {ref_v})")
-            else:
-                suspects.append(f"tier3 critic REJECT_UPSTREAM_REROLL at low confidence {conf:.2f}")
-        if face_v == "REJECT":
-            if suspects and conf >= critic_min_confidence:
-                up_hard.append("tier3 critic face REJECT corroborated by Tier-1/2 face/anatomy suspects")
-            else:
-                suspects.append("tier3 critic face_appeal_and_anatomy REJECT")
-        if ship == ROUTE_DOWN:
-            downstream.append(f"tier3 critic FIX_DOWNSTREAM (confidence {conf:.2f})")
-        if garm.get("verdict") == "REJECT":
-            items = (garm.get("floating_or_hovering_gaps", []) + garm.get("clipping", [])
-                     + garm.get("rigid_lampshade_artifacts", []))
-            downstream.append("tier3 critic garment REJECT: " + "; ".join(items[:4]))
-        if ref_v == "REJECT" and ship != ROUTE_UP:
-            downstream.append("tier3 critic reference REJECT: "
-                              + str((critic_verdict.get("reference_fidelity") or {}).get("biggest_deviation", "")))
+            if face_v == "REJECT":
+                if any(not s.startswith("tier3") for s in suspects):
+                    up_hard.append("tier3 critic face REJECT corroborated by Tier-1/2 face/anatomy suspects")
+                else:
+                    suspects.append("tier3 critic face_appeal_and_anatomy REJECT")
+            if ship == ROUTE_DOWN:
+                downstream.append(f"tier3 critic FIX_DOWNSTREAM (confidence {conf:.2f})")
+            if garm.get("verdict") == "REJECT":
+                items = (garm.get("floating_or_hovering_gaps", []) + garm.get("clipping", [])
+                         + garm.get("rigid_lampshade_artifacts", []))
+                downstream.append("tier3 critic garment REJECT: " + "; ".join(items[:4]))
+            if ref_v == "REJECT" and ship != ROUTE_UP:
+                downstream.append("tier3 critic reference REJECT: "
+                                  + str((critic_verdict.get("reference_fidelity") or {}).get("biggest_deviation", "")))
 
-    unresolved = [s for s in suspects if not s.startswith("tier3")] if critic_verdict is None else []
+    unresolved = [s for s in suspects if not s.startswith("tier3")] if (critic_verdict is None or critic_low_conf) else []
 
     if up_hard:
         route = ROUTE_UP
@@ -517,7 +545,12 @@ def route_failures(
     elif downstream:
         route = ROUTE_DOWN
         reasons = downstream
-    elif critic_verdict is not None and critic_verdict.get("player_ship_verdict") == ROUTE_SHIP and not unresolved:
+    elif (
+        critic_verdict is not None
+        and not critic_low_conf
+        and critic_verdict.get("player_ship_verdict") == ROUTE_SHIP
+        and not unresolved
+    ):
         route = ROUTE_SHIP
         reasons = ["no FAIL-level Tier-1/2 flags", "blind critic SHIP"]
     else:
@@ -527,10 +560,15 @@ def route_failures(
             reasons.append(f"{len(unresolved)} unresolved upstream suspect(s) need a Tier-3 blind critic")
         if critic_verdict is None:
             reasons.append("NOT FINAL: no Tier-3 blind critic verdict - builder agent may not self-certify SHIP")
+        elif critic_low_conf:
+            reasons.append(
+                f"NOT FINAL: critic confidence {critic_conf:.2f} < critic_min_confidence ({critic_min_confidence:.2f}) "
+                f"- verdict ({critic_verdict.get('player_ship_verdict')}) is non-final"
+            )
         elif critic_verdict.get("player_ship_verdict") != ROUTE_SHIP:
             reasons.append(f"critic did not clear SHIP ({critic_verdict.get('player_ship_verdict')})")
 
-    needs_critic = (route == ROUTE_ESCALATE) or (route != ROUTE_UP and critic_verdict is None)
+    needs_critic = (route == ROUTE_ESCALATE) or (route != ROUTE_UP and (critic_verdict is None or critic_low_conf))
     final = route in (ROUTE_UP, ROUTE_DOWN, ROUTE_SHIP)
     return {
         "route": route,
@@ -603,38 +641,76 @@ def collect_report_flags(report: Any) -> tuple[list[str], list[str]]:
     fails: list[str] = []
     warns: list[str] = []
 
-    def walk(o: Any) -> None:
+    def walk(o: Any, enc_fails: frozenset[str], enc_warns: frozenset[str]) -> None:
         if isinstance(o, dict):
+            local_fails: set[str] = set()
+            local_warns: set[str] = set()
             for k, v in o.items():
                 kl = k.lower()
                 if kl in ("flags", "fail_flags", "failures") and isinstance(v, list):
                     for e in v:
+                        tok = leading_token(e)
+                        if not tok:
+                            continue
                         sev = str(e.get("severity", "FAIL")).upper() if isinstance(e, dict) else "FAIL"
-                        (warns if sev.startswith("WARN") else fails).append(leading_token(e))
+                        if sev.startswith("WARN"):
+                            warns.append(tok)
+                            local_warns.add(tok)
+                        else:
+                            fails.append(tok)
+                            local_fails.add(tok)
                 elif kl in ("warnings", "warns", "warn_flags") and isinstance(v, list):
-                    warns.extend(leading_token(e) for e in v)
+                    for e in v:
+                        tok = leading_token(e)
+                        if tok:
+                            warns.append(tok)
+                            local_warns.add(tok)
+
+            cur_fails = enc_fails | local_fails
+            cur_warns = enc_warns | local_warns
+            dict_passed = o.get("passed") is True or o.get("Passed") is True
+
+            for k, v in o.items():
+                kl = k.lower()
+                if kl in ("flags", "fail_flags", "failures", "warnings", "warns", "warn_flags"):
+                    continue
                 elif kl in ("failure_code", "failurecode") and isinstance(v, str) and v.strip():
+                    if dict_passed:
+                        continue
                     tok = leading_token(v)
                     if tok and tok not in ("NONE", "OK", "PASS"):
-                        fails.append(tok)
+                        if tok in cur_warns and tok not in cur_fails:
+                            warns.append(tok)
+                        else:
+                            fails.append(tok)
                 elif kl in ("failure_codes", "failurecodes") and isinstance(v, list):
+                    if dict_passed:
+                        continue
                     for e in v:
                         if isinstance(e, str) and e.strip():
                             tok = leading_token(e)
                             if tok and tok not in ("NONE", "OK", "PASS"):
-                                fails.append(tok)
+                                if tok in cur_warns and tok not in cur_fails:
+                                    warns.append(tok)
+                                else:
+                                    fails.append(tok)
                         elif isinstance(e, dict):
+                            if e.get("passed") is True or e.get("Passed") is True:
+                                continue
                             tok = leading_token(e)
                             if tok and tok not in ("NONE", "OK", "PASS"):
                                 sev = str(e.get("severity", "FAIL")).upper()
-                                (warns if sev.startswith("WARN") else fails).append(tok)
+                                if sev.startswith("WARN") or (tok in cur_warns and tok not in cur_fails):
+                                    warns.append(tok)
+                                else:
+                                    fails.append(tok)
                 else:
-                    walk(v)
+                    walk(v, cur_fails, cur_warns)
         elif isinstance(o, list):
             for e in o:
-                walk(e)
+                walk(e, enc_fails, enc_warns)
 
-    walk(report)
+    walk(report, frozenset(), frozenset())
     return list(dict.fromkeys(f for f in fails if f)), list(dict.fromkeys(w for w in warns if w))
 
 
@@ -716,7 +792,14 @@ def brief_leaks(brief: str) -> list[str]:
     return [f"{label}: '{m.group(0)}'" for rx, label in _BRIEF_LEAK_PATTERNS for m in [rx.search(brief)] if m]
 
 
-def detect_status_header_px(arr: np.ndarray, max_frac: float = 0.12) -> int:
+def _row_mode(arr: np.ndarray, y: int) -> tuple[np.ndarray, float]:
+    r = arr[y].reshape(-1, arr.shape[-1])
+    vals, counts = np.unique(r, axis=0, return_counts=True)
+    i = int(counts.argmax())
+    return vals[i], counts[i] / len(r)
+
+
+def detect_status_header_px(arr: np.ndarray, max_frac: float = 0.18) -> int:
     """Height of a burned-in top status/header band (flat solid colour + sparse text) or 0.
 
     QA strips often stamp 'GATE 1 MESH QA: FAIL | FLAGS: 2' across the top - a verdict leak that
@@ -725,22 +808,43 @@ def detect_status_header_px(arr: np.ndarray, max_frac: float = 0.12) -> int:
     contain at least one text row.
     """
     h = arr.shape[0]
+    if h < 16:
+        return 0
     cap = max(1, int(h * max_frac))
-
-    def row_mode(y: int) -> tuple[np.ndarray, float]:
-        r = arr[y].reshape(-1, arr.shape[-1])
-        vals, counts = np.unique(r, axis=0, return_counts=True)
-        i = int(counts.argmax())
-        return vals[i], counts[i] / len(r)
-
-    base, cov0 = row_mode(0)
+    base, cov0 = _row_mode(arr, 0)
     if cov0 < 0.75:
         return 0
-    has_text = False
+    has_text = cov0 < 0.985
     for y in range(1, min(cap + 1, h)):
-        m, cov = row_mode(y)
+        m, cov = _row_mode(arr, y)
         if np.abs(m.astype(int) - base.astype(int)).max() > 4:
             return y if (has_text and y >= 8) else 0
+        if cov < 0.45:
+            return 0  # not a flat band (photo / render content) -> leave untouched
+        if cov < 0.985:
+            has_text = True
+    return 0
+
+
+def detect_status_footer_px(arr: np.ndarray, max_frac: float = 0.18) -> int:
+    """Height of a burned-in bottom status/verdict footer band (flat solid colour + sparse text) or 0.
+
+    Symmetric counterpart to detect_status_header_px() that scans upward from row `h - 1` to strip
+    bottom verdict footers stamped by AgentDataOptics C++ diagnostic contact sheets.
+    """
+    h = arr.shape[0]
+    if h < 16:
+        return 0
+    cap = max(1, int(h * max_frac))
+    base, cov0 = _row_mode(arr, h - 1)
+    if cov0 < 0.75:
+        return 0
+    has_text = cov0 < 0.985
+    for offset in range(1, min(cap + 1, h)):
+        y = h - 1 - offset
+        m, cov = _row_mode(arr, y)
+        if np.abs(m.astype(int) - base.astype(int)).max() > 4:
+            return offset if (has_text and offset >= 8) else 0
         if cov < 0.45:
             return 0  # not a flat band (photo / render content) -> leave untouched
         if cov < 0.985:
@@ -751,16 +855,22 @@ def detect_status_header_px(arr: np.ndarray, max_frac: float = 0.12) -> int:
 def _mask_learned_face_verdict_badge(arr: np.ndarray, src: Path) -> bool:
     """Dynamically mask top score headers and bottom verdict/flag overlays on 3-panel learned face strips.
 
-    Works regardless of filename (detects 3:1 aspect ratio + 2px grey panel dividers) and regardless of how
+    Works regardless of filename (detects ~3:1 aspect ratio + 2px grey panel dividers) and regardless of how
     many FAIL/WARN rows stack upward from the bottom of Panel 3. Clean unannotated strips are left untouched.
     """
     h, w = arr.shape[:2]
-    if w != 3 * h or h < 256:
+    if h < 256 or abs(w - 3 * h) > max(6, int(0.02 * w)):
         return False
-    pw = h
-    div1 = float(np.mean(np.abs(arr[:, pw - 1:pw + 1].astype(int) - 90).max(axis=-1) <= 3))
-    div2 = float(np.mean(np.abs(arr[:, 2 * pw - 1:2 * pw + 1].astype(int) - 90).max(axis=-1) <= 3))
-    if not ((div1 >= 0.90 and div2 >= 0.90) or ("learned_face" in src.name.lower())):
+    pw = w // 3
+
+    def _has_div(cx: int) -> bool:
+        for dx in (0, -1, 1):
+            x0 = max(0, min(w - 2, cx + dx - 1))
+            if float(np.mean(np.abs(arr[:, x0:x0 + 2].astype(int) - 90).max(axis=-1) <= 3)) >= 0.90:
+                return True
+        return False
+
+    if not ((_has_div(pw) and _has_div(2 * pw)) or ("learned_face" in src.name.lower())):
         return False
 
     s = h / 512.0
@@ -774,7 +884,7 @@ def _mask_learned_face_verdict_badge(arr: np.ndarray, src: Path) -> bool:
 
     for pi in range(3):
         px0 = pi * pw
-        px1 = (pi + 1) * pw
+        px1 = w if pi == 2 else (pi + 1) * pw
         # Keep the 2px vertical dividers between panels intact when painting neutral grey
         fill_x0 = px0 + (1 if pi > 0 else 0)
         fill_x1 = px1 - (1 if pi < 2 else 0)
@@ -786,12 +896,12 @@ def _mask_learned_face_verdict_badge(arr: np.ndarray, src: Path) -> bool:
 
         # Top score / header overlay rows (y in 0..135*s)
         top_cap = min(h, int(round(135 * s)))
-        tz = pan[:top_cap, x_t0:min(pw, int(65 * s))]
+        tz = pan[:top_cap, x_t0:min(pan.shape[1], int(65 * s))]
         bright_txt = (
             (tz[:, :, 0] > 165) & (tz[:, :, 1] > 165) & (tz[:, :, 2] > 165)
             & ((tz.max(axis=-1).astype(int) - tz.min(axis=-1).astype(int)) <= 35)
         ).any(axis=1)
-        top_hit = box_edge[:top_cap] | ((box_lum[:top_cap] <= 25.0) & bright_txt)
+        top_hit = box_edge[:top_cap] | ((box_lum[:top_cap] <= 95.0) & bright_txt)
         first_top = np.where(top_hit[:min(top_cap, int(round(28 * s)))])[0]
         top_y1 = 0
         if len(first_top):
@@ -812,12 +922,12 @@ def _mask_learned_face_verdict_badge(arr: np.ndarray, src: Path) -> bool:
         # Bottom verdict + dynamic FAIL/WARN list block in Panel 3
         if pi == 2:
             bot_min_cap = max(top_y1, int(round(150 * s)))
-            bz = pan[bot_min_cap:, x_t0:x_t1]
+            bz = pan[bot_min_cap:, x_t0:min(pan.shape[1], x_t1)]
             red = (bz[:, :, 0] > 180) & (bz[:, :, 1] < 95) & (bz[:, :, 2] < 95)
-            yel = (bz[:, :, 0] > 180) & (bz[:, :, 1] > 140) & (bz[:, :, 2] < 45)
+            yel = (bz[:, :, 0] > 180) & (bz[:, :, 1] > 140) & (bz[:, :, 2] < 65)
             grn = (bz[:, :, 0] > 45) & (bz[:, :, 0] < 115) & (bz[:, :, 1] > 170) & (bz[:, :, 2] > 45) & (bz[:, :, 2] < 115)
             col_txt = (red | yel | grn).any(axis=1)
-            bot_hit = box_edge[bot_min_cap:] | ((box_lum[bot_min_cap:] <= 30.0) & col_txt)
+            bot_hit = box_edge[bot_min_cap:] | ((box_lum[bot_min_cap:] <= 95.0) & col_txt)
             n_b = len(bot_hit)
             tail_start = max(0, n_b - int(round(45 * s)))
             tail = np.where(bot_hit[tail_start:])[0]
@@ -840,7 +950,14 @@ def _mask_learned_face_verdict_badge(arr: np.ndarray, src: Path) -> bool:
 
 
 def sanitize_image(src: Path, dst: Path, crop_header: bool) -> dict[str, Any]:
-    with Image.open(src) as im:
+    effective_src = src
+    used_clean_sibling = False
+    if crop_header and not src.stem.lower().endswith("_clean") and "learned_face_strip" in src.stem.lower():
+        cand_clean = src.with_name(f"{src.stem}_clean{src.suffix}")
+        if cand_clean.is_file():
+            effective_src = cand_clean
+            used_clean_sibling = True
+    with Image.open(effective_src) as im:
         im.load()
         if im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info):
             rgba = im.convert("RGBA")
@@ -850,10 +967,16 @@ def sanitize_image(src: Path, dst: Path, crop_header: bool) -> dict[str, Any]:
             im_rgb = im.convert("RGB")
     arr = np.asarray(im_rgb).copy()
     src_w, src_h = im_rgb.size
+    badge_masked = (
+        _mask_learned_face_verdict_badge(arr, effective_src)
+        if (crop_header and not used_clean_sibling) else False
+    )
     header = detect_status_header_px(arr) if crop_header else 0
-    if header:
-        arr = arr[header:]
-    badge_masked = _mask_learned_face_verdict_badge(arr, src) if crop_header else False
+    footer = detect_status_footer_px(arr) if crop_header else 0
+    if header or footer:
+        end_y = arr.shape[0] - footer if footer else arr.shape[0]
+        if end_y > header:
+            arr = arr[header:end_y]
     clean = Image.fromarray(np.ascontiguousarray(arr), "RGB")  # brand-new image: zero text/EXIF/ICC metadata
     scale = 1.0
     long_side = max(clean.size)
@@ -862,8 +985,15 @@ def sanitize_image(src: Path, dst: Path, crop_header: bool) -> dict[str, Any]:
         clean = clean.resize((max(1, round(clean.width * scale)), max(1, round(clean.height * scale))),
                              Image.Resampling.LANCZOS)
     clean.save(dst, format="PNG", optimize=False)
-    return {"source_size": [src_w, src_h], "header_cropped_px": header, "verdict_badge_masked": badge_masked,
-            "downscale": round(scale, 4), "size": list(clean.size)}
+    return {
+        "source_size": [src_w, src_h],
+        "used_clean_sibling": used_clean_sibling,
+        "header_cropped_px": header,
+        "footer_cropped_px": footer,
+        "verdict_badge_masked": badge_masked,
+        "downscale": round(scale, 4),
+        "size": list(clean.size),
+    }
 
 
 def _png_has_text_chunks(path: Path) -> list[str]:
@@ -1165,9 +1295,13 @@ def build_packet(args: argparse.Namespace) -> int:
         if args.strict and "starved" in w:
             return 2
     for p in panels:
-        cropped = next(x["header_cropped_px"] for x in provenance["panels"] if x["neutral"] == p["file"])
-        if cropped:
-            print(f"NOTE: {p['file']}: cropped {cropped}px burned-in status header (verdict leak).")
+        pinfo = next(x for x in provenance["panels"] if x["neutral"] == p["file"])
+        if pinfo.get("header_cropped_px"):
+            print(f"NOTE: {p['file']}: cropped {pinfo['header_cropped_px']}px burned-in status header (verdict leak).")
+        if pinfo.get("footer_cropped_px"):
+            print(f"NOTE: {p['file']}: cropped {pinfo['footer_cropped_px']}px burned-in status footer (verdict leak).")
+        if pinfo.get("used_clean_sibling"):
+            print(f"NOTE: {p['file']}: automatically loaded clean unannotated sibling strip.")
     print(f"Packet {packet_id} -> {packet.resolve()}  (provenance: {(out_dir / 'blind_critic_provenance.json').resolve()})")
     print("Leak scan: clean (no filenames, paths, dates, versions or PNG metadata).")
 
@@ -1220,10 +1354,24 @@ def _parse_dotenv_fallback(path: Path) -> None:
         if not k or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k):
             continue
         v = v.strip()
-        if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
-            v = v[1:-1]
-        elif " #" in v:
-            v = v.split(" #", 1)[0].rstrip()
+        if v and v[0] in ("'", '"'):
+            q = v[0]
+            end = -1
+            i = 1
+            while i < len(v):
+                if q == '"' and v[i] == "\\" and i + 1 < len(v) and v[i + 1] in ('"', "\\"):
+                    i += 2
+                    continue
+                if v[i] == q:
+                    end = i
+                    break
+                i += 1
+            if end != -1:
+                rest = v[end + 1:].strip()
+                if not rest or rest.startswith("#"):
+                    v = v[1:end]
+        elif re.search(r"\s#", v):
+            v = re.split(r"\s+#", v, maxsplit=1)[0].rstrip()
         os.environ.setdefault(k, v)
 
 
@@ -1289,9 +1437,10 @@ def run_fal_backend(args: argparse.Namespace, packet: Path, manifest: dict[str, 
             return 2
         import fal_client  # imported lazily so packet mode never needs it
 
+        timeout = float(getattr(args, "timeout", 180.0))
         urls = [fal_client.upload_file(str(p)) for p in images]  # neutral filenames only
         req = build_fal_request(packet, manifest, args.fal_model, urls)
-        result = fal_client.subscribe(args.fal_endpoint, arguments=req)
+        result = fal_client.subscribe(args.fal_endpoint, arguments=req, client_timeout=timeout)
         (out_dir / "fal_critic_raw.json").write_text(
             json.dumps(result, indent=2, default=str, allow_nan=False), encoding="utf-8"
         )
@@ -1301,7 +1450,7 @@ def run_fal_backend(args: argparse.Namespace, packet: Path, manifest: dict[str, 
         reply = out_dir / "critic_reply.json"
         reply.write_text(text, encoding="utf-8")
         return ingest_verdict(packet, reply, None)
-    except (OSError, json.JSONDecodeError, ImportError, ValueError) as e:
+    except Exception as e:
         print(f"ERROR: fal backend failed ({type(e).__name__}: {e})", file=sys.stderr)
         return 2
 
@@ -1346,6 +1495,7 @@ def ingest_verdict(packet: Path, verdict_path: Path | str, out: Path | None) -> 
     verdict["_validation_warnings"] = warnings
     out = out or packet.parent / "blind_critic_verdict.json"
     try:
+        out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(json.dumps(verdict, indent=2, allow_nan=False), encoding="utf-8")
     except (OSError, ValueError) as e:
         print(f"ERROR: cannot write verdict '{out}' ({e})", file=sys.stderr)
@@ -1377,12 +1527,25 @@ def route_cli(args: argparse.Namespace) -> int:
                 print("ERROR: verdict failed validation:\n  " + "\n  ".join(errors), file=sys.stderr)
                 return 2
         decision = route_failures(t1f, t2f, verdict, t1w, t2w, critic_min_confidence=args.critic_min_confidence)
+        out_path: Path | None = None
+        if args.out:
+            out_path = Path(args.out)
+            if out_path.exists() and out_path.is_dir():
+                raise IsADirectoryError(f"--out points to a directory: {out_path}")
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            if out_path.exists():
+                with out_path.open("r+b"):
+                    pass
+            else:
+                with out_path.open("wb"):
+                    pass
+                out_path.unlink(missing_ok=True)
         state_path = Path(args.state_file) if getattr(args, "state_file", None) else None
         decision = apply_fix_iteration_gate(decision, state_path, max_fix_iterations=int(getattr(args, "max_fix_iterations", 2)))
         rendered = json.dumps(decision, indent=2, allow_nan=False)
         print(rendered)
-        if args.out:
-            Path(args.out).write_text(rendered, encoding="utf-8")
+        if out_path is not None:
+            out_path.write_text(rendered, encoding="utf-8")
     except (OSError, json.JSONDecodeError, ImportError, ValueError) as e:
         print(f"ERROR: route failed ({type(e).__name__}: {e})", file=sys.stderr)
         return 2
@@ -1464,8 +1627,14 @@ def selftest() -> int:
         ("critic REJECT_UPSTREAM_REROLL -> UPSTREAM", [], [], up_v, (), (), ROUTE_UP, True),
         ("critic FIX_DOWNSTREAM -> FIX_DOWNSTREAM", [], [], _sample_verdict(), (), (), ROUTE_DOWN, True),
         ("tier1 FAIL beats critic SHIP", ["SOLE_OFF_GROUND_Z (-489.6 mm)"], [], ship_v, (), (), ROUTE_DOWN, True),
-        ("critic reroll at low confidence -> suspect only (garment REJECT -> downstream)", [], [], dict(
-            up_v, confidence=0.2, face_appeal_and_anatomy=ship_v["face_appeal_and_anatomy"]), (), (), ROUTE_DOWN, True),
+        ("critic reroll at low confidence -> ESCALATE_BLIND_CRITIC (not final)", [], [], dict(
+            up_v, confidence=0.2, face_appeal_and_anatomy=ship_v["face_appeal_and_anatomy"]), (), (), ROUTE_ESCALATE, False),
+        ("critic SHIP at low confidence -> ESCALATE_BLIND_CRITIC (not final)", [], [], dict(
+            ship_v, confidence=0.2), (), (), ROUTE_ESCALATE, False),
+        ("critic SHIP at low confidence does NOT clear Tier-1 WARN suspect -> ESCALATE_BLIND_CRITIC", [], [], dict(
+            ship_v, confidence=0.2), ["WEBBED_UPPER_THIGHS"], (), ROUTE_ESCALATE, False),
+        ("critic FIX_DOWNSTREAM at low confidence -> ESCALATE_BLIND_CRITIC (not final)", [], [], dict(
+            _sample_verdict(), confidence=0.2), (), (), ROUTE_ESCALATE, False),
         ("critic face REJECT + tier2 WARN -> UPSTREAM", [], [], dict(_sample_verdict(), face_appeal_and_anatomy=
          up_v["face_appeal_and_anatomy"]), (), ["FACE_LANDMARK_ASYMMETRY (roll 9 deg)"], ROUTE_UP, True),
         ("body pose collapse -> UPSTREAM", [], ["BODY_POSE_ANATOMY_COLLAPSE (limb asym 0.45)"], None, (), (), ROUTE_UP, True),
@@ -1486,8 +1655,15 @@ def selftest() -> int:
     ]
     for name, t1, t2, v, w1, w2, want, want_final in cases:
         d = route_failures(t1, t2, v, w1, w2)
-        final_ok = d["final"] == want_final or want != ROUTE_SHIP
+        final_ok = d["final"] == want_final
         check(name, d["route"] == want and final_ok, d)
+    d_low_ship = route_failures([], [], dict(ship_v, confidence=0.2), ["WEBBED_UPPER_THIGHS"], ())
+    check("low-conf SHIP keeps unresolved suspect & cites critic_min_confidence",
+          d_low_ship["route"] == ROUTE_ESCALATE and d_low_ship["final"] is False
+          and d_low_ship["needs_blind_critic"] is True
+          and any("critic_min_confidence" in r for r in d_low_ship["reasons"])
+          and any("unresolved" in r for r in d_low_ship["reasons"]),
+          d_low_ship)
     # C5: BODY_STRUCTURE_MISMATCH must NOT falsely log face_laplacian/asymmetry + FACE_NORMAL_RELIEF_CAMOUFLAGE
     d_bsm = route_failures([], ["BODY_STRUCTURE_MISMATCH"], None, (), ["FACE_NORMAL_RELIEF_CAMOUFLAGE"])
     check("C5: BODY_STRUCTURE_MISMATCH split out of _FACE_GEOM",
@@ -1495,6 +1671,11 @@ def selftest() -> int:
           d_bsm["upstream_hard"])
     check("leading token parse", leading_token("GARMENT_COLLAR_FLOATING_GAP (collar_rim p95 18.3 mm)")
           == "GARMENT_COLLAR_FLOATING_GAP")
+    check("SLOT token with spaces preserves suffix",
+          leading_token("SLOT_Default Material_NORMAL_MAP_NOT_NON_COLOR (sRGB)")
+          == "SLOT_DEFAULT_MATERIAL_NORMAL_MAP_NOT_NON_COLOR"
+          and sanitize_flag_token("SLOT_Default Material_NORMAL_MAP_NOT_NON_COLOR (sRGB)")
+          == "SLOT_*_NORMAL_MAP_NOT_NON_COLOR")
     check("dict flag parse", leading_token({"flag": "face_detection_collapse", "severity": "FAIL"})
           == "FACE_DETECTION_COLLAPSE")
     f, w = collect_report_flags({"status": "FAIL", "flags": ["A_B (1)"], "warnings": ["C_D"],
@@ -1504,6 +1685,15 @@ def selftest() -> int:
     check("recursive report + UE FailureCode & failure_codes collection",
           f == ["A_B", "GARMENT_FLOATING_AND_POKE_THROUGH", "MODULAR_SEAM_CRACK"]
           and sorted(w) == ["C_D", "FACE_IDENTITY_DRIFT"], (f, w))
+    f_wonly, w_wonly = collect_report_flags({
+        "status": "WARN",
+        "flags": [],
+        "warnings": ["GARMENT_COLLAR_FLOATING_GAP (minor)"],
+        "garment_fit": {"passed": False, "failure_code": "GARMENT_COLLAR_FLOATING_GAP"},
+        "skin_check": {"passed": True, "failure_code": "SHOULD_BE_IGNORED", "failure_codes": ["ALSO_IGNORED"]},
+    })
+    check("collect_report_flags preserves warning-only failure_code & skips passed=True",
+          f_wonly == [] and w_wonly == ["GARMENT_COLLAR_FLOATING_GAP"], (f_wonly, w_wonly))
 
     with tempfile.TemporaryDirectory() as td_iter:
         st_path = Path(td_iter) / "qa_escalation_state.json"
@@ -1540,6 +1730,19 @@ def selftest() -> int:
     check("multi-fence reply extraction",
           extract_json_object("Notes:\n```text\nhello\n```\nVerdict:\n```json\n{\"a\": 2}\n```") == {"a": 2})
     check("raw_decode prose fallback", extract_json_object("Here {not json} -> {\"a\": 3} thanks!") == {"a": 3})
+    multi_reply = (
+        "Checking schema skeleton:\n```json\n"
+        + json.dumps({"player_ship_verdict": "SHIP|FIX_DOWNSTREAM|REJECT_UPSTREAM_REROLL", "confidence": 0.0})
+        + "\n```\nFirst draft:\n```json\n"
+        + json.dumps(_sample_verdict())
+        + "\n```\nFinal verdict:\n"
+        + json.dumps(ship_v)
+    )
+    check("multi-JSON extraction prefers LAST schema-valid verdict over skeleton & draft",
+          extract_json_object(multi_reply) == ship_v)
+    fenced_note_then_bare = "Scratch:\n```json\n{\"note\": \"checking\"}\n```\n" + json.dumps(ship_v)
+    check("non-verdict fenced block does not shadow bare verdict",
+          extract_json_object(fenced_note_then_bare) == ship_v)
     check("schema itself validates sample via file round-trip",
           not schema_validate(json.loads(json.dumps(_sample_verdict(), allow_nan=False)),
                               json.loads(json.dumps(VERDICT_SCHEMA, allow_nan=False))))
@@ -1577,7 +1780,7 @@ def selftest() -> int:
                                 panel_desc=None, optics_summary=None, include_optics_digest=False,
                                 out_dir=str(td_p / "neutral"), backend="packet", dry_run=True, strict=True,
                                 keep_headers=False, fal_model=DEFAULT_FAL_MODEL, fal_endpoint=DEFAULT_FAL_ENDPOINT,
-                                yes_paid=False)
+                                yes_paid=False, timeout=180.0)
         import contextlib
         import io
         with contextlib.redirect_stdout(io.StringIO()):
@@ -1614,6 +1817,63 @@ def selftest() -> int:
             rc_gen = build_packet(ns_gen)
         check("H13 generic stems front.png/face.png pass strict leak scan", rc_gen == 0)
 
+        # Bottom footer + taller (14%) top banner stripping
+        bf_arr = np.full((500, 1000, 3), (120, 130, 140), np.uint8)
+        bf_arr[:70] = (20, 20, 20)
+        bf_arr[25:45, 20:260] = (240, 240, 240)   # 14% top header
+        bf_arr[440:] = (24, 24, 28)
+        bf_arr[455:480, 30:350] = (255, 70, 70)   # 12% bottom verdict footer
+        bf_src = td_p / "ado_footer_strip.png"
+        bf_dst = td_p / "ado_footer_strip_clean.png"
+        Image.fromarray(bf_arr, "RGB").save(bf_src)
+        bf_info = sanitize_image(bf_src, bf_dst, crop_header=True)
+        check("taller (14%) top header + bottom status footer cropped",
+              bf_info["header_cropped_px"] == 70 and bf_info["footer_cropped_px"] == 60
+              and bf_info["size"] == [1000, 370], bf_info)
+
+        # Bright-background (255) Panel 3 verdict badge masking (_txt 0.35 darkening -> lum ~89)
+        lf_arr = np.full((512, 1536, 3), (255, 255, 255), np.uint8)
+        lf_arr[:, 511:513] = (90, 90, 90)
+        lf_arr[:, 1023:1025] = (90, 90, 90)
+        # Simulate darkened _txt backdrop (255*0.35=89) + red FAIL text on Panel 3 bottom
+        lf_arr[455:505, 1024 + 7:1024 + 260] = (89, 89, 89)
+        lf_arr[470:485, 1024 + 12:1024 + 100] = (255, 60, 60)
+        # Simulate top header text box on Panel 1
+        lf_arr[6:30, 7:220] = (89, 89, 89)
+        lf_arr[12:22, 12:60] = (235, 235, 235)
+        lf_src = td_p / "bright_learned_face_strip.png"
+        lf_dst = td_p / "bright_learned_face_out.png"
+        Image.fromarray(lf_arr, "RGB").save(lf_src)
+        lf_info = sanitize_image(lf_src, lf_dst, crop_header=True)
+        with Image.open(lf_dst) as im_lf:
+            out_lf = np.asarray(im_lf)
+        check("bright-bg Panel 3 verdict badge masked (box_lum <= 95)",
+              lf_info["verdict_badge_masked"] and tuple(out_lf[475, 1024 + 40]) == (32, 32, 32)
+              and tuple(out_lf[16, 30]) == (32, 32, 32), lf_info)
+
+        # Sibling qa_learned_face_strip_clean.png automatic preference
+        sib_dir = td_p / "sib_strip"
+        sib_dir.mkdir()
+        Image.fromarray(lf_arr, "RGB").save(sib_dir / "qa_learned_face_strip.png")
+        clean_arr = np.full((512, 1536, 3), (200, 180, 160), np.uint8)
+        Image.fromarray(clean_arr, "RGB").save(sib_dir / "qa_learned_face_strip_clean.png")
+        sib_dst = td_p / "sib_out.png"
+        sib_info = sanitize_image(sib_dir / "qa_learned_face_strip.png", sib_dst, crop_header=True)
+        with Image.open(sib_dst) as im_sib:
+            out_sib = np.asarray(im_sib)
+        check("sibling qa_learned_face_strip_clean.png preferred automatically",
+              sib_info["used_clean_sibling"] is True and tuple(out_sib[256, 256]) == (200, 180, 160), sib_info)
+
+        # _parse_dotenv_fallback quoted value with inline # comment
+        env_f = td_p / ".env.test"
+        env_f.write_text('BC_TEST_Q="val # inside" # trailing comment\nBC_TEST_SQ=\'single_val\' # cmt\n', encoding="utf-8")
+        os.environ.pop("BC_TEST_Q", None)
+        os.environ.pop("BC_TEST_SQ", None)
+        _parse_dotenv_fallback(env_f)
+        check("dotenv fallback strips inline # comment after quoted value",
+              os.environ.pop("BC_TEST_Q", None) == "val # inside"
+              and os.environ.pop("BC_TEST_SQ", None) == "single_val")
+
     print(f"\nSELFTEST {'PASSED' if not failures else 'FAILED'}: {len(failures)} failure(s)")
     return 0 if not failures else 1
 
@@ -1639,6 +1899,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--yes-paid", action="store_true", help="fal backend: actually send the paid request.")
     p.add_argument("--fal-endpoint", default=DEFAULT_FAL_ENDPOINT)
     p.add_argument("--fal-model", default=DEFAULT_FAL_MODEL)
+    p.add_argument("--timeout", type=float, default=180.0,
+                   help="fal backend: client timeout in seconds for fal_client.subscribe (default: 180.0).")
     p.add_argument("--keep-headers", action="store_true", help="Do not crop burned-in top status headers.")
     p.add_argument("--strict", action="store_true",
                    help="Fail on brief leaks, leaking packet path, or detail-starved (> 2x downscaled) panels.")

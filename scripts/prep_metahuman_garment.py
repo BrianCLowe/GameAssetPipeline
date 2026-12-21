@@ -67,6 +67,15 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--bodice-clearance-mm", type=float, default=7.0)
     ap.add_argument("--sleeve-clearance-mm", type=float, default=8.0)
     ap.add_argument("--ankle-hem-z-cm", type=float, default=9.4)
+    ap.add_argument(
+        "--vslit-depth-cm",
+        type=float,
+        default=0.0,
+        help=(
+            "Optional front V-slit keyhole neckline cut depth in cm below collar base "
+            "(default: 0.0 = disabled for general crewnecks/turtlenecks/armor; e.g. 11.6 for medieval V-slit tunics)."
+        ),
+    )
     ap.add_argument("--tex-size", type=int, default=2048)
     ap.add_argument("--yaw-deg", type=float, default=None, help="Optional explicit Z yaw override in degrees.")
     ap.add_argument(
@@ -83,6 +92,11 @@ def parse_args() -> argparse.Namespace:
         default="tunic",
         choices=sorted(gfo.GARMENT_STYLE_PRESETS.keys()),
         help="Two-sided fit optics bound preset recorded in garment_prep_report.json (default: tunic)",
+    )
+    ap.add_argument(
+        "--strict",
+        action="store_true",
+        help="Exit with code 1 when final garment_prep_report status is FAIL.",
     )
     return ap.parse_args(argv)
 
@@ -232,26 +246,51 @@ def _trace_upstream_image_node(
     return None, None
 
 
-def find_base_color_node_and_image(obj: bpy.types.Object) -> tuple[bpy.types.Node | None, bpy.types.Image | None]:
+def find_all_base_color_nodes_and_images(
+    obj: bpy.types.Object,
+) -> list[tuple[bpy.types.Node, bpy.types.Image]]:
     """
-    Locate the TEX_IMAGE feeding Base Color by walking upstream links from BSDF_PRINCIPLED
-    (or BSDF_DIFFUSE / EMISSION Color). Never falls back to arbitrary Normal/ORM image nodes.
+    Locate all unique (TEX_IMAGE, Image) pairs feeding Base Color across EVERY material slot
+    on `obj` by walking upstream links from BSDF_PRINCIPLED (or BSDF_DIFFUSE / EMISSION Color).
+    Never falls back to arbitrary Normal/ORM image nodes.
     """
+    results: list[tuple[bpy.types.Node, bpy.types.Image]] = []
+    seen_pairs: set[tuple[int, int]] = set()
+    seen_mats: set[int] = set()
     for slot in obj.material_slots:
         mat = slot.material
         if not mat or not mat.node_tree:
             continue
+        m_ptr = mat.as_pointer()
+        if m_ptr in seen_mats:
+            continue
+        seen_mats.add(m_ptr)
+        found_in_mat = False
         for node in mat.node_tree.nodes:
             if node.type == "BSDF_PRINCIPLED":
                 found_node, found_img = _trace_upstream_image_node(node.inputs.get("Base Color"))
                 if found_node is not None and found_img is not None:
-                    return found_node, found_img
-        for node in mat.node_tree.nodes:
-            if node.type in ("BSDF_DIFFUSE", "EMISSION"):
-                found_node, found_img = _trace_upstream_image_node(node.inputs.get("Color"))
-                if found_node is not None and found_img is not None:
-                    return found_node, found_img
-    return None, None
+                    pair_key = (found_node.as_pointer(), found_img.as_pointer())
+                    if pair_key not in seen_pairs:
+                        seen_pairs.add(pair_key)
+                        results.append((found_node, found_img))
+                    found_in_mat = True
+        if not found_in_mat:
+            for node in mat.node_tree.nodes:
+                if node.type in ("BSDF_DIFFUSE", "EMISSION"):
+                    found_node, found_img = _trace_upstream_image_node(node.inputs.get("Color"))
+                    if found_node is not None and found_img is not None:
+                        pair_key = (found_node.as_pointer(), found_img.as_pointer())
+                        if pair_key not in seen_pairs:
+                            seen_pairs.add(pair_key)
+                            results.append((found_node, found_img))
+    return results
+
+
+def find_base_color_node_and_image(obj: bpy.types.Object) -> tuple[bpy.types.Node | None, bpy.types.Image | None]:
+    """Return the first (TEX_IMAGE, Image) pair feeding Base Color on `obj` (or (None, None))."""
+    pairs = find_all_base_color_nodes_and_images(obj)
+    return pairs[0] if pairs else (None, None)
 
 
 def inpaint_white_mannequin_in_basecolor(
@@ -260,64 +299,75 @@ def inpaint_white_mannequin_in_basecolor(
     max_mannequin_fraction: float = 0.55,
 ) -> int:
     """
-    Replace neutral white/grey dummy-mannequin texels in an in-memory copy of OuterHP's
-    BaseColor texture by dilating adjacent garment/trim colors outward (non-wrapping),
-    preventing white mannequin chalk from bleeding onto collar, V-slit, cuff, or hem borders.
-    Skips automatically if low-saturation texels exceed `max_mannequin_fraction` of non-black
-    texels to avoid erasing white/grey/silver garments.
+    Replace neutral white/grey dummy-mannequin texels in in-memory copies of ALL BaseColor
+    textures across every material slot of OuterHP by dilating adjacent garment/trim colors
+    outward (non-wrapping), preventing white mannequin chalk from bleeding onto collar, V-slit,
+    cuff, or hem borders. Skips any texture whose low-saturation texels exceed
+    `max_mannequin_fraction` of non-black texels to avoid erasing white/grey/silver garments.
     """
-    tex_node, orig_img = find_base_color_node_and_image(hp_obj)
-    if tex_node is None or orig_img is None:
+    pairs = find_all_base_color_nodes_and_images(hp_obj)
+    if not pairs:
         return 0
 
-    w, h = orig_img.size[0], orig_img.size[1]
-    if w == 0 or h == 0:
-        return 0
+    # Group texture nodes by unique original Image pointer so shared textures are inpainted once
+    nodes_by_img_ptr: dict[int, tuple[bpy.types.Image, list[bpy.types.Node]]] = {}
+    for tex_node, orig_img in pairs:
+        img_ptr = orig_img.as_pointer()
+        if img_ptr not in nodes_by_img_ptr:
+            nodes_by_img_ptr[img_ptr] = (orig_img, [])
+        nodes_by_img_ptr[img_ptr][1].append(tex_node)
 
-    clean_img = orig_img.copy()
-    clean_img.name = f"{orig_img.name}_NoMannequin"
-    raw = np.empty(w * h * 4, dtype=np.float32)
-    clean_img.pixels.foreach_get(raw)
-    rgba = raw.reshape((h, w, 4))
-    rgb = rgba[:, :, :3]
+    total_inpainted = 0
+    for orig_img, tex_nodes in nodes_by_img_ptr.values():
+        w, h = orig_img.size[0], orig_img.size[1]
+        if w == 0 or h == 0:
+            continue
 
-    lum = 0.2126 * rgb[:, :, 0] + 0.7152 * rgb[:, :, 1] + 0.0722 * rgb[:, :, 2]
-    cmax = np.max(rgb, axis=2)
-    cmin = np.min(rgb, axis=2)
-    sat = np.where(cmax > 1e-4, (cmax - cmin) / np.maximum(cmax, 1e-4), 0.0)
+        raw = np.empty(w * h * 4, dtype=np.float32)
+        orig_img.pixels.foreach_get(raw)
+        rgba = raw.reshape((h, w, 4))
+        rgb = rgba[:, :, :3]
 
-    non_black = cmax > 0.04
-    is_mannequin = (lum > 0.22) & (sat < 0.145)
-    valid = ~is_mannequin
-    mannequin_count = int(np.sum(is_mannequin))
-    non_black_count = max(1, int(np.sum(non_black)))
-    if mannequin_count == 0 or not np.any(valid):
-        tex_node.image = clean_img
-        return 0
+        lum = 0.2126 * rgb[:, :, 0] + 0.7152 * rgb[:, :, 1] + 0.0722 * rgb[:, :, 2]
+        cmax = np.max(rgb, axis=2)
+        cmin = np.min(rgb, axis=2)
+        sat = np.where(cmax > 1e-4, (cmax - cmin) / np.maximum(cmax, 1e-4), 0.0)
 
-    mannequin_frac = mannequin_count / float(non_black_count)
-    if mannequin_frac > max_mannequin_fraction:
-        print(
-            f"[PREP_TEX_GUARD] Skipping mannequin inpaint on {orig_img.name}: "
-            f"{mannequin_frac * 100.0:.1f}% of non-black texels are low-saturation "
-            f"(> {max_mannequin_fraction * 100.0:.0f}% guard; likely white/grey/silver garment)."
-        )
-        bpy.data.images.remove(clean_img)
-        return 0
+        non_black = cmax > 0.04
+        is_mannequin = (lum > 0.22) & (sat < 0.145)
+        valid = ~is_mannequin
+        mannequin_count = int(np.sum(is_mannequin))
+        non_black_count = max(1, int(np.sum(non_black)))
+        if mannequin_count == 0 or not np.any(valid):
+            continue
 
-    work_rgb, cur_valid = _dilate_rgb_no_wrap(rgb, valid, iters)
+        mannequin_frac = mannequin_count / float(non_black_count)
+        if mannequin_frac > max_mannequin_fraction:
+            print(
+                f"[PREP_TEX_GUARD] Skipping mannequin inpaint on {orig_img.name}: "
+                f"{mannequin_frac * 100.0:.1f}% of non-black texels are low-saturation "
+                f"(> {max_mannequin_fraction * 100.0:.0f}% guard; likely white/grey/silver garment)."
+            )
+            continue
 
-    # Any remaining deep interior mannequin pixels (e.g. face center) get median garment color
-    still_white = ~cur_valid
-    if np.any(still_white):
-        med = np.median(rgb[valid], axis=0)
-        work_rgb[still_white] = med
+        work_rgb, cur_valid = _dilate_rgb_no_wrap(rgb, valid, iters)
 
-    rgba[:, :, :3] = work_rgb
-    clean_img.pixels.foreach_set(rgba.ravel())
-    tex_node.image = clean_img
-    print(f"[PREP_TEX_GUARD] Inpainted {mannequin_count} white-mannequin texels on {clean_img.name}")
-    return mannequin_count
+        # Any remaining deep interior mannequin pixels (e.g. face center) get median garment color
+        still_white = ~cur_valid
+        if np.any(still_white):
+            med = np.median(rgb[valid], axis=0)
+            work_rgb[still_white] = med
+
+        rgba[:, :, :3] = work_rgb
+        clean_img = bpy.data.images.new(f"{orig_img.name}_NoMannequin", width=w, height=h, alpha=True)
+        clean_img.colorspace_settings.name = orig_img.colorspace_settings.name
+        clean_img.pixels.foreach_set(rgba.ravel())
+        for tn in tex_nodes:
+            tn.image = clean_img
+        total_inpainted += mannequin_count
+        print(f"[PREP_TEX_GUARD] Inpainted {mannequin_count} white-mannequin texels on {clean_img.name}")
+
+    return total_inpainted
 
 
 def extract_outer_surface_preserving_uvs(hp_obj: bpy.types.Object) -> dict:
@@ -672,6 +722,8 @@ def align_sleeves_2bone_dqs(
     verts = hp_obj.data.vertices
     all_pts = [v.co.copy() for v in verts]
     ref_pts = [v.co.copy() for v in ref_body_obj.data.vertices]
+    b_neck_opt = armature_obj.data.bones.get("neck_01")
+    neck_cx = float((arm_mw @ b_neck_opt.head_local).x) if b_neck_opt is not None else 0.0
 
     arm_Diagnostics = {}
 
@@ -683,10 +735,24 @@ def align_sleeves_2bone_dqs(
         b_el = bone_head_world(b_lo)
         b_wr = bone_head_world(b_ha)
 
+        # Derive arm slice stations parametrically along b_sh -> b_el and b_el -> b_wr
+        # relative to m_neck.x and b_el.z/b_wr.z so tall/short avatars and short sleeves work cleanly.
+        x_sh = (b_sh.x - neck_cx) * sign
+        x_el = (b_el.x - neck_cx) * sign
+        x_wr = (b_wr.x - neck_cx) * sign
+        up_span = max(0.06, x_el - x_sh)
+        fo_span = max(0.06, x_wr - x_el)
+        ax_up1 = x_sh + 0.32 * up_span
+        ax_up2 = x_sh + 0.72 * up_span
+        ax_fo1 = x_el + 0.22 * fo_span
+        ax_fo2_ref = x_el + 0.68 * fo_span
+        ax_fo2_hp = x_el + 0.60 * fo_span
+        arm_z_min = min(float(b_el.z), float(b_wr.z)) - 0.18
+
         def cyl_center_on_pts(pt_list: list[Vector], ax_center: float, half_w: float = 0.015) -> Vector | None:
             pts = [
                 p for p in pt_list
-                if p.z > 0.92 and (ax_center - half_w) <= (p.x * sign) <= (ax_center + half_w)
+                if p.z > arm_z_min and (ax_center - half_w) <= ((p.x - neck_cx) * sign) <= (ax_center + half_w)
             ]
             if len(pts) < 10:
                 return None
@@ -696,60 +762,66 @@ def align_sleeves_2bone_dqs(
             if len(pts) < 8:
                 return None
             return Vector((
-                sign * ax_center,
+                neck_cx + sign * ax_center,
                 0.5 * (min(q.y for q in pts) + max(q.y for q in pts)),
                 0.5 * (min(q.z for q in pts) + max(q.z for q in pts)),
             ))
 
-        # Measure MetaHuman arm skin centerline with identical estimator!
-        mc22 = cyl_center_on_pts(ref_pts, 0.22)
-        mc28 = cyl_center_on_pts(ref_pts, 0.28)
-        mc34 = cyl_center_on_pts(ref_pts, 0.34)
-        mc40 = cyl_center_on_pts(ref_pts, 0.40)
+        # Measure MetaHuman arm skin centerline with identical parametric estimator
+        mc_up1 = cyl_center_on_pts(ref_pts, ax_up1)
+        mc_up2 = cyl_center_on_pts(ref_pts, ax_up2)
+        mc_fo1 = cyl_center_on_pts(ref_pts, ax_fo1)
+        mc_fo2 = cyl_center_on_pts(ref_pts, ax_fo2_ref)
 
-        c22 = cyl_center_on_pts(all_pts, 0.22)
-        c28 = cyl_center_on_pts(all_pts, 0.28)
-        c34 = cyl_center_on_pts(all_pts, 0.34)
-        c39 = cyl_center_on_pts(all_pts, 0.39)
-        if not all([mc22, mc28, mc34, mc40, c22, c28, c34, c39]):
+        c_up1 = cyl_center_on_pts(all_pts, ax_up1)
+        c_up2 = cyl_center_on_pts(all_pts, ax_up2)
+        c_fo1 = cyl_center_on_pts(all_pts, ax_fo1)
+        c_fo2 = cyl_center_on_pts(all_pts, ax_fo2_hp)
+        if not all([mc_up1, mc_up2, c_up1, c_up2]):
             continue
 
-        u_mh_up_skin = (mc28 - mc22).normalized()
-        m_sh = mc22 + u_mh_up_skin * ((b_sh.x - mc22.x) / (u_mh_up_skin.x if abs(u_mh_up_skin.x) > 1e-4 else sign))
+        has_forearm = all([mc_fo1, mc_fo2, c_fo1, c_fo2])
+
+        u_mh_up_skin = (mc_up2 - mc_up1).normalized()
+        m_sh = mc_up1 + u_mh_up_skin * ((b_sh.x - mc_up1.x) / (u_mh_up_skin.x if abs(u_mh_up_skin.x) > 1e-4 else sign))
         l_up = (b_el - b_sh).length
         l_fo = (b_wr - b_el).length
         m_el = m_sh + u_mh_up_skin * l_up
-        u_mh_fo_skin = (mc40 - mc34).normalized()
+        u_mh_fo_skin = (mc_fo2 - mc_fo1).normalized() if has_forearm else (b_wr - b_el).normalized()
         m_wr = m_el + u_mh_fo_skin * l_fo
 
-        u_tr_up = (c28 - c22).normalized()
-        dx_back = (m_sh.x - c22.x) / (u_tr_up.x if abs(u_tr_up.x) > 1e-4 else sign)
-        t_sh_raw = c22 + u_tr_up * dx_back
+        u_tr_up = (c_up2 - c_up1).normalized()
+        dx_back = (m_sh.x - c_up1.x) / (u_tr_up.x if abs(u_tr_up.x) > 1e-4 else sign)
+        t_sh_raw = c_up1 + u_tr_up * dx_back
         t_sh = Vector((
             m_sh.x,
             t_sh_raw.y,
             max(m_sh.z - 0.020, min(m_sh.z + 0.020, t_sh_raw.z)),
         ))
-        u_tr_up = (c28 - t_sh).normalized()
+        u_tr_up = (c_up2 - t_sh).normalized()
         t_el = t_sh + u_tr_up * l_up
 
-        u_tr_fo = (c39 - c34).normalized()
+        u_tr_fo = (c_fo2 - c_fo1).normalized() if has_forearm else u_tr_up
         t_wr = t_el + u_tr_fo * l_fo
 
         p_sh_target = t_sh
         sh_shift = Vector((0.0, 0.0, 0.0))
         u_mh_up = (m_el - p_sh_target).normalized()
-        u_mh_fo = u_mh_fo_skin
 
         r_up = u_tr_up.rotation_difference(u_mh_up)
         trans_up = p_sh_target - (r_up @ t_sh)
         dq_up = _rigid_to_dq(r_up, trans_up)
 
-        p_el_after_up = (r_up @ t_el) + trans_up
-        r_fo_delta = (r_up @ u_tr_fo).rotation_difference((m_wr - p_el_after_up).normalized())
-        r_fo = r_fo_delta @ r_up
-        trans_fo = p_el_after_up - (r_fo @ t_el)
-        dq_fo = _rigid_to_dq(r_fo, trans_fo)
+        if has_forearm:
+            p_el_after_up = (r_up @ t_el) + trans_up
+            r_fo_delta = (r_up @ u_tr_fo).rotation_difference((m_wr - p_el_after_up).normalized())
+            r_fo = r_fo_delta @ r_up
+            trans_fo = p_el_after_up - (r_fo @ t_el)
+            dq_fo = _rigid_to_dq(r_fo, trans_fo)
+        else:
+            # Short-sleeve fallback: align upper arm only without fabricating a forearm bend
+            r_fo_delta = Quaternion((1.0, 0.0, 0.0, 0.0))
+            dq_fo = dq_up
 
         seg1 = t_el - t_sh
         seg1_len2 = max(1e-8, seg1.length_squared)
@@ -757,6 +829,7 @@ def align_sleeves_2bone_dqs(
         seg2_len2 = max(1e-8, seg2.length_squared)
 
         arm_Diagnostics[side_label] = {
+            "mode": "2bone_full" if has_forearm else "upper_arm_only",
             "tripo_joints": [[round(x, 4) for x in t_sh], [round(x, 4) for x in t_el], [round(x, 4) for x in t_wr]],
             "mh_joints": [[round(x, 4) for x in m_sh], [round(x, 4) for x in m_el], [round(x, 4) for x in m_wr]],
             "sh_shift_mm": round(sh_shift.length * 1000.0, 1),
@@ -764,8 +837,10 @@ def align_sleeves_2bone_dqs(
             "elbow_bend_deg": round(math.degrees(r_fo_delta.angle), 2),
         }
 
+        arm_x_gate = max(0.06, x_sh - 0.05)
+        arm_z_gate = arm_z_min - 0.04
         for idx, p in enumerate(all_pts):
-            if p.x * sign < 0.11 or p.z < 0.88:
+            if (p.x - neck_cx) * sign < arm_x_gate or p.z < arm_z_gate:
                 continue
 
             t1 = max(0.0, min(1.0, (p - t_sh).dot(seg1) / seg1_len2))
@@ -1115,6 +1190,118 @@ def _bvh_from_object_data(obj: bpy.types.Object) -> BVHTree:
     return tree
 
 
+def make_collar_vslit_phi(
+    neck_cx: float,
+    neck_y: float,
+    neck_rx: float,
+    neck_ry: float,
+    collar_z_base: float,
+    vslit_depth_m: float = 0.0,
+):
+    """
+    Build a metric-consistent (meters) C^0-continuous signed scalar field `phi(co)` for
+    marching-triangles collar opening (plus opt-in front V-slit keyhole when `vslit_depth_m > 0`).
+    Negative values are trimmed away; positive values are kept.
+    """
+    neck_r_avg = 0.5 * (neck_rx + neck_ry)
+    v_tip_z = collar_z_base - vslit_depth_m
+    top_cap_z = collar_z_base + 0.048
+    use_vslit = vslit_depth_m > 1e-4
+
+    def collar_vslit_phi(co: Vector) -> float:
+        r_neck_m = (
+            math.hypot((co.x - neck_cx) / max(1e-4, neck_rx), (co.y - neck_y) / max(1e-4, neck_ry)) - 1.0
+        ) * neck_r_avg
+        phi_neck = max(r_neck_m, (collar_z_base - 0.004) - co.z)
+        # Continuous metric top-cap plane above collar_z_base + 0.048 (no -1.0 jump cliff)
+        phi_collar = min(phi_neck, top_cap_z - co.z)
+        if use_vslit:
+            t_v = max(0.0, (co.z - v_tip_z) / max(1e-4, (collar_z_base + 0.010) - v_tip_z))
+            half_w = 0.039 * t_v
+            phi_v = max(abs(co.x - neck_cx) - half_w, v_tip_z - co.z, co.y - (neck_y - 0.012))
+            return min(phi_collar, phi_v)
+        return phi_collar
+
+    return collar_vslit_phi
+
+
+def _compute_adaptive_hem_params(outer_hp_min_z: float, ankle_hem_z_m: float) -> tuple[float, float, float]:
+    """
+    Compute `(eff_hem_z, skirt_weld_z, extrude_z)` in meters.
+    When the garment does not reach `--ankle-hem-z-cm` (e.g. waist-length shirt, tunic, knee dress),
+    adapt `eff_hem_z = outer_hp_min_z + 0.015`, `skirt_weld_z = eff_hem_z + 0.032`, and
+    `extrude_z = eff_hem_z - 0.074` so the bottom hem opens cleanly instead of staying capped shut.
+    """
+    if outer_hp_min_z > ankle_hem_z_m + 0.03:
+        eff_hem_z = outer_hp_min_z + 0.015
+        skirt_weld_z = eff_hem_z + 0.032
+        extrude_z = eff_hem_z - 0.074
+    else:
+        eff_hem_z = ankle_hem_z_m
+        skirt_weld_z = max(0.126, ankle_hem_z_m + 0.032)
+        extrude_z = min(0.020, eff_hem_z - 0.074)
+    return eff_hem_z, skirt_weld_z, extrude_z
+
+
+def _measure_arm_cuff_cut_plane(
+    pts: list[Vector],
+    m_sh: Vector,
+    m_el: Vector,
+    m_wr: Vector,
+    neck_cx: float,
+    sh_x: float,
+    sign: float,
+) -> tuple[Vector, Vector] | None:
+    """
+    Measure distal sleeve projection along `m_sh -> m_el -> m_wr` on `pts` and return
+    `(cuff_co, cuff_no)` for bisect_plane, or `None` for sleeveless garments.
+    Handles full-length, 3/4, and short sleeves cleanly.
+    """
+    seg_up = m_el - m_sh
+    l_up = max(1e-4, seg_up.length)
+    u_up = seg_up / l_up
+
+    seg_fo = m_wr - m_el
+    l_fo = max(1e-4, seg_fo.length)
+    u_fo = seg_fo / l_fo
+
+    arm_z_floor = min(float(m_el.z), float(m_wr.z)) - 0.25
+    lat_gate = sh_x + 0.020
+    arm_ts: list[float] = []
+    for p in pts:
+        if (p.x - neck_cx) * sign <= lat_gate or p.z < arm_z_floor:
+            continue
+        s1 = (p - m_sh).dot(u_up)
+        t1 = max(0.0, min(l_up, s1))
+        d1 = (p - (m_sh + u_up * t1)).length
+
+        s2 = (p - m_el).dot(u_fo)
+        t2 = max(0.0, min(l_fo, s2))
+        d2 = (p - (m_el + u_fo * t2)).length
+
+        if min(d1, d2) > 0.14:
+            continue
+        if d1 <= d2 and s1 <= l_up + 0.01:
+            arm_ts.append(s1)
+        else:
+            arm_ts.append(l_up + s2)
+
+    if len(arm_ts) < 12:
+        return None
+    distal_t = max(arm_ts)
+    if distal_t < 0.045:
+        return None
+
+    full_wrist_t = l_up + l_fo
+    if distal_t >= full_wrist_t + 0.002:
+        return m_wr - u_fo * 0.006, u_fo
+
+    cuff_t = max(0.030, distal_t - 0.008)
+    if cuff_t >= l_up:
+        return m_el + u_fo * (cuff_t - l_up), u_fo
+    return m_sh + u_up * cuff_t, u_up
+
+
 def build_clean_open_garment_mesh(
     outer_hp_obj: bpy.types.Object,
     real_body_obj: bpy.types.Object,
@@ -1127,13 +1314,14 @@ def build_clean_open_garment_mesh(
     sleeve_clearance_mm: float,
     fit_style: str = "tunic",
     landmarks_json: dict | None = None,
+    vslit_depth_m: float = 0.0,
 ) -> bpy.types.Object:
     """
     Construct a 100% single-walled, isotropic, outward-wound open garment shell:
-      1. Strip tucked-under ankle/underside dome below z=0.18m, extrude clean outer skirt
-         wall straight down to z=0.01m & cap watertight -> Voxel Remesh -> Smooth -> Shrinkwrap
-      2. Razor-clean bisect_plane ankle hem (z=0.072m) & forearm-perpendicular wrist cuffs
-      3. Marching-triangles level-set collar + V-slit keyhole opening inside Celtic-knot trim
+      1. Slice at adaptive `skirt_weld_z`, extrude clean outer hem wall straight down to
+         `extrude_z` & cap watertight -> Voxel Remesh -> Smooth -> Shrinkwrap
+      2. Razor-clean bisect_plane adaptive bottom hem & arm-axis-perpendicular sleeve cuffs
+      3. Metric-consistent marching-triangles level-set collar (+ opt-in front V-slit keyhole)
     """
     obj = outer_hp_obj.copy()
     obj.data = outer_hp_obj.data.copy()
@@ -1141,8 +1329,8 @@ def build_clean_open_garment_mesh(
     bpy.context.collection.objects.link(obj)
 
     # On WELDED `bm_solid`, keep main full-body garment shell, slice cleanly at `skirt_weld_z`
-    # (right above any underside curl), extrude the single welded outer skirt ring straight down
-    # to z=0.020m, and cap watertight so VoxelRemesh builds a full ankle-length solid skirt cone!
+    # (right above any underside curl), extrude the single welded outer hem ring straight down
+    # to `extrude_z`, and cap watertight so VoxelRemesh builds a clean vertical guard wall.
     bm_solid = bmesh.new()
     bm_solid.from_mesh(obj.data)
     bmesh.ops.remove_doubles(bm_solid, verts=bm_solid.verts[:], dist=2e-4)
@@ -1170,10 +1358,8 @@ def build_clean_open_garment_mesh(
     if len(isl_w) > 1:
         bmesh.ops.delete(bm_solid, geom=[v for sub in isl_w[1:] for v in sub], context="VERTS")
 
-    # Slice `bm_solid` at `z >= 0.126 m` (safely above all wavy ankle-hem pleat crests at z ~ 0.088..0.108 m)
-    # so `bisect_plane` ALWAYS produces one continuous 360-deg closed skirt loop with zero pleat-trough leaks
-    # even at 10.5 mm Render voxel resolution, while `OuterHP` keeps full pleats/trim down to `ankle_hem_z_m`!
-    skirt_weld_z = max(0.126, ankle_hem_z_m + 0.032)
+    outer_hp_min_z = min((v.co.z for v in bm_solid.verts), default=ankle_hem_z_m)
+    eff_hem_z, skirt_weld_z, extrude_z = _compute_adaptive_hem_params(outer_hp_min_z, ankle_hem_z_m)
     bmesh.ops.bisect_plane(
         bm_solid,
         geom=bm_solid.verts[:] + bm_solid.edges[:] + bm_solid.faces[:],
@@ -1188,12 +1374,15 @@ def build_clean_open_garment_mesh(
         if e.is_boundary and abs(0.5 * (e.verts[0].co.z + e.verts[1].co.z) - skirt_weld_z) < 0.015
     ]
     if hem_bndry:
+        hem_verts = list({v for e in hem_bndry for v in e.verts})
+        hem_cx = sum(v.co.x for v in hem_verts) / max(1, len(hem_verts))
+        hem_cy = sum(v.co.y for v in hem_verts) / max(1, len(hem_verts))
         ext_r = bmesh.ops.extrude_edge_only(bm_solid, edges=hem_bndry)
         for el in ext_r["geom"]:
             if isinstance(el, bmesh.types.BMVert):
-                el.co.x *= 1.015
-                el.co.y *= 1.015
-                el.co.z = 0.020
+                el.co.x = hem_cx + (el.co.x - hem_cx) * 1.015
+                el.co.y = hem_cy + (el.co.y - hem_cy) * 1.015
+                el.co.z = extrude_z
 
     for _ in range(3):
         bndry_set = {e for e in bm_solid.edges if e.is_boundary}
@@ -1236,7 +1425,7 @@ def build_clean_open_garment_mesh(
     solid_votes = 0.0
     for sf in bm_solid.faces:
         sfc = sf.calc_center_median()
-        if sfc.z < 0.05:
+        if sfc.z < extrude_z + 0.03:
             continue
         shl, shn, _, _ = bvh_solid_ref.find_nearest(sfc)
         if shl is not None:
@@ -1264,9 +1453,9 @@ def build_clean_open_garment_mesh(
     sm.iterations = 3
     bpy.ops.object.modifier_apply(modifier="Relax")
 
-    # Snap only above `ankle_hem_z_m - 0.002` so lower guard cone stays purely vertical until ankle bisect_plane!
+    # Snap only above `eff_hem_z - 0.002` so lower guard cone stays purely vertical until hem bisect_plane!
     vg_snap = obj.vertex_groups.new(name="_SnapAboveAnkle")
-    snap_idx = [v.index for v in obj.data.vertices if v.co.z >= ankle_hem_z_m - 0.002]
+    snap_idx = [v.index for v in obj.data.vertices if v.co.z >= eff_hem_z - 0.002]
     if snap_idx:
         vg_snap.add(snap_idx, 1.0, "REPLACE")
     sw = obj.modifiers.new("SnapOuterHP", "SHRINKWRAP")
@@ -1282,81 +1471,97 @@ def build_clean_open_garment_mesh(
     m_sh_l = arm_mw @ armature_obj.data.bones["upperarm_l"].head_local
     m_el_l = arm_mw @ armature_obj.data.bones["lowerarm_l"].head_local
     m_wr_l = arm_mw @ armature_obj.data.bones["hand_l"].head_local
+    m_sh_r = arm_mw @ armature_obj.data.bones["upperarm_r"].head_local
     m_el_r = arm_mw @ armature_obj.data.bones["lowerarm_r"].head_local
     m_wr_r = arm_mw @ armature_obj.data.bones["hand_r"].head_local
     m_neck = arm_mw @ armature_obj.data.bones["neck_01"].head_local
 
-    sh_x = abs(m_sh_l.x)
+    neck_cx = float(m_neck.x)
+    sh_x = 0.5 * (abs(float(m_sh_l.x) - neck_cx) + abs(float(m_sh_r.x) - neck_cx))
 
-    # Open the 4 garment boundaries cleanly in BMesh
+    # Open the garment boundaries cleanly in BMesh
     bm = bmesh.new()
     bm.from_mesh(obj.data)
     bm.verts.ensure_lookup_table()
     bm.edges.ensure_lookup_table()
     bm.faces.ensure_lookup_table()
 
-    # 1. Ankle hem horizontal bisect_plane
+    # 1. Adaptive bottom hem horizontal bisect_plane
     bmesh.ops.bisect_plane(
         bm,
         geom=bm.verts[:] + bm.edges[:] + bm.faces[:],
         dist=1e-5,
-        plane_co=Vector((0.0, 0.0, ankle_hem_z_m)),
+        plane_co=Vector((0.0, 0.0, eff_hem_z)),
         plane_no=Vector((0.0, 0.0, 1.0)),
         clear_inner=True,
         clear_outer=False,
     )
 
-    # 2. Left & Right wrist cuffs perpendicular to MetaHuman forearm bone (6 mm proximal to wrist joint to keep full cuff trim!)
-    for m_wr, m_el, sign in ((m_wr_l, m_el_l, 1.0), (m_wr_r, m_el_r, -1.0)):
-        arm_dir = (m_wr - m_el).normalized()
-        cuff_co = m_wr - arm_dir * 0.006
-        arm_faces = [
-            f for f in bm.faces
-            if f.calc_center_median().x * sign > 0.23 and f.calc_center_median().z > 0.85
-        ]
+    # 2. Adaptive Left & Right sleeve cuffs perpendicular to arm bone (handles full, 3/4, short, and sleeveless)
+    hp_pts = [v.co for v in outer_hp_obj.data.vertices]
+    for m_sh, m_el, m_wr, sign in ((m_sh_l, m_el_l, m_wr_l, 1.0), (m_sh_r, m_el_r, m_wr_r, -1.0)):
+        cuff_spec = _measure_arm_cuff_cut_plane(hp_pts, m_sh, m_el, m_wr, neck_cx, sh_x, sign)
+        if cuff_spec is None:
+            continue
+        cuff_co, cuff_no = cuff_spec
+        seg_up = m_el - m_sh
+        l_up = max(1e-4, seg_up.length)
+        u_up = seg_up / l_up
+        seg_fo = m_wr - m_el
+        l_fo = max(1e-4, seg_fo.length)
+        u_fo = seg_fo / l_fo
+        arm_z_floor = min(float(m_el.z), float(m_wr.z)) - 0.25
+
+        def _is_arm_pt(pt: Vector) -> bool:
+            if (pt.x - neck_cx) * sign <= sh_x + 0.015 or pt.z < arm_z_floor:
+                return False
+            t1 = max(0.0, min(l_up, (pt - m_sh).dot(u_up)))
+            d1 = (pt - (m_sh + u_up * t1)).length
+            t2 = max(0.0, min(l_fo, (pt - m_el).dot(u_fo)))
+            d2 = (pt - (m_el + u_fo * t2)).length
+            return min(d1, d2) <= 0.16
+
+        arm_faces = [f for f in bm.faces if _is_arm_pt(f.calc_center_median())]
         if arm_faces:
             arm_verts = {v for f in arm_faces for v in f.verts}
+            # Ensure cuff plane lies inside the actual remeshed sleeve tip (even on coarse Sim voxel sizes)
+            max_proj = max((v.co - cuff_co).dot(cuff_no) for v in arm_verts)
+            if max_proj < 0.004:
+                cuff_co = cuff_co + cuff_no * (max_proj - 0.008)
             arm_edges = {e for f in arm_faces for e in f.edges}
             bmesh.ops.bisect_plane(
                 bm,
                 geom=list(arm_verts) + list(arm_edges) + arm_faces,
                 dist=1e-5,
                 plane_co=cuff_co,
-                plane_no=arm_dir,
+                plane_no=cuff_no,
                 clear_inner=False,
                 clear_outer=True,
             )
 
-    # 3. Collar + Front V-slit keyhole opening sized directly to MetaHuman's actual neck skin radius
-    # (+6 mm tailored collar margin, narrow 3.9 cm V-slit top half-width) so collar hugs the neck base!
+    # 3. Collar (+ opt-in Front V-slit keyhole) sized directly to MetaHuman's actual neck skin radius
     neck_skin_pts = [
         v.co for v in real_body_obj.data.vertices
-        if (m_neck.z - 0.015) <= v.co.z <= (m_neck.z + 0.020) and abs(v.co.x) < 0.085
+        if (m_neck.z - 0.015) <= v.co.z <= (m_neck.z + 0.020) and abs(v.co.x - neck_cx) < 0.085
     ]
     if neck_skin_pts:
         neck_y = 0.5 * (min(p.y for p in neck_skin_pts) + max(p.y for p in neck_skin_pts))
         neck_rx = 0.5 * (max(p.x for p in neck_skin_pts) - min(p.x for p in neck_skin_pts)) + 0.0065
         neck_ry = 0.5 * (max(p.y for p in neck_skin_pts) - min(p.y for p in neck_skin_pts)) + 0.0065
     else:
-        neck_y = m_neck.y
+        neck_y = float(m_neck.y)
         neck_rx = 0.056
         neck_ry = 0.054
 
-    collar_z_base = m_neck.z - 0.024  # ~1.416 m (snug at neck base above clavicles)
-    v_tip_z = collar_z_base - 0.116   # ~1.300 m (keyhole V-slit tip on upper sternum)
-
-    def collar_vslit_phi(co: Vector) -> float:
-        if co.z > collar_z_base + 0.048:
-            return -1.0
-        r_neck = math.hypot(co.x / neck_rx, (co.y - neck_y) / neck_ry) - 1.0
-        phi_neck = max(r_neck, (collar_z_base - 0.004) - co.z)
-
-        if co.y < neck_y - 0.012 and co.z > v_tip_z - 0.02:
-            t_v = max(0.0, (co.z - v_tip_z) / max(1e-4, (collar_z_base + 0.010) - v_tip_z))
-            half_w = 0.039 * t_v
-            phi_v = max(abs(co.x) - half_w, v_tip_z - co.z)
-            return min(phi_neck, phi_v)
-        return phi_neck
+    collar_z_base = float(m_neck.z) - 0.024  # ~1.416 m (snug at neck base above clavicles)
+    collar_vslit_phi = make_collar_vslit_phi(
+        neck_cx=neck_cx,
+        neck_y=neck_y,
+        neck_rx=neck_rx,
+        neck_ry=neck_ry,
+        collar_z_base=collar_z_base,
+        vslit_depth_m=vslit_depth_m,
+    )
 
     trim_bmesh_by_scalar_field(bm, collar_vslit_phi)
 
@@ -1484,6 +1689,7 @@ def _shortest_edge_path_in_panel(
     goal_verts: set[bmesh.types.BMVert],
     allowed_edges: set[bmesh.types.BMEdge],
     underarm_bias: bool = False,
+    underarm_z_ref: float = 0.95,
 ) -> list[bmesh.types.BMEdge]:
     """Dijkstra shortest edge path restricted to `allowed_edges`."""
     dist_map: dict[bmesh.types.BMVert, float] = {start_v: 0.0}
@@ -1508,7 +1714,7 @@ def _shortest_edge_path_in_panel(
             ov = e.other_vert(cv)
             elen = e.calc_length()
             # Bias underarm sleeve seam slightly toward lower Z (hidden underside of arm)
-            weight = elen * (1.0 + 0.35 * max(0.0, 0.5 * (cv.co.z + ov.co.z) - 0.95)) if underarm_bias else elen
+            weight = elen * (1.0 + 0.35 * max(0.0, 0.5 * (cv.co.z + ov.co.z) - underarm_z_ref)) if underarm_bias else elen
             nd = d_cur + weight
             if nd < dist_map.get(ov, 1e18):
                 dist_map[ov] = nd
@@ -1528,9 +1734,18 @@ def unwrap_4panel_tailoring_uv0(obj: bpy.types.Object, armature_obj: bpy.types.O
     """
     arm_mw = armature_obj.matrix_world
     m_sh_l = arm_mw @ armature_obj.data.bones["upperarm_l"].head_local
+    m_el_l = arm_mw @ armature_obj.data.bones["lowerarm_l"].head_local
+    m_wr_l = arm_mw @ armature_obj.data.bones["hand_l"].head_local
     m_neck = arm_mw @ armature_obj.data.bones["neck_01"].head_local
-    sh_x = abs(m_sh_l.x)
-    neck_y = m_neck.y
+    b_pelvis = armature_obj.data.bones.get("pelvis")
+    pelvis_z = float((arm_mw @ b_pelvis.head_local).z) if b_pelvis is not None else (float(m_el_l.z) - 0.25)
+
+    neck_cx = float(m_neck.x)
+    sh_x = abs(float(m_sh_l.x) - neck_cx)
+    neck_y = float(m_neck.y)
+    sh_top_z = float(m_sh_l.z) + 0.04
+    elbow_z = float(m_el_l.z)
+    sleeve_z_min = min(float(m_wr_l.z), pelvis_z) - 0.12
 
     bm = bmesh.new()
     bm.from_mesh(obj.data)
@@ -1545,15 +1760,16 @@ def unwrap_4panel_tailoring_uv0(obj: bpy.types.Object, armature_obj: bpy.types.O
     labels = np.zeros(len(bm.faces), dtype=np.int32)
     for f in bm.faces:
         fc = f.calc_center_median()
-        # Angled armhole scye plane from acromion (sh_x + 0.010 at z=1.43) to armpit (sh_x + 0.040 at z=1.18)
-        scye_x = (sh_x + 0.010) + 0.14 * max(0.0, 1.42 - fc.z)
-        if fc.z > 0.90 and fc.x > scye_x:
+        dx_c = fc.x - neck_cx
+        # Angled armhole scye plane from acromion (sh_x + 0.010 at sh_top_z) down toward armpit
+        scye_x = (sh_x + 0.010) + 0.14 * max(0.0, sh_top_z - fc.z)
+        if fc.z > sleeve_z_min and dx_c > scye_x:
             labels[f.index] = 2
-        elif fc.z > 0.90 and fc.x < -scye_x:
+        elif fc.z > sleeve_z_min and dx_c < -scye_x:
             labels[f.index] = 3
         else:
             # Smooth coronal dividing surface from neck_y at shoulders down to y=0.0 at waist/skirt
-            t_sh = smoothstep5(1.15, 1.42, fc.z)
+            t_sh = smoothstep5(elbow_z, sh_top_z, fc.z)
             y_split = neck_y * t_sh
             labels[f.index] = 0 if fc.y < y_split else 1
 
@@ -1671,7 +1887,7 @@ def unwrap_4panel_tailoring_uv0(obj: bpy.types.Object, armature_obj: bpy.types.O
             # Prefer loops containing vertices reachable via panel_edges and distinct from armhole
             best_loop = max(
                 bndry_loops,
-                key=lambda lv: sum(v.co.x * side_sign for v in lv) / max(1, len(lv)),
+                key=lambda lv: sum((v.co.x - neck_cx) * side_sign for v in lv) / max(1, len(lv)),
             )
             cuff_goals = {v for v in best_loop if v in panel_edge_verts and v not in ah_set}
             if not cuff_goals:
@@ -1681,11 +1897,13 @@ def unwrap_4panel_tailoring_uv0(obj: bpy.types.Object, armature_obj: bpy.types.O
             # Fallback for capped/closed sleeve ends: target the most distal reachable vertices in panel
             distal_pool = [v for v in panel_edge_verts if v not in ah_set]
             if distal_pool:
-                max_lat = max(v.co.x * side_sign for v in distal_pool)
-                cuff_goals = {v for v in distal_pool if (v.co.x * side_sign) >= max_lat - 0.015}
+                max_lat = max((v.co.x - neck_cx) * side_sign for v in distal_pool)
+                cuff_goals = {v for v in distal_pool if ((v.co.x - neck_cx) * side_sign) >= max_lat - 0.015}
 
         if cuff_goals:
-            seam_path = _shortest_edge_path_in_panel(bm, armpit_v, cuff_goals, panel_edges, underarm_bias=True)
+            seam_path = _shortest_edge_path_in_panel(
+                bm, armpit_v, cuff_goals, panel_edges, underarm_bias=True, underarm_z_ref=sleeve_z_min
+            )
             for pe in seam_path:
                 pe.seam = True
 
@@ -1735,6 +1953,86 @@ def _configure_cycles_fast(scene: bpy.types.Scene, samples: int = 16) -> None:
     scene.cycles.device = "CPU"
 
 
+def _clone_materials_for_bake(
+    hp_obj: bpy.types.Object,
+    mode: str,
+) -> tuple[list[bpy.types.Material | None], list[bpy.types.Material]]:
+    """
+    Swap `hp_obj.material_slots` to temporary cloned materials for Cycles baking:
+      - mode == 'albedo': unlink Principled BSDF Metallic and force Metallic=0.0 so metallic
+        buckles/trim/armor keep their true BaseColor during DIFFUSE color baking.
+      - mode == 'metallic_emit': wire each Principled BSDF Metallic input (or default value)
+        directly into a ShaderNodeEmission -> OutputMaterial so Cycles EMIT bakes the exact
+        Metallic channel for ORM.B.
+    Returns `(orig_slot_mats, temp_mats_to_remove)` for deterministic `try/finally` restore.
+    """
+    orig_slot_mats = [slot.material for slot in hp_obj.material_slots]
+    clone_map: dict[int, bpy.types.Material] = {}
+    temp_mats: list[bpy.types.Material] = []
+
+    for slot in hp_obj.material_slots:
+        orig_m = slot.material
+        if orig_m is None:
+            continue
+        ptr = orig_m.as_pointer()
+        if ptr not in clone_map:
+            cm = orig_m.copy()
+            cm.name = f"{orig_m.name}_BakeTmp_{mode}"
+            if cm.node_tree:
+                nt = cm.node_tree
+                if mode == "albedo":
+                    for nd in nt.nodes:
+                        if nd.type == "BSDF_PRINCIPLED":
+                            m_in = nd.inputs.get("Metallic")
+                            if m_in is not None:
+                                for lk in list(m_in.links):
+                                    nt.links.remove(lk)
+                                m_in.default_value = 0.0
+                elif mode == "metallic_emit":
+                    out_node = next(
+                        (n for n in nt.nodes if n.type == "OUTPUT_MATERIAL" and getattr(n, "is_active_output", False)),
+                        None,
+                    ) or next((n for n in nt.nodes if n.type == "OUTPUT_MATERIAL"), None)
+                    if out_node is None:
+                        out_node = nt.nodes.new("ShaderNodeOutputMaterial")
+                    bsdf = next((n for n in nt.nodes if n.type == "BSDF_PRINCIPLED"), None)
+                    emit_node = nt.nodes.new("ShaderNodeEmission")
+                    emit_node.inputs["Strength"].default_value = 1.0
+                    if bsdf is not None and bsdf.inputs.get("Metallic") is not None:
+                        m_in = bsdf.inputs["Metallic"]
+                        if m_in.is_linked:
+                            nt.links.new(m_in.links[0].from_socket, emit_node.inputs["Color"])
+                        else:
+                            mv = float(m_in.default_value)
+                            emit_node.inputs["Color"].default_value = (mv, mv, mv, 1.0)
+                    else:
+                        emit_node.inputs["Color"].default_value = (0.0, 0.0, 0.0, 1.0)
+                    surf_in = out_node.inputs.get("Surface")
+                    if surf_in is not None:
+                        for lk in list(surf_in.links):
+                            nt.links.remove(lk)
+                        nt.links.new(emit_node.outputs["Emission"], surf_in)
+            clone_map[ptr] = cm
+            temp_mats.append(cm)
+        slot.material = clone_map[ptr]
+
+    return orig_slot_mats, temp_mats
+
+
+def _restore_cloned_materials(
+    hp_obj: bpy.types.Object,
+    orig_slot_mats: list[bpy.types.Material | None],
+    temp_mats: list[bpy.types.Material],
+) -> None:
+    for slot, orig_m in zip(hp_obj.material_slots, orig_slot_mats):
+        slot.material = orig_m
+    for tm in temp_mats:
+        try:
+            bpy.data.materials.remove(tm)
+        except Exception:
+            pass
+
+
 def bake_pbr_from_outer_hp(
     hp_obj: bpy.types.Object,
     lp_obj: bpy.types.Object,
@@ -1743,7 +2041,7 @@ def bake_pbr_from_outer_hp(
     tex_size: int,
     inpaint_mannequin: bool = False,
 ) -> dict[str, str | float]:
-    """Tight-cage Cycles bake of BaseColor, Normal (OpenGL +Y), Roughness, and AO -> ORM."""
+    """Tight-cage Cycles bake of BaseColor, Normal (OpenGL +Y), Roughness, Metallic, and AO -> ORM."""
     scene = bpy.context.scene
     _configure_cycles_fast(scene, samples=16)
 
@@ -1761,7 +2059,9 @@ def bake_pbr_from_outer_hp(
     }
 
     def run_bake(bake_type: str, colorspace: str, out_path: Path | None, selected_to_active: bool = True) -> bpy.types.Image:
-        img = bpy.data.images.new(f"{slug}_{bake_type}", width=tex_size, height=tex_size, alpha=False)
+        # Allocate with alpha=True + use_clear=True so Cycles writes alpha>0.5 on valid ray hits
+        # and alpha==0 on missed rays (preserving black/dark cloth and metallic surfaces cleanly).
+        img = bpy.data.images.new(f"{slug}_{bake_type}", width=tex_size, height=tex_size, alpha=True)
         img.colorspace_settings.name = colorspace
         tex_node.image = img
 
@@ -1802,38 +2102,41 @@ def bake_pbr_from_outer_hp(
             img.pixels.foreach_get(arr)
             arr = arr.reshape((tex_size, tex_size, 4))
             rgb_b = arr[:, :, :3]
-            cmax_b = np.max(rgb_b, axis=2)
+            hit_mask = arr[:, :, 3] > 0.5
             if inpaint_mannequin:
-                lum_b = 0.2126 * rgb_b[:, :, 0] + 0.7152 * rgb_b[:, :, 1] + 0.0722 * rgb_b[:, :, 2]
+                cmax_b = np.max(rgb_b, axis=2)
                 cmin_b = np.min(rgb_b, axis=2)
+                lum_b = 0.2126 * rgb_b[:, :, 0] + 0.7152 * rgb_b[:, :, 1] + 0.0722 * rgb_b[:, :, 2]
                 sat_b = np.where(cmax_b > 1e-4, (cmax_b - cmin_b) / np.maximum(cmax_b, 1e-4), 0.0)
-                is_mann_b = (lum_b > 0.22) & (sat_b < 0.145)
-                non_black_b = max(1, int(np.sum(cmax_b > 0.06)))
-                if (int(np.sum(is_mann_b & (cmax_b > 0.06))) / float(non_black_b)) <= 0.55:
-                    fg = (cmax_b > 0.06) & ~is_mann_b
+                is_mann_b = hit_mask & (lum_b > 0.22) & (sat_b < 0.145)
+                hit_count = max(1, int(np.sum(hit_mask)))
+                if (int(np.sum(is_mann_b)) / float(hit_count)) <= 0.55:
+                    fg = hit_mask & ~is_mann_b
                 else:
-                    fg = cmax_b > 0.06
+                    fg = hit_mask
             else:
-                fg = cmax_b > 0.06
+                fg = hit_mask
             if np.any(fg) and np.any(~fg):
                 # Dilate neighboring valid garment/trim texels across missed rays (zero toroidal UV wrap)
                 work, cur_ok = _dilate_rgb_no_wrap(rgb_b, fg, iters=64)
                 if np.any(~cur_ok):
                     work[~cur_ok] = np.median(rgb_b[fg], axis=0)
                 arr[:, :, :3] = work
-                img.pixels.foreach_set(arr.ravel())
+            arr[:, :, 3] = 1.0
+            img.pixels.foreach_set(arr.ravel())
 
         if bake_type == "NORMAL":
             narr = np.empty(tex_size * tex_size * 4, dtype=np.float32)
             img.pixels.foreach_get(narr)
             narr = narr.reshape((tex_size, tex_size, 4))
-            # Reset missed rays and gently clamp cross-crease (>56 deg) ray hits back toward smooth tangent Z
-            bad = (narr[:, :, 2] < 0.72) | (narr[:, :, :3].sum(axis=2) < 0.1)
+            # Reset missed rays (alpha <= 0.5) and gently clamp cross-crease (>56 deg) ray hits to smooth tangent Z
+            bad = (narr[:, :, 3] <= 0.5) | (narr[:, :, 2] < 0.72)
             if np.any(bad):
                 narr[bad, 0] = 0.5
                 narr[bad, 1] = 0.5
                 narr[bad, 2] = 1.0
-                img.pixels.foreach_set(narr.ravel())
+            narr[:, :, 3] = 1.0
+            img.pixels.foreach_set(narr.ravel())
 
         if out_path is not None:
             img.filepath_raw = str(out_path)
@@ -1852,9 +2155,23 @@ def bake_pbr_from_outer_hp(
         hp_obj.hide_render = False
         lp_obj.hide_render = False
 
-        bc_img = run_bake("DIFFUSE", "sRGB", bc_path, selected_to_active=True)
+        # Override Metallic=0.0 on cloned HP materials during DIFFUSE BaseColor bake so metals retain albedo
+        orig_mats_bc, tmp_mats_bc = _clone_materials_for_bake(hp_obj, "albedo")
+        try:
+            bc_img = run_bake("DIFFUSE", "sRGB", bc_path, selected_to_active=True)
+        finally:
+            _restore_cloned_materials(hp_obj, orig_mats_bc, tmp_mats_bc)
+
         run_bake("NORMAL", "Non-Color", n_path, selected_to_active=True)
         r_img = run_bake("ROUGHNESS", "Non-Color", None, selected_to_active=True)
+
+        # Bake Metallic via dedicated EMIT pass wired from each HP material's Metallic input -> ORM.B
+        orig_mats_met, tmp_mats_met = _clone_materials_for_bake(hp_obj, "metallic_emit")
+        try:
+            m_img = run_bake("EMIT", "Non-Color", None, selected_to_active=True)
+        finally:
+            _restore_cloned_materials(hp_obj, orig_mats_met, tmp_mats_met)
+
         ao_img = run_bake("AO", "Non-Color", None, selected_to_active=False)
     finally:
         for obj_m, prev_state in orig_hide_render.items():
@@ -1865,12 +2182,24 @@ def bake_pbr_from_outer_hp(
 
     r_raw = np.empty(tex_size * tex_size * 4, dtype=np.float32)
     r_img.pixels.foreach_get(r_raw)
-    r_arr = r_raw.reshape((tex_size, tex_size, 4))[:, :, 0]
+    r_rgba = r_raw.reshape((tex_size, tex_size, 4))
+    r_arr = r_rgba[:, :, 0]
+    r_hit = r_rgba[:, :, 3] > 0.5
+
+    m_raw = np.empty(tex_size * tex_size * 4, dtype=np.float32)
+    m_img.pixels.foreach_get(m_raw)
+    m_rgba = m_raw.reshape((tex_size, tex_size, 4))
+    m_hit = m_rgba[:, :, 3] > 0.5
+    met_arr = np.where(m_hit, np.clip(m_rgba[:, :, 0], 0.0, 1.0), 0.0)
+    if np.any(m_hit) and np.any(~m_hit):
+        m_rgb = np.repeat(met_arr[:, :, None], 3, axis=2)
+        m_work, _ = _dilate_rgb_no_wrap(m_rgb, m_hit, iters=32)
+        met_arr = np.clip(m_work[:, :, 0], 0.0, 1.0)
 
     ao_raw = np.empty(tex_size * tex_size * 4, dtype=np.float32)
     ao_img.pixels.foreach_get(ao_raw)
-    ao_arr = ao_raw.reshape((tex_size, tex_size, 4))[:, :, 0]
-    ao_arr = np.where(ao_arr < 0.02, 1.0, ao_arr)
+    ao_rgba = ao_raw.reshape((tex_size, tex_size, 4))
+    ao_arr = np.where((ao_rgba[:, :, 3] > 0.5) & (ao_rgba[:, :, 0] >= 0.02), ao_rgba[:, :, 0], 1.0)
 
     bc_raw = np.empty(tex_size * tex_size * 4, dtype=np.float32)
     bc_img.pixels.foreach_get(bc_raw)
@@ -1882,6 +2211,7 @@ def bake_pbr_from_outer_hp(
     ao_lift = np.clip(ao_arr[:, :, None], 0.30, 1.0) ** 0.38
     bc_rgb = np.clip(bc_rgb / np.clip(ao_lift, 0.68, 1.0), 0.0, 0.96)
     bc_rgba[:, :, :3] = bc_rgb
+    bc_rgba[:, :, 3] = 1.0
     bc_img.pixels.foreach_set(bc_rgba.ravel())
     bc_img.filepath_raw = str(bc_path)
     bc_img.file_format = "PNG"
@@ -1889,24 +2219,23 @@ def bake_pbr_from_outer_hp(
 
     bc_lum = 0.2126 * bc_rgb[:, :, 0] + 0.7152 * bc_rgb[:, :, 1] + 0.0722 * bc_rgb[:, :, 2]
 
-    # Enrich wool weave & embroidery thread micro-roughness so roughness_std >= 0.045
-    r_unmapped = r_arr < 0.02
-    if np.any(~r_unmapped):
-        r_med = float(np.median(r_arr[~r_unmapped]))
-        r_arr = np.where(r_unmapped, r_med, r_arr)
+    # Enrich non-metallic cloth weave micro-roughness while preserving specular roughness on metallic trim/buckles
+    if np.any(r_hit):
+        r_med = float(np.median(r_arr[r_hit]))
+        r_arr = np.where(r_hit, r_arr, r_med)
     else:
         r_arr = np.full_like(r_arr, 0.80)
 
-    # Physical wool (~0.80) vs smoother woven linen/silk Celtic-knot embroidery (~0.58)
-    # centered cleanly inside [0.44..0.90] so zero pixels clip at 0.95
     r_centered = 0.78 + (r_arr - float(np.median(r_arr))) * 0.55
     weave_detail = (bc_lum - float(np.mean(bc_lum))) * -0.45 + (1.0 - ao_arr) * 0.14
-    rough_final = np.clip(r_centered + weave_detail, 0.44, 0.90)
+    cloth_rough = np.clip(r_centered + weave_detail, 0.44, 0.90)
+    metal_rough = np.clip(r_arr, 0.12, 0.85)
+    rough_final = cloth_rough * (1.0 - met_arr) + metal_rough * met_arr
 
     orm = np.zeros((tex_size, tex_size, 4), dtype=np.float32)
     orm[:, :, 0] = np.clip(ao_arr, 0.15, 1.0)
     orm[:, :, 1] = rough_final
-    orm[:, :, 2] = 0.0
+    orm[:, :, 2] = met_arr
     orm[:, :, 3] = 1.0
 
     orm_img = bpy.data.images.new(f"{slug}_ORM", width=tex_size, height=tex_size, alpha=False)
@@ -1917,6 +2246,7 @@ def bake_pbr_from_outer_hp(
     orm_img.save()
 
     bpy.data.images.remove(r_img)
+    bpy.data.images.remove(m_img)
     bpy.data.images.remove(ao_img)
 
     # Wire clean 3-texture PBR material onto lp_obj
@@ -1957,6 +2287,8 @@ def bake_pbr_from_outer_hp(
         "normal": str(n_path),
         "roughness_mean": round(float(rough_final.mean()), 4),
         "roughness_std": round(float(rough_final.std()), 4),
+        "metallic_mean": round(float(met_arr.mean()), 4),
+        "metallic_max": round(float(met_arr.max()), 4),
     }
 
 
@@ -2120,6 +2452,50 @@ def export_fbx_clean(armature_obj: bpy.types.Object, mesh_obj: bpy.types.Object,
     )
 
 
+def _should_flip_yaw_from_foot_soles(pts: list[Vector], g_min: Vector, g_max: Vector) -> bool:
+    """
+    Scale-invariant front (-Y) vs back (+Y) check using bare mannequin foot soles at ground contact.
+    Guards against false 180-deg flips on wide circular floor-length skirt hems by requiring narrow,
+    bilateral foot-like ground clusters with a clear gap between left and right feet.
+    """
+    gh2 = max(0.1, float(g_max.z - g_min.z))
+    cx2 = 0.5 * float(g_min.x + g_max.x)
+    bot_pts = [p for p in pts if p.z <= (g_min.z + 0.007 * gh2)]
+    if len(bot_pts) < 6:
+        return False
+
+    sole_pts = [p for p in bot_pts if abs(p.x - cx2) >= 0.03 * gh2]
+    center_pts = [p for p in bot_pts if abs(p.x - cx2) < 0.02 * gh2]
+    if not sole_pts:
+        return False
+
+    # Foot-cluster guard: reject wide circular skirt hems (continuous center & wide X footprint)
+    if (len(center_pts) / float(len(bot_pts))) > 0.18:
+        return False
+    total_x_span = max(p.x for p in sole_pts) - min(p.x for p in sole_pts)
+    if total_x_span > 0.28 * gh2:
+        return False
+    left_sole = [p for p in sole_pts if p.x > cx2]
+    right_sole = [p for p in sole_pts if p.x < cx2]
+    for side_cluster in (left_sole, right_sole):
+        if side_cluster:
+            c_span = max(p.x for p in side_cluster) - min(p.x for p in side_cluster)
+            if c_span > 0.11 * gh2:
+                return False
+
+    neck_ys = [
+        p.y
+        for p in pts
+        if (g_min.z + 0.86 * gh2) <= p.z <= (g_min.z + 0.90 * gh2) and abs(p.x - cx2) <= 0.05 * gh2
+    ]
+    if not neck_ys:
+        return False
+    ny_mid = 0.5 * (min(neck_ys) + max(neck_ys))
+    front_toe_ext = ny_mid - min(p.y for p in sole_pts)  # -Y toe reach relative to neck axis
+    back_heel_ext = max(p.y for p in sole_pts) - ny_mid  # +Y heel reach relative to neck axis
+    return back_heel_ext > (front_toe_ext + 0.009 * gh2)
+
+
 def main() -> None:
     args = parse_args()
     out_dir = Path(args.out_dir)
@@ -2127,10 +2503,13 @@ def main() -> None:
 
     clear_scene()
 
-    # 1. Import MetaHuman Reference Body + Armature
+    # 1. Import MetaHuman Reference Body + Armature (filter out eyes/teeth/lashes on multi-mesh FBX)
     bpy.ops.import_scene.fbx(filepath=args.ref_fbx)
     armature_obj = next((o for o in bpy.context.scene.objects if o.type == "ARMATURE"), None)
-    ref_body_orig = next((o for o in bpy.context.scene.objects if o.type == "MESH"), None)
+    ref_mesh_candidates = [o for o in bpy.context.scene.objects if o.type == "MESH"]
+    non_excluded = [o for o in ref_mesh_candidates if not gfo.EXCLUDE_BODY_PAT.search(o.name)]
+    ref_pool = non_excluded if non_excluded else ref_mesh_candidates
+    ref_body_orig = max(ref_pool, key=lambda o: (len(o.data.vertices), o.name)) if ref_pool else None
     if not armature_obj or not ref_body_orig:
         raise RuntimeError(f"Expected Armature + Mesh in {args.ref_fbx}")
 
@@ -2143,8 +2522,9 @@ def main() -> None:
     bpy.context.view_layer.objects.active = ref_body_obj
     bpy.ops.object.parent_clear(type="CLEAR_KEEP_TRANSFORM")
     apply_all_transforms(ref_body_obj)
-    ref_body_orig.hide_render = True
-    ref_body_orig.hide_viewport = True
+    for orig_m in ref_mesh_candidates:
+        orig_m.hide_render = True
+        orig_m.hide_viewport = True
 
     skin_mat = bpy.data.materials.new("RefSkin")
     skin_mat.node_tree.nodes["Principled BSDF"].inputs["Base Color"].default_value = (0.72, 0.58, 0.52, 1.0)
@@ -2185,26 +2565,12 @@ def main() -> None:
         if g_size.y > g_size.x * 1.25:
             hp_obj.rotation_euler.z = math.radians(-90.0)
             apply_all_transforms(hp_obj)
-        # Verify Front (-Y) strictly at bare foot-sole ground contact (bottom 0.6% height, below any trailing back skirt hem)
-        # relative to bare shin/ankle center at lateral foot X: toes extend ~3x further forward (-Y) than heels (+Y).
         g_min2, g_max2 = get_world_bbox(hp_obj)
-        gh2 = max(0.1, g_max2.z - g_min2.z)
-        sole_pts = [
-            v.co for v in hp_obj.data.vertices
-            if v.co.z <= (g_min2.z + 0.007 * gh2) and abs(v.co.x) >= 0.03 * gh2
-        ]
-        neck_ys = [
-            v.co.y for v in hp_obj.data.vertices
-            if (g_min2.z + 0.86 * gh2) <= v.co.z <= (g_min2.z + 0.90 * gh2) and abs(v.co.x) <= 0.05 * gh2
-        ]
-        if sole_pts and neck_ys:
-            ny_mid = 0.5 * (min(neck_ys) + max(neck_ys))
-            front_toe_ext = ny_mid - min(p.y for p in sole_pts)  # -Y toe reach relative to neck axis
-            back_heel_ext = max(p.y for p in sole_pts) - ny_mid  # +Y heel reach relative to neck axis
-            if back_heel_ext > front_toe_ext + 0.015:
-                hp_obj.rotation_euler.z = math.radians(180.0)
-                apply_all_transforms(hp_obj)
-                print("[PREP_ORIENT] Flipped 180° Z via sole-to-neck check so front faces -Y")
+        hp_pts_orient = [v.co for v in hp_obj.data.vertices]
+        if _should_flip_yaw_from_foot_soles(hp_pts_orient, g_min2, g_max2):
+            hp_obj.rotation_euler.z = math.radians(180.0)
+            apply_all_transforms(hp_obj)
+            print("[PREP_ORIENT] Flipped 180° Z via sole-to-neck check so front faces -Y")
 
     # Load optional MetaHuman landmarks JSON when provided and valid
     landmarks_data: dict | None = None
@@ -2326,9 +2692,18 @@ def main() -> None:
         armature_obj,
         **hp_conform_kwargs,
     )
+    # Rename pre-retopo OuterHP flags/warnings so blind_critic.py:collect_report_flags() never
+    # harvests stale pre-retopo failures after final retopo passes.
+    hp_zone_fit = hp_fit_stats.get("zone_fit")
+    if isinstance(hp_zone_fit, dict):
+        if "flags" in hp_zone_fit:
+            hp_zone_fit["pre_retopo_flags"] = hp_zone_fit.pop("flags")
+        if "warnings" in hp_zone_fit:
+            hp_zone_fit["pre_retopo_warnings"] = hp_zone_fit.pop("warnings")
     print(f"[PREP_HP_CLEARANCE] {json.dumps({k: v for k, v in hp_fit_stats.items() if k != 'zone_fit'})}")
 
     # 5. Build clean single-sided isotropic Render & Sim meshes
+    vslit_depth_m = max(0.0, float(args.vslit_depth_cm)) * 0.01
     render_obj = build_clean_open_garment_mesh(
         hp_obj,
         ref_body_obj,
@@ -2341,6 +2716,7 @@ def main() -> None:
         sleeve_clearance_mm=args.sleeve_clearance_mm,
         fit_style=args.garment_style,
         landmarks_json=landmarks_data,
+        vslit_depth_m=vslit_depth_m,
     )
     sim_obj = build_clean_open_garment_mesh(
         hp_obj,
@@ -2354,6 +2730,7 @@ def main() -> None:
         sleeve_clearance_mm=args.sleeve_clearance_mm,
         fit_style=args.garment_style,
         landmarks_json=landmarks_data,
+        vslit_depth_m=vslit_depth_m,
     )
 
     # 6. Unwrap 4-panel dressmaker tailoring UVs & bake 2K/4K PBR from pose-aligned OuterHP
@@ -2393,7 +2770,7 @@ def main() -> None:
     fit_strip = out_dir / "qa_body_fit_strip.png"
     render_6angle_body_fit_strip(render_obj, ref_body_obj, fit_strip)
 
-    # 7b. Two-sided Garment Fit Optics on the FINAL render mesh (zones, rims, cutaway + heatmap strip)
+    # 7b. Two-sided Garment Fit Optics on the FINAL render & sim meshes (zones, rims, cutaway + heatmap strip)
     final_fit = gfo.run_garment_fit_optics(
         [render_obj],
         [ref_body_obj],
@@ -2407,6 +2784,17 @@ def main() -> None:
     final_fit_strip = final_fit.pop("strip_path", "")
     print(f"[PREP_FINAL_FIT] status={final_fit.get('status')} collar_rim_p95={final_fit.get('collar_rim_p95_mm')} flags={final_fit.get('flags')}")
 
+    sim_fit = gfo.run_garment_fit_optics(
+        [sim_obj],
+        [ref_body_obj],
+        armature_obj=armature_obj,
+        landmarks_json=landmarks_data,
+        style=args.garment_style,
+        out_dir=None,
+        render_strip=False,
+    )
+    print(f"[PREP_SIM_FIT] status={sim_fit.get('status')} collar_rim_p95={sim_fit.get('collar_rim_p95_mm')} flags={sim_fit.get('flags')}")
+
     # 8. Transfer MetaHuman skeleton weights & export Render + Sim FBX
     w_render = transfer_metahuman_weights(render_obj, ref_body_obj, armature_obj)
     w_sim = transfer_metahuman_weights(sim_obj, ref_body_obj, armature_obj)
@@ -2417,7 +2805,16 @@ def main() -> None:
     export_fbx_clean(armature_obj, render_obj, render_fbx)
     export_fbx_clean(armature_obj, sim_obj, sim_fbx)
 
+    final_flags = list(final_fit.get("flags") or [])
+    final_warnings = list(final_fit.get("warnings") or [])
+    final_status = str(
+        final_fit.get("status") or ("FAIL" if final_flags else ("WARN" if final_warnings else "PASS"))
+    )
+
     report = {
+        "status": final_status,
+        "flags": final_flags,
+        "warnings": final_warnings,
         "slug": args.slug,
         "render_fbx": str(render_fbx),
         "sim_fbx": str(sim_fbx),
@@ -2433,6 +2830,7 @@ def main() -> None:
         "arm_dqs_stats": arm_stats,
         "hp_fit_stats": hp_fit_stats,
         "final_fit_optics": gfo.summarize_for_prep(final_fit),
+        "sim_fit_optics": gfo.summarize_for_prep(sim_fit),
         "garment_fit_strip": final_fit_strip,
         "collar_rim_p95_mm": final_fit.get("collar_rim_p95_mm"),
         "uv_stats": uv_stats,
@@ -2442,7 +2840,9 @@ def main() -> None:
     }
     report_path = out_dir / "garment_prep_report.json"
     report_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
-    print(f"[PREP_DONE] {report_path}")
+    print(f"[PREP_DONE] {report_path} (status={final_status})")
+    if args.strict and final_status == "FAIL":
+        sys.exit(1)
 
 
 if __name__ == "__main__":

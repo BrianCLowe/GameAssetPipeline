@@ -21,8 +21,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import mimetypes
 import os
-import shutil
+import re
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -33,8 +35,83 @@ from PIL import Image, ImageDraw
 from scipy import ndimage
 
 COMFY_URL_DEFAULT = "http://127.0.0.1:8188"
-COMFY_ROOT = Path(os.environ.get("COMFYUI_ROOT", r"C:\ComfyUI\ComfyUI"))
-COMFY_INPUT = COMFY_ROOT / "input"
+_SAFE_VIEW_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+def _atomic_write_bytes(dest: Path, data: bytes) -> None:
+    """Atomically write bytes to `dest` via a PID-unique `.part` file + `os.replace`."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    part_path = dest.with_name(f"{dest.name}.{os.getpid()}.part")
+    try:
+        part_path.write_bytes(data)
+        os.replace(part_path, dest)
+    except BaseException:
+        try:
+            part_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _atomic_save_png(img: Image.Image, dest: Path) -> None:
+    """Atomically save a PIL image as PNG via a PID-unique `.part` file + `os.replace`."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    part_path = dest.with_name(f"{dest.name}.{os.getpid()}.part")
+    try:
+        img.save(part_path, format="PNG")
+        os.replace(part_path, dest)
+    except BaseException:
+        try:
+            part_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _resample_row_bg(row_bg: np.ndarray, target_h: int) -> np.ndarray:
+    """Vertically resample a per-row RGB backdrop profile (H x 3) to (target_h x 3)."""
+    arr = np.asarray(row_bg, dtype=np.float32)
+    if arr.ndim != 2 or arr.shape[1] != 3:
+        raise ValueError(f"Expected row_bg shape (H, 3), got {arr.shape}")
+    if target_h <= 0:
+        raise ValueError(f"target_h must be > 0, got {target_h}")
+    src_h = arr.shape[0]
+    if src_h == 0:
+        return np.zeros((target_h, 3), dtype=np.float32)
+    if src_h == target_h:
+        return arr.copy()
+    if src_h == 1 or target_h == 1:
+        return np.repeat(arr[:1], target_h, axis=0)
+    src_y = np.arange(src_h, dtype=np.float32)
+    dst_y = np.clip(
+        (np.arange(target_h, dtype=np.float32) + 0.5) * (src_h / float(target_h)) - 0.5,
+        0.0,
+        float(src_h - 1),
+    )
+    out = np.empty((target_h, 3), dtype=np.float32)
+    for c in range(3):
+        out[:, c] = np.interp(dst_y, src_y, arr[:, c])
+    return out
+
+
+def validate_view_names(raw_views: str) -> list[str]:
+    """Parse and validate comma-separated `--views` names (non-empty, unique, path-safe)."""
+    parts = [v.strip() for v in raw_views.split(",")]
+    if not parts or any(not p for p in parts):
+        raise ValueError("--views must be a non-empty comma-separated list with no empty entries.")
+    seen_lower: set[str] = set()
+    validated: list[str] = []
+    for name in parts:
+        if name in (".", "..") or not _SAFE_VIEW_RE.fullmatch(name):
+            raise ValueError(
+                f"Invalid view name {name!r}: must match ^[A-Za-z0-9._-]+$ and not be '.' or '..'."
+            )
+        low = name.lower()
+        if low in seen_lower:
+            raise ValueError(f"Duplicate view name {name!r} in --views.")
+        seen_lower.add(low)
+        validated.append(name)
+    return validated
 
 
 def estimate_row_bg(arr: np.ndarray, margin_frac: float = 0.025) -> np.ndarray:
@@ -72,15 +149,47 @@ def tight_bbox(mask: np.ndarray, min_pixels: int = 8) -> tuple[int, int, int, in
     return (int(xs[0]), int(ys[0]), int(xs[-1]) + 1, int(ys[-1]) + 1)
 
 
-def find_figure_boxes(sheet_img: Image.Image, expected_views: int = 3) -> list[tuple[int, int, int, int]]:
+def _pick_valley_column(col_energy: np.ndarray, lo: int, hi: int, approx: int) -> int:
+    """Return the midpoint of the widest contiguous minimum run in `col_energy[lo:hi]`
+    (within 1e-6 of min_val), breaking ties by closest midpoint to `approx`."""
+    seg = np.asarray(col_energy[lo:hi], dtype=np.float64)
+    if seg.size == 0:
+        return lo
+    min_val = float(np.min(seg))
+    is_min = np.abs(seg - min_val) <= 1e-6
+    runs: list[tuple[int, int]] = []
+    in_run = False
+    r_start = 0
+    for idx, flag in enumerate(is_min):
+        if flag and not in_run:
+            r_start = idx
+            in_run = True
+        elif not flag and in_run:
+            runs.append((lo + r_start, lo + idx))
+            in_run = False
+    if in_run:
+        runs.append((lo + r_start, lo + len(is_min)))
+
+    best_s, best_e = max(
+        runs,
+        key=lambda r: (r[1] - r[0], -abs(0.5 * (r[0] + r[1] - 1) - approx)),
+    )
+    return (best_s + best_e - 1) // 2
+
+
+def find_figure_boxes(
+    sheet_img: Image.Image,
+    expected_views: int = 3,
+    row_bg: np.ndarray | None = None,
+) -> list[tuple[int, int, int, int]]:
     """
     Locate `expected_views` full-body figures left-to-right on a turnaround sheet.
     Returns tight (x0, y0, x1, y1) bounding boxes with zero bleed from neighboring poses.
     """
     arr = np.asarray(sheet_img.convert("RGB"))
     h, w, _ = arr.shape
-    row_bg = estimate_row_bg(arr)
-    mask = foreground_mask_rowbg(arr, row_bg, thresh=22.0)
+    sheet_bg = _resample_row_bg(row_bg, h) if row_bg is not None else estimate_row_bg(arr)
+    mask = foreground_mask_rowbg(arr, sheet_bg, thresh=22.0)
 
     # Ignore soft floor shadow right at the very bottom 1% when finding horizontal figure gaps
     col_energy = mask[: int(h * 0.99), :].sum(axis=0)
@@ -130,7 +239,7 @@ def find_figure_boxes(sheet_img: Image.Image, expected_views: int = 3) -> list[t
                 else:
                     valley = min(w, cuts[-1] + 1)
             else:
-                valley = lo + int(np.argmin(col_energy[lo:hi]))
+                valley = _pick_valley_column(col_energy, lo, hi, approx)
             cuts.append(valley)
         cuts.append(w)
         x_ranges = [(cuts[i], cuts[i + 1]) for i in range(expected_views)]
@@ -146,6 +255,51 @@ def find_figure_boxes(sheet_img: Image.Image, expected_views: int = 3) -> list[t
     return boxes
 
 
+def upload_image_to_comfy(
+    base_url: str,
+    src_path: Path,
+    upload_name: str,
+    client: httpx.Client | None = None,
+    timeout_s: float = 60.0,
+) -> str:
+    """Upload a local image to ComfyUI via multipart POST `/upload/image` (works for local and remote URLs)."""
+    base_url = base_url.rstrip("/")
+    raw_bytes = src_path.read_bytes()
+    mime = mimetypes.guess_type(upload_name)[0] or "image/png"
+    own_client = client is None
+    http = client if client is not None else httpx.Client()
+    last_exc: Exception | None = None
+    try:
+        for attempt in range(3):
+            try:
+                r = http.post(
+                    f"{base_url}/upload/image",
+                    files={"image": (upload_name, raw_bytes, mime)},
+                    data={"type": "input", "overwrite": "true"},
+                    timeout=timeout_s,
+                )
+                r.raise_for_status()
+                info = r.json()
+                name = info.get("name") or upload_name
+                subfolder = info.get("subfolder") or ""
+                return f"{subfolder}/{name}" if subfolder else name
+            except httpx.HTTPStatusError as exc:
+                status_code = exc.response.status_code if exc.response is not None else 0
+                if status_code < 500:
+                    raise RuntimeError(
+                        f"ComfyUI /upload/image HTTP {status_code}: {exc.response.text if exc.response is not None else exc}"
+                    ) from exc
+                last_exc = exc
+            except (httpx.RequestError, ValueError) as exc:
+                last_exc = exc
+            if attempt < 2:
+                time.sleep(0.5)
+        raise RuntimeError(f"ComfyUI /upload/image failed after 3 attempts: {last_exc}") from last_exc
+    finally:
+        if own_client:
+            http.close()
+
+
 def comfy_upscale_image(
     base_url: str,
     src_path: Path,
@@ -156,27 +310,25 @@ def comfy_upscale_image(
 ) -> Path:
     """Upscale a single image through ComfyUI UpscaleModelLoader + ImageUpscaleWithModel."""
     base_url = base_url.rstrip("/")
-    COMFY_INPUT.mkdir(parents=True, exist_ok=True)
     in_name = f"up_{os.getpid()}_{int(time.time() * 1000)}_{src_path.name}"
-    staged_path = COMFY_INPUT / in_name
-    shutil.copy2(src_path, staged_path)
-
-    graph: dict[str, Any] = {
-        "1": {"class_type": "UpscaleModelLoader", "inputs": {"model_name": model_name}},
-        "2": {"class_type": "LoadImage", "inputs": {"image": in_name}},
-        "3": {
-            "class_type": "ImageUpscaleWithModel",
-            "inputs": {"upscale_model": ["1", 0], "image": ["2", 0]},
-        },
-        "4": {
-            "class_type": "SaveImage",
-            "inputs": {"images": ["3", 0], "filename_prefix": f"upscaled_{src_path.stem}"},
-        },
-    }
 
     own_client = client is None
     http = client if client is not None else httpx.Client()
     try:
+        uploaded_name = upload_image_to_comfy(base_url, src_path, in_name, client=http)
+        graph: dict[str, Any] = {
+            "1": {"class_type": "UpscaleModelLoader", "inputs": {"model_name": model_name}},
+            "2": {"class_type": "LoadImage", "inputs": {"image": uploaded_name}},
+            "3": {
+                "class_type": "ImageUpscaleWithModel",
+                "inputs": {"upscale_model": ["1", 0], "image": ["2", 0]},
+            },
+            "4": {
+                "class_type": "SaveImage",
+                "inputs": {"images": ["3", 0], "filename_prefix": f"upscaled_{src_path.stem}"},
+            },
+        }
+
         r = http.post(f"{base_url}/prompt", json={"prompt": graph}, timeout=30.0)
         if r.status_code != 200:
             raise RuntimeError(f"ComfyUI upscale /prompt error {r.status_code}: {r.text}")
@@ -190,36 +342,66 @@ def comfy_upscale_image(
                 hr.raise_for_status()
                 hist = hr.json()
                 transient_errors = 0
-            except httpx.RequestError as exc:
+            except httpx.HTTPStatusError as exc:
+                status_code = exc.response.status_code if exc.response is not None else 0
+                if status_code < 500:
+                    raise RuntimeError(f"ComfyUI upscale /history/{pid} HTTP {status_code}: {exc}") from exc
+                transient_errors += 1
+                if time.time() - t0 > timeout_s or transient_errors >= 10:
+                    raise RuntimeError(f"ComfyUI upscale /history/{pid} polling failed: {exc}") from exc
+                time.sleep(0.5)
+                continue
+            except (httpx.RequestError, ValueError) as exc:
                 transient_errors += 1
                 if time.time() - t0 > timeout_s or transient_errors >= 10:
                     raise RuntimeError(f"ComfyUI upscale /history/{pid} polling failed: {exc}") from exc
                 time.sleep(0.5)
                 continue
 
-            if pid in hist:
-                entry = hist[pid]
-                status = entry.get("status", {})
+            if isinstance(hist, dict) and pid in hist:
+                entry = hist[pid] or {}
+                status = entry.get("status") or {}
                 status_str = status.get("status_str")
                 if status_str == "error":
                     raise RuntimeError(f"ComfyUI upscale error: {json.dumps(status, indent=2)}")
-                outputs = entry.get("outputs", {})
-                for node_out in outputs.values():
+                outputs = entry.get("outputs") or {}
+                ordered_outputs: list[dict[str, Any]] = []
+                if isinstance(outputs.get("4"), dict):
+                    ordered_outputs.append(outputs["4"])
+                for nid, node_out in outputs.items():
+                    if nid != "4" and isinstance(node_out, dict):
+                        ordered_outputs.append(node_out)
+                for node_out in ordered_outputs:
                     imgs = node_out.get("images") or []
                     if imgs:
                         info = imgs[0]
-                        vr = http.get(
-                            f"{base_url}/view",
-                            params={
-                                "filename": info["filename"],
-                                "subfolder": info.get("subfolder", ""),
-                                "type": info.get("type", "output"),
-                            },
-                            timeout=30.0,
-                        )
-                        vr.raise_for_status()
-                        out_path.parent.mkdir(parents=True, exist_ok=True)
-                        out_path.write_bytes(vr.content)
+                        view_params = {
+                            "filename": info["filename"],
+                            "subfolder": info.get("subfolder", ""),
+                            "type": info.get("type", "output"),
+                        }
+                        img_bytes: bytes | None = None
+                        last_dl_exc: Exception | None = None
+                        for attempt in range(3):
+                            try:
+                                vr = http.get(f"{base_url}/view", params=view_params, timeout=30.0)
+                                vr.raise_for_status()
+                                img_bytes = vr.content
+                                break
+                            except httpx.HTTPStatusError as exc:
+                                status_code = exc.response.status_code if exc.response is not None else 0
+                                if status_code < 500:
+                                    raise
+                                last_dl_exc = exc
+                            except httpx.RequestError as exc:
+                                last_dl_exc = exc
+                            if attempt < 2:
+                                time.sleep(0.5)
+                        if img_bytes is None:
+                            raise RuntimeError(
+                                f"ComfyUI upscale /view download failed after 3 attempts: {last_dl_exc}"
+                            ) from last_dl_exc
+                        _atomic_write_bytes(out_path, img_bytes)
                         return out_path
                 raise RuntimeError(
                     f"ComfyUI upscale prompt_id={pid} finished (status={status_str!r}) "
@@ -229,10 +411,6 @@ def comfy_upscale_image(
                 raise TimeoutError(f"Timed out waiting for upscale prompt {pid}")
             time.sleep(0.35)
     finally:
-        try:
-            staged_path.unlink(missing_ok=True)
-        except OSError:
-            pass
         if own_client:
             http.close()
 
@@ -243,18 +421,24 @@ def normalize_to_front_baseline(
     front_y0: int,
     front_y1: int,
     front_row_bg: np.ndarray,
+    crop_row_bg: np.ndarray | None = None,
 ) -> Image.Image:
     """
     Re-frame an upscaled figure crop onto a seamless `target_size` studio cyclorama canvas
     matching Stage 1 Front's vertical lighting gradient, head-top (`front_y0`), and foot-sole (`front_y1`).
     Never shrinks figure height relative to Front — caller widens canvas_w if an A-pose is wider than 1024.
+    When `crop_row_bg` (sliced from the full turnaround sheet's clean outer margins) is provided,
+    it is resampled vertically to `h` and `new_h` instead of re-estimating from tight figure crop edges.
     """
     arr = np.asarray(upscaled_crop.convert("RGB"))
-    crop_row_bg = estimate_row_bg(arr, margin_frac=0.04)
-    mask = foreground_mask_rowbg(arr, crop_row_bg, thresh=22.0)
+    h, w, _ = arr.shape
+    if crop_row_bg is not None:
+        src_row_bg = _resample_row_bg(crop_row_bg, h)
+    else:
+        src_row_bg = estimate_row_bg(arr, margin_frac=0.04)
+    mask = foreground_mask_rowbg(arr, src_row_bg, thresh=22.0)
     bx0, by0, bx1, by1 = tight_bbox(mask, min_pixels=12)
 
-    h, w, _ = arr.shape
     fig_h = max(1, by1 - by0)
 
     target_w, target_h = target_size
@@ -275,7 +459,8 @@ def normalize_to_front_baseline(
     paste_y = front_y1 - s_by1
 
     # Build destination canvas with exact vertical cyclorama gradient from Stage 1 Front
-    canvas_arr = np.repeat(front_row_bg[:, None, :], target_w, axis=1).copy()
+    dst_front_row_bg = _resample_row_bg(front_row_bg, target_h)
+    canvas_arr = np.repeat(dst_front_row_bg[:, None, :], target_w, axis=1).copy()
 
     dx0 = max(0, paste_x)
     dy0 = max(0, paste_y)
@@ -290,7 +475,10 @@ def normalize_to_front_baseline(
         src_patch = r_arr[sy0:sy1, sx0:sx1, :]
         dst_bg_patch = canvas_arr[dy0:dy1, dx0:dx1, :]
 
-        r_row_bg = estimate_row_bg(r_arr.astype(np.uint8), margin_frac=0.04)
+        if crop_row_bg is not None:
+            r_row_bg = _resample_row_bg(crop_row_bg, new_h)
+        else:
+            r_row_bg = _resample_row_bg(src_row_bg, new_h)
         src_bg_patch = r_row_bg[sy0:sy1, None, :]
 
         dist = np.linalg.norm(src_patch - src_bg_patch, axis=2)
@@ -335,7 +523,8 @@ def pad_front_canvas_width(front_img: Image.Image, target_w: int, front_row_bg: 
     w, h = front_img.size
     if target_w <= w:
         return front_img
-    canvas_arr = np.repeat(front_row_bg[:, None, :], target_w, axis=1)
+    aligned_row_bg = _resample_row_bg(front_row_bg, h)
+    canvas_arr = np.repeat(aligned_row_bg[:, None, :], target_w, axis=1)
     canvas = Image.fromarray(np.clip(canvas_arr, 0, 255).astype(np.uint8))
     canvas.paste(front_img, ((target_w - w) // 2, 0))
     return canvas
@@ -362,8 +551,7 @@ def build_qa_strip(
         y = header_h + int(round(front_y0 + fig_h * frac))
         draw.line([(0, y), (strip.width, y)], fill=(0, 225, 255), width=2)
 
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    strip.save(out_path)
+    _atomic_save_png(strip, out_path)
 
 
 def main() -> None:
@@ -381,13 +569,19 @@ def main() -> None:
     ap.add_argument("--reuse-upscaled", action="store_true", help="Reuse cached _tmp_slices/up4x_*.png if present")
     args = ap.parse_args()
 
+    try:
+        view_names = validate_view_names(args.views)
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        sys.exit(2)
+
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     tmp_dir = out_dir / "_tmp_slices"
     tmp_dir.mkdir(parents=True, exist_ok=True)
 
-    view_names = [v.strip() for v in args.views.split(",") if v.strip()]
-    front_img = Image.open(args.front).convert("RGB")
+    with Image.open(args.front) as im_front:
+        front_img = im_front.convert("RGB")
     base_w, target_h = front_img.size
     front_arr = np.asarray(front_img)
     front_row_bg = estimate_row_bg(front_arr)
@@ -396,8 +590,11 @@ def main() -> None:
     front_fig_h = max(1, front_y1 - front_y0)
     print(f"Stage 1 Front master: {base_w}x{target_h}, figure_y=[{front_y0}, {front_y1}] (h={front_fig_h})")
 
-    sheet_img = Image.open(args.sheet).convert("RGB")
-    boxes = find_figure_boxes(sheet_img, expected_views=len(view_names))
+    with Image.open(args.sheet) as im_sheet:
+        sheet_img = im_sheet.convert("RGB")
+    sheet_arr = np.asarray(sheet_img)
+    sheet_row_bg = estimate_row_bg(sheet_arr)
+    boxes = find_figure_boxes(sheet_img, expected_views=len(view_names), row_bg=sheet_row_bg)
     print(f"Detected {len(boxes)} clean figure boxes on {sheet_img.size} sheet:")
     # Ensure canvas_w fits every A-pose view at 100% identical head-to-boot height without clamping scale
     needed_w = base_w
@@ -416,7 +613,7 @@ def main() -> None:
     front_padded = pad_front_canvas_width(front_img, target_w, front_row_bg)
     final_views: list[tuple[str, Image.Image]] = []
     front_out = out_dir / "01_front.png"
-    front_padded.save(front_out)
+    _atomic_save_png(front_padded, front_out)
     final_views.append((f"1. FRONT (Stage 1 Master {target_w}x{target_h})", front_padded))
 
     # Compute safe midpoint boundaries between neighboring boxes so padding NEVER overlaps adjacent poses
@@ -438,27 +635,31 @@ def main() -> None:
 
             raw_slice = sheet_img.crop((cx0, cy0, cx1, cy1))
             raw_path = tmp_dir / f"raw_{name}.png"
-            raw_slice.save(raw_path)
+            _atomic_save_png(raw_slice, raw_path)
 
             up_path = tmp_dir / f"up4x_{name}.png"
             if args.reuse_upscaled and up_path.exists():
-                up_img = Image.open(up_path).convert("RGB")
+                with Image.open(up_path) as im_up:
+                    up_img = im_up.convert("RGB")
                 print(f"  Reusing cached upscaled {name}: {up_img.size}")
             else:
                 t0 = time.time()
                 comfy_upscale_image(base_url, raw_path, up_path, model_name=args.upscale_model, client=http_client)
-                up_img = Image.open(up_path).convert("RGB")
+                with Image.open(up_path) as im_up:
+                    up_img = im_up.convert("RGB")
                 print(f"  Upscaled {name}: {raw_slice.size} -> {up_img.size} via {args.upscale_model} in {time.time()-t0:.2f}s")
 
+            crop_sheet_bg = sheet_row_bg[cy0:cy1]
             norm_img = normalize_to_front_baseline(
                 up_img,
                 target_size=(target_w, target_h),
                 front_y0=front_y0,
                 front_y1=front_y1,
                 front_row_bg=front_row_bg,
+                crop_row_bg=crop_sheet_bg,
             )
             out_file = out_dir / f"{idx_counter:02d}_{name}.png"
-            norm_img.save(out_file)
+            _atomic_save_png(norm_img, out_file)
             final_views.append((f"{idx_counter}. {name.upper()} (Sliced + 4x-UltraSharp -> {target_w}x{target_h})", norm_img))
             idx_counter += 1
 

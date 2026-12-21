@@ -41,6 +41,7 @@ Usage Examples:
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -63,15 +64,42 @@ LENS_ALIASES = {
 VENV_LENSES = {"character"}
 
 
-def _learned_optics_python() -> str | None:
-    """Interpreter for the Tier-2 sidecar: $LEARNED_OPTICS_PYTHON, else <repo>/.venv-optics/Scripts/python.exe."""
-    override = os.environ.get("LEARNED_OPTICS_PYTHON")
+def _default_venv_python_path() -> Path:
+    repo = Path(__file__).resolve().parent.parent
+    if sys.platform == "win32":
+        return repo / ".venv-optics" / "Scripts" / "python.exe"
+    return repo / ".venv-optics" / "bin" / "python"
+
+
+def _has_server_arg(argv: list[str]) -> bool:
+    for i, tok in enumerate(argv):
+        if tok == "--server" and i + 1 < len(argv) and argv[i + 1].strip():
+            return True
+        if tok.startswith("--server=") and tok.split("=", 1)[1].strip():
+            return True
+    return False
+
+
+def _learned_optics_python(cli_args: list[str] | None = None) -> str | None:
+    """
+    Interpreter for the Tier-2 sidecar:
+      1. $LEARNED_OPTICS_PYTHON (file path or PATH command via shutil.which)
+      2. <repo>/.venv-optics/{Scripts/python.exe, bin/python}
+      3. sys.executable when a remote/warm server is configured ($LEARNED_OPTICS_SERVER or --server)
+    """
+    override = os.environ.get("LEARNED_OPTICS_PYTHON", "").strip()
     if override:
-        return override if Path(override).is_file() else None
+        if Path(override).is_file():
+            return override
+        resolved = shutil.which(override)
+        return resolved if resolved else None
     repo = Path(__file__).resolve().parent.parent
     for cand in (repo / ".venv-optics" / "Scripts" / "python.exe", repo / ".venv-optics" / "bin" / "python"):
         if cand.is_file():
             return str(cand)
+    args_to_check = cli_args if cli_args is not None else sys.argv[2:]
+    if os.environ.get("LEARNED_OPTICS_SERVER", "").strip() or _has_server_arg(args_to_check):
+        return sys.executable
     return None
 
 
@@ -90,12 +118,14 @@ def main() -> int:
     script_path = Path(__file__).resolve().parent / target_script
     interpreter = sys.executable
     if lens in VENV_LENSES:
-        interpreter = _learned_optics_python()
+        interpreter = _learned_optics_python(sys.argv[2:])
         if interpreter is None:
+            looked_for = os.environ.get("LEARNED_OPTICS_PYTHON") or _default_venv_python_path()
             sys.stderr.write(
                 "ERROR: the `character` lens needs the Tier-2 Learned Optics venv, which was not found.\n"
-                f"  looked for: {os.environ.get('LEARNED_OPTICS_PYTHON') or Path(__file__).resolve().parent.parent / '.venv-optics' / 'Scripts' / 'python.exe'}\n"
-                "  fix: run `pwsh scripts/setup_learned_optics.ps1` (or set LEARNED_OPTICS_PYTHON to a python with its deps).\n")
+                f"  looked for: {looked_for}\n"
+                "  fix: run `pwsh scripts/setup_learned_optics.ps1` (or set LEARNED_OPTICS_PYTHON to a python with its deps, or set LEARNED_OPTICS_SERVER / --server).\n"
+            )
             return 2
     cmd = [interpreter, str(script_path), *prefix_args, *sys.argv[2:]]
     return subprocess.run(cmd).returncode

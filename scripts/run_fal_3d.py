@@ -24,7 +24,9 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import json
+import math
 import os
+import re
 import sys
 import time
 import urllib.parse
@@ -33,7 +35,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
-from dotenv import load_dotenv
+from dotenv import dotenv_values
 
 PIPELINE_ROOT = Path(__file__).resolve().parents[1]
 ENV_CANDIDATES = [
@@ -43,6 +45,31 @@ ENV_CANDIDATES = [
     PIPELINE_ROOT / ".env",
 ]
 DEFAULT_OUT_ROOT = Path.cwd() / "output" / "fal_3d"
+_SAFE_SLUG_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+def load_fal_env(env_candidates: list[Path] | None = None) -> bool:
+    """Load non-empty env values from candidate .env files without allowing empty keys to shadow real values.
+    Returns True when either non-empty FAL_KEY or both FAL_KEY_ID and FAL_KEY_SECRET are configured."""
+    candidates = ENV_CANDIDATES if env_candidates is None else env_candidates
+    for env_file in candidates:
+        if env_file.is_file():
+            for k, v in dotenv_values(env_file).items():
+                if not k or v is None:
+                    continue
+                val = v.strip()
+                if not val:
+                    continue
+                if not os.environ.get(k, "").strip():
+                    os.environ[k] = val
+
+    for key_name in ("FAL_KEY", "FAL_KEY_ID", "FAL_KEY_SECRET"):
+        if key_name in os.environ and not os.environ[key_name].strip():
+            os.environ.pop(key_name, None)
+
+    has_fal_key = bool(os.environ.get("FAL_KEY", "").strip())
+    has_key_pair = bool(os.environ.get("FAL_KEY_ID", "").strip()) and bool(os.environ.get("FAL_KEY_SECRET", "").strip())
+    return has_fal_key or has_key_pair
 
 
 @dataclass(frozen=True)
@@ -221,9 +248,16 @@ def extract_glb_and_preview(model_key: str, result: dict[str, Any]) -> tuple[str
 
     elif model_key in ("hunyuan", "hunyuan36", "hunyuan36_mv"):
         glb_obj = result.get("model_glb") or {}
-        glb_url = glb_obj.get("url")
+        glb_url = glb_obj.get("url") if isinstance(glb_obj, dict) else (glb_obj if isinstance(glb_obj, str) else None)
+        if not glb_url:
+            urls = result.get("model_urls") or {}
+            fallback_obj = urls.get("glb") or urls.get("pbr_model") or urls.get("model")
+            if isinstance(fallback_obj, dict):
+                glb_url = fallback_obj.get("url")
+            elif isinstance(fallback_obj, str):
+                glb_url = fallback_obj
         thumb = result.get("thumbnail") or {}
-        preview_url = thumb.get("url")
+        preview_url = thumb.get("url") if isinstance(thumb, dict) else (thumb if isinstance(thumb, str) else None)
 
     elif model_key == "rodin":
         mesh = result.get("model_mesh") or {}
@@ -238,9 +272,16 @@ def extract_glb_and_preview(model_key: str, result: dict[str, Any]) -> tuple[str
 
     elif model_key == "meshy":
         glb_obj = result.get("model_glb") or {}
-        glb_url = glb_obj.get("url")
+        glb_url = glb_obj.get("url") if isinstance(glb_obj, dict) else (glb_obj if isinstance(glb_obj, str) else None)
+        if not glb_url:
+            urls = result.get("model_urls") or {}
+            fallback_obj = urls.get("glb") or urls.get("pbr_model") or urls.get("model")
+            if isinstance(fallback_obj, dict):
+                glb_url = fallback_obj.get("url")
+            elif isinstance(fallback_obj, str):
+                glb_url = fallback_obj
         thumb = result.get("thumbnail") or {}
-        preview_url = thumb.get("url")
+        preview_url = thumb.get("url") if isinstance(thumb, dict) else (thumb if isinstance(thumb, str) else None)
 
     return glb_url, preview_url
 
@@ -254,9 +295,14 @@ def download_file(url: str, dest: Path) -> int:
     if not is_allowed_download_url(url):
         raise ValueError(f"Refusing non-HTTPS download URL: {url}")
     dest.parent.mkdir(parents=True, exist_ok=True)
-    part_path = dest.with_name(f"{dest.name}.part")
+    part_path = dest.with_name(f"{dest.name}.{os.getpid()}.part")
     try:
         with httpx.stream("GET", url, timeout=180.0, follow_redirects=True) as resp:
+            for hop in resp.history:
+                if not is_allowed_download_url(str(hop.url)):
+                    raise ValueError(f"Refusing non-HTTPS redirect hop URL: {hop.url}")
+            if not is_allowed_download_url(str(resp.url)):
+                raise ValueError(f"Refusing non-HTTPS redirect target URL: {resp.url}")
             resp.raise_for_status()
             total = 0
             with part_path.open("wb") as fh:
@@ -273,6 +319,15 @@ def download_file(url: str, dest: Path) -> int:
         raise
 
 
+def _preview_extension_from_url(url: str) -> str:
+    ext = Path(urllib.parse.urlparse(url).path).suffix.lower()
+    if ext == ".jpeg":
+        return ".jpg"
+    if ext in (".png", ".jpg", ".webp"):
+        return ext
+    return ".png"
+
+
 def run_single_model(
     spec: ModelSpec,
     image_url: str,
@@ -283,91 +338,106 @@ def run_single_model(
 ) -> dict[str, Any]:
     import fal_client
 
+    if not math.isfinite(timeout_s) or timeout_s <= 0.0:
+        raise ValueError(f"timeout_s must be finite and > 0, got {timeout_s}")
+
     model_dir = out_dir / spec.key
     model_dir.mkdir(parents=True, exist_ok=True)
     args = build_arguments(spec.key, image_url, symmetry=symmetry, image_urls=image_urls)
     t0 = time.monotonic()
 
-    print(f"[{spec.key}] Submitting to {spec.endpoint_id} ...")
+    # Dedicated SyncClient per worker avoids unsynchronized lazy initialization of fal_client.sync_client._client
+    client = fal_client.SyncClient()
     try:
-        # Submit once via queue API and immediately record request_id so we never double-submit.
-        handler = fal_client.submit(spec.endpoint_id, arguments=args)
-    except Exception as exc:
-        err_text = str(exc)
-        status = getattr(getattr(exc, "response", None), "status_code", None)
-        if status == 403 or "403" in err_text or "Exhausted balance" in err_text or "User is locked" in err_text:
-            print(
-                f"[{spec.key}] HTTP 403 (not retrying): {err_text}\n"
-                f"  -> Check billing/credits at https://fal.ai/dashboard/usage-billing/credits",
-                file=sys.stderr,
-            )
-        else:
-            print(f"[{spec.key}] Submit failed: {err_text}", file=sys.stderr)
-        return {
-            "model": spec.key,
-            "endpoint_id": spec.endpoint_id,
-            "status": "submit_error",
-            "error": err_text,
-        }
-
-    request_id = handler.request_id
-    submit_meta = {
-        "model": spec.key,
-        "endpoint_id": spec.endpoint_id,
-        "request_id": request_id,
-        "submitted_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "arguments": args,
-    }
-    (model_dir / "request.json").write_text(json.dumps(submit_meta, indent=2), encoding="utf-8")
-    print(f"[{spec.key}] Queued request_id={request_id}")
-
-    try:
-        completed = False
-        for event in handler.iter_events(with_logs=False):
-            if isinstance(event, fal_client.Completed):
-                completed = True
-                break
-            if timeout_s > 0.0 and (time.monotonic() - t0) >= timeout_s:
-                elapsed_to = round(time.monotonic() - t0, 1)
+        print(f"[{spec.key}] Submitting to {spec.endpoint_id} ...")
+        try:
+            # Submit once via queue API and immediately record request_id so we never double-submit.
+            handler = client.submit(spec.endpoint_id, arguments=args)
+        except Exception as exc:
+            err_text = str(exc)
+            status = getattr(getattr(exc, "response", None), "status_code", None)
+            if status == 403 or "403" in err_text or "Exhausted balance" in err_text or "User is locked" in err_text:
                 print(
-                    f"[{spec.key}] Timed out after {elapsed_to}s (limit {timeout_s:.0f}s, request_id={request_id})",
+                    f"[{spec.key}] HTTP 403 (not retrying): {err_text}\n"
+                    f"  -> Check billing/credits at https://fal.ai/dashboard/usage-billing/credits",
                     file=sys.stderr,
                 )
-                return {
-                    "model": spec.key,
-                    "label": spec.label,
-                    "endpoint_id": spec.endpoint_id,
-                    "request_id": request_id,
-                    "status": "timeout",
-                    "elapsed_s": elapsed_to,
-                    "error": f"Timed out after {elapsed_to}s (limit {timeout_s:.0f}s)",
-                }
-        if not completed and timeout_s > 0.0 and (time.monotonic() - t0) >= timeout_s:
-            elapsed_to = round(time.monotonic() - t0, 1)
-            print(
-                f"[{spec.key}] Timed out after {elapsed_to}s (limit {timeout_s:.0f}s, request_id={request_id})",
-                file=sys.stderr,
-            )
+            else:
+                print(f"[{spec.key}] Submit failed: {err_text}", file=sys.stderr)
             return {
                 "model": spec.key,
-                "label": spec.label,
                 "endpoint_id": spec.endpoint_id,
-                "request_id": request_id,
-                "status": "timeout",
-                "elapsed_s": elapsed_to,
-                "error": f"Timed out after {elapsed_to}s (limit {timeout_s:.0f}s)",
+                "status": "submit_error",
+                "error": err_text,
             }
-        result = handler.get()
-    except Exception as exc:
-        err_text = str(exc)
-        print(f"[{spec.key}] Queue result error (request_id={request_id}): {err_text}", file=sys.stderr)
-        return {
+
+        request_id = handler.request_id
+        submit_meta = {
             "model": spec.key,
             "endpoint_id": spec.endpoint_id,
             "request_id": request_id,
-            "status": "result_error",
-            "error": err_text,
+            "submitted_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "arguments": args,
         }
+        (model_dir / "request.json").write_text(json.dumps(submit_meta, indent=2), encoding="utf-8")
+        print(f"[{spec.key}] Queued request_id={request_id}")
+
+        try:
+            completed = False
+            for event in handler.iter_events(with_logs=False, interval=2.0):
+                if isinstance(event, fal_client.Completed):
+                    completed = True
+                    break
+                if (time.monotonic() - t0) >= timeout_s:
+                    elapsed_to = round(time.monotonic() - t0, 1)
+                    print(
+                        f"[{spec.key}] Timed out after {elapsed_to}s (limit {timeout_s:.0f}s, request_id={request_id})",
+                        file=sys.stderr,
+                    )
+                    return {
+                        "model": spec.key,
+                        "label": spec.label,
+                        "endpoint_id": spec.endpoint_id,
+                        "request_id": request_id,
+                        "status": "timeout",
+                        "elapsed_s": elapsed_to,
+                        "error": f"Timed out after {elapsed_to}s (limit {timeout_s:.0f}s)",
+                    }
+            if not completed:
+                elapsed_to = round(time.monotonic() - t0, 1)
+                if elapsed_to >= timeout_s:
+                    print(
+                        f"[{spec.key}] Timed out after {elapsed_to}s (limit {timeout_s:.0f}s, request_id={request_id})",
+                        file=sys.stderr,
+                    )
+                    return {
+                        "model": spec.key,
+                        "label": spec.label,
+                        "endpoint_id": spec.endpoint_id,
+                        "request_id": request_id,
+                        "status": "timeout",
+                        "elapsed_s": elapsed_to,
+                        "error": f"Timed out after {elapsed_to}s (limit {timeout_s:.0f}s)",
+                    }
+                raise RuntimeError(f"Queue event stream ended before Completed status (request_id={request_id})")
+            result = handler.get()
+        except Exception as exc:
+            err_text = str(exc)
+            print(f"[{spec.key}] Queue result error (request_id={request_id}): {err_text}", file=sys.stderr)
+            return {
+                "model": spec.key,
+                "endpoint_id": spec.endpoint_id,
+                "request_id": request_id,
+                "status": "result_error",
+                "error": err_text,
+            }
+    finally:
+        http_client = client.__dict__.get("_client")
+        if http_client is not None:
+            try:
+                http_client.close()
+            except Exception:
+                pass
 
     elapsed = round(time.monotonic() - t0, 1)
     (model_dir / "result.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
@@ -376,7 +446,7 @@ def run_single_model(
     glb_path: Path | None = None
     glb_bytes = 0
     if glb_url:
-        ext = ".fbx" if ".fbx" in urllib.parse.urlparse(glb_url).path.lower() else ".glb"
+        ext = ".fbx" if urllib.parse.urlparse(glb_url).path.lower().endswith(".fbx") else ".glb"
         glb_path = model_dir / f"{out_dir.name}_{spec.key}{ext}"
         try:
             glb_bytes = download_file(glb_url, glb_path)
@@ -399,7 +469,8 @@ def run_single_model(
 
     preview_path: Path | None = None
     if preview_url:
-        preview_path = model_dir / "preview.png"
+        preview_ext = _preview_extension_from_url(preview_url)
+        preview_path = model_dir / f"preview{preview_ext}"
         try:
             download_file(preview_url, preview_path)
         except Exception as exc:
@@ -421,11 +492,12 @@ def run_single_model(
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run fal.ai Image-to-3D / Multiview-to-3D generations.")
-    parser.add_argument("--image", help="Path to single local reference image (JPG/PNG/WEBP).")
-    parser.add_argument(
+    img_grp = parser.add_mutually_exclusive_group(required=True)
+    img_grp.add_argument("--image", help="Path to single local reference image (JPG/PNG/WEBP).")
+    img_grp.add_argument(
         "--images",
         nargs="+",
-        help="2 to 4 local turnaround reference images in strict order: front left [back [right]] (for tripo_mv).",
+        help="2 to 4 local turnaround reference images in strict order: front left [back [right]] (for tripo_mv / hunyuan36_mv).",
     )
     parser.add_argument("--slug", required=True, help="Output folder/file slug (e.g., gilded_knight).")
     parser.add_argument(
@@ -444,23 +516,20 @@ def main() -> int:
     parser.add_argument("--dry-run", action="store_true", help="Validate setup and print estimated cost without calling fal.")
     args = parser.parse_args()
 
-    if args.timeout <= 0.0:
-        print(f"ERROR: --timeout must be > 0, got {args.timeout}", file=sys.stderr)
+    if not math.isfinite(args.timeout) or args.timeout <= 0.0:
+        print(f"ERROR: --timeout must be finite and > 0, got {args.timeout}", file=sys.stderr)
         return 2
 
-    for env_file in ENV_CANDIDATES:
-        if env_file.is_file():
-            load_dotenv(env_file, override=False)
-    has_key = bool(os.getenv("FAL_KEY"))
-
-    raw_images: list[str] = []
-    if args.images:
-        raw_images = list(args.images)
-    elif args.image:
-        raw_images = [args.image]
-    else:
-        print("ERROR: Provide --image <path> or --images <front> <left> [back [right]].", file=sys.stderr)
+    if args.slug in (".", "..") or not _SAFE_SLUG_RE.fullmatch(args.slug):
+        print(
+            f"ERROR: Invalid --slug {args.slug!r}. Must match ^[A-Za-z0-9._-]+$ and not be '.' or '..'.",
+            file=sys.stderr,
+        )
         return 2
+
+    has_key = load_fal_env()
+
+    raw_images: list[str] = list(args.images) if args.images else [args.image]
 
     image_paths: list[Path] = []
     for p_str in raw_images:
@@ -519,18 +588,30 @@ def main() -> int:
         return 0
 
     if not has_key:
-        print("ERROR: FAL_KEY is Absent. Configure it in .env before running live generations.", file=sys.stderr)
+        print(
+            "ERROR: Fal credentials are Absent. Configure FAL_KEY (or FAL_KEY_ID and FAL_KEY_SECRET) in .env before running live generations.",
+            file=sys.stderr,
+        )
         return 2
 
     import fal_client
 
     out_dir.mkdir(parents=True, exist_ok=True)
     uploaded_urls: list[str] = []
-    for p in image_paths:
-        print(f"Uploading reference image ({p.name}) to fal temporary storage ...")
-        url = fal_client.upload_file(str(p))
-        print(f"Uploaded -> {url}")
-        uploaded_urls.append(url)
+    upload_client = fal_client.SyncClient()
+    try:
+        for p in image_paths:
+            print(f"Uploading reference image ({p.name}) to fal temporary storage ...")
+            url = upload_client.upload_file(str(p))
+            print(f"Uploaded -> {url}")
+            uploaded_urls.append(url)
+    finally:
+        http_client = upload_client.__dict__.get("_client")
+        if http_client is not None:
+            try:
+                http_client.close()
+            except Exception:
+                pass
     uploaded_url = uploaded_urls[0]
 
     results: list[dict[str, Any]] = []

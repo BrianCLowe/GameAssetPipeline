@@ -19,6 +19,7 @@ import argparse
 import json
 import math
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -30,16 +31,56 @@ SCRIPTS = REPO / "scripts"
 CAL = REPO / "output" / "optics_calibration"
 RUNS = CAL / "runs"
 
+VALID_EXPECTED_VERDICTS = ("PASS", "WARN", "FAIL")
+
+TIER2_DEFECT_TOKENS = frozenset({
+    "FACE_DETECTION_COLLAPSE",
+    "FACE_LANDMARK_ASYMMETRY",
+    "FACE_IDENTITY_DRIFT",
+    "FACE_DINO_STRUCTURE_MISMATCH",
+    "FACE_NORMAL_RELIEF_CAMOUFLAGE",
+    "FACE_MULTIVIEW_NORMAL_COLLAPSE",
+    "HAND_ANATOMY_COLLAPSE",
+    "BODY_POSE_ANATOMY_COLLAPSE",
+})
+
 
 def _resolve_venv_py() -> Path | None:
     override = os.environ.get("LEARNED_OPTICS_PYTHON")
     if override:
         p = Path(override)
-        return p if p.is_file() else None
+        if p.is_file():
+            return p
+        resolved = shutil.which(override)
+        return Path(resolved) if resolved else None
     for cand in (REPO / ".venv-optics" / "Scripts" / "python.exe", REPO / ".venv-optics" / "bin" / "python"):
         if cand.is_file():
             return cand
     return None
+
+
+def _normalize_defect_token(defect: str) -> str:
+    """Strip parenthetical qualifiers like '(post-sim, Gate 2 only)' and return leading token."""
+    cleaned = re.sub(r"\([^)]*\)", "", defect).strip()
+    return cleaned.split()[0] if cleaned else ""
+
+
+def _expected_defect_tokens(entry: dict) -> list[str]:
+    out: list[str] = []
+    for raw in entry.get("known_defects", []):
+        if not isinstance(raw, str):
+            continue
+        tok = _normalize_defect_token(raw)
+        if tok:
+            out.append(tok)
+    return out
+
+
+def _is_tier2_only_character(entry: dict) -> bool:
+    if entry.get("category") != "character":
+        return False
+    tokens = _expected_defect_tokens(entry)
+    return bool(tokens) and all(t in TIER2_DEFECT_TOKENS for t in tokens)
 
 
 VENV_PY = _resolve_venv_py()
@@ -49,8 +90,8 @@ METRICS = {
     "garment": {
         "collar_rim_p95_mm": ("mesh", ["garment_fit", "collar_rim_p95_mm"], "high_bad", ["COLLAR_FLOATING"]),
         "shoulders_p90_mm": ("mesh", ["garment_fit", "shoulders_p90_mm"], "high_bad", ["SHOULDER_FLOATING"]),
-        "upper_chest_p90_mm": ("mesh", ["garment_fit", "upper_chest_p90_mm"], "high_bad", ["FLOATING"]),
-        "upper_back_p90_mm": ("mesh", ["garment_fit", "upper_back_p90_mm"], "high_bad", ["FLOATING"]),
+        "upper_chest_p90_mm": ("mesh", ["garment_fit", "upper_chest_p90_mm"], "high_bad", ["UPPER_CHEST_FLOATING"]),
+        "upper_back_p90_mm": ("mesh", ["garment_fit", "upper_back_p90_mm"], "high_bad", ["UPPER_BACK_FLOATING"]),
         "poke_vert_fraction": ("mesh", ["garment_fit", "global", "poke_vert_fraction"], "high_bad", ["POKE"]),
         "min_clearance_mm": ("mesh", ["garment_fit", "global", "min_mm"], "low_bad", ["POKE"]),
     },
@@ -89,11 +130,14 @@ def _is_finite_number(val) -> bool:
 def run_mesh(entry: dict, out: Path, force: bool) -> dict | None:
     rep = out / "mesh_qa_report.json"
     if rep.is_file():
-        if not force:
+        stale_roi = entry["category"] == "character" and not (out / "roi" / "face_front_pbr.png").is_file()
+        if not force and not stale_roi:
             try:
                 return json.loads(rep.read_text(encoding="utf-8"))
             except (OSError, json.JSONDecodeError) as exc:
                 print(f"  !! mesh report unreadable ({exc}); re-running", file=sys.stderr)
+        elif not force and stale_roi:
+            print("  !! cached mesh report missing roi/face_front_pbr.png; re-running", file=sys.stderr)
         rep.unlink(missing_ok=True)
     cmd = [sys.executable, str(SCRIPTS / "mesh_qa_inspect.py"), "--input", str(REPO / entry["asset"]), "--out-dir", str(out), "--samples", "8"]
     if entry["category"] == "garment":
@@ -196,6 +240,17 @@ def main() -> int:
     args = ap.parse_args()
 
     man = json.loads(Path(args.manifest).read_text(encoding="utf-8"))
+    invalid_verdicts = [
+        f"{e.get('id', '<unknown>')}={e.get('expected_verdict')!r}"
+        for e in man.get("entries", [])
+        if e.get("expected_verdict") not in VALID_EXPECTED_VERDICTS
+    ]
+    if invalid_verdicts:
+        print(
+            f"ERROR: Invalid expected_verdict in manifest (valid: {', '.join(VALID_EXPECTED_VERDICTS)}): {', '.join(invalid_verdicts)}",
+            file=sys.stderr,
+        )
+        return 2
     by_id = {e["id"]: e for e in man["entries"]}
     if args.only:
         unknown_ids = [oid for oid in args.only if oid not in by_id]
@@ -228,6 +283,18 @@ def main() -> int:
                 print(f"[SKIP] {e['id']}: {reason}", file=sys.stderr)
                 skipped.append({"id": e["id"], "category": e["category"], "reason": reason})
                 continue
+        if args.no_learned and _is_tier2_only_character(e):
+            reason = "Tier-2-only known_defects skipped under --no-learned"
+            print(f"[SKIP-TIER2] {e['id']}: {reason}")
+            rows.append({
+                "id": e["id"], "category": e["category"], "style": e.get("style", "realistic"),
+                "expected": e["expected_verdict"], "label_source": e["label_source"],
+                "auto": "SKIPPED_TIER2", "mesh_status": None, "learned_status": None, "correct": None,
+                "flags": [], "warnings": [], "errors": [], "matched_defects": [],
+                "metrics": {}, "known_defects": e.get("known_defects", []),
+                "skipped_reason": reason,
+            })
+            continue
         out = RUNS / e["id"]
         out.mkdir(parents=True, exist_ok=True)
         print(f"[RUN] {e['id']}")
@@ -256,7 +323,7 @@ def main() -> int:
                         print(f"  [AUTO] materializing ref_face_from parent ROI: {parent_id}")
                         parent_out = RUNS / parent_id
                         parent_out.mkdir(parents=True, exist_ok=True)
-                        run_mesh(parent_entry, parent_out, force=False)
+                        run_mesh(parent_entry, parent_out, force=True)
                     if not ref.is_file():
                         msg = f"ref_face_from parent ROI missing: {parent_id} ({ref})"
                         print(f"  !! {e['id']}: {msg}", file=sys.stderr)
@@ -281,7 +348,14 @@ def main() -> int:
         if learned:
             lens_flags += [f.split(" ")[0] for f in learned.get("flags", [])]
             lens_warnings += [w.split(" ")[0] for w in learned.get("warnings", [])]
+        expected = e.get("expected_verdict")
+        expected_tokens = _expected_defect_tokens(e)
+        matched_defects: list[str] = []
         if entry_errors:
+            auto = "ERROR"
+            correct = False
+        elif expected not in VALID_EXPECTED_VERDICTS:
+            entry_errors.append(f"invalid expected_verdict: {expected!r}")
             auto = "ERROR"
             correct = False
         else:
@@ -290,47 +364,68 @@ def main() -> int:
                 entry_errors.append("no lens verdict status returned")
                 auto = "ERROR"
                 correct = False
-            elif e["expected_verdict"] == "FAIL":
-                correct = (auto == "FAIL")
-            elif e["expected_verdict"] == "WARN":
-                correct = (auto == "WARN")
-            else:
+            elif expected == "FAIL":
+                if expected_tokens:
+                    flag_set = set(lens_flags)
+                    matched_defects = [t for t in expected_tokens if t in flag_set]
+                    correct = (auto == "FAIL") and bool(matched_defects)
+                else:
+                    correct = (auto == "FAIL")
+            elif expected == "WARN":
+                if expected_tokens:
+                    flag_or_warn_set = set(lens_flags) | set(lens_warnings)
+                    matched_defects = [t for t in expected_tokens if t in flag_or_warn_set]
+                    correct = (auto == "WARN") and bool(matched_defects)
+                else:
+                    correct = (auto == "WARN")
+            else:  # expected == "PASS"
                 correct = (auto != "FAIL")
-        rows.append({
-            "id": e["id"], "category": e["category"], "expected": e["expected_verdict"], "label_source": e["label_source"],
+        row = {
+            "id": e["id"], "category": e["category"], "expected": expected, "label_source": e["label_source"],
             "auto": auto, "mesh_status": mesh_status, "learned_status": learned_status, "correct": correct,
             "flags": lens_flags, "warnings": lens_warnings, "errors": entry_errors,
+            "matched_defects": matched_defects,
             "metrics": metrics, "known_defects": e.get("known_defects", []),
-        })
+        }
+        if e["category"] == "character":
+            row["style"] = e.get("style", "realistic")
+        rows.append(row)
         status_tag = "ERROR" if entry_errors else ("OK" if correct else "MISMATCH")
-        print(f"  -> expected {e['expected_verdict']:4s} | auto {auto} (mesh {mesh_status}, learned {learned_status}) | {status_tag} | {lens_flags[:6]}")
+        print(f"  -> expected {expected:4s} | auto {auto} (mesh {mesh_status}, learned {learned_status}) | {status_tag} | {lens_flags[:6]}")
 
-    # Distributions + threshold suggestions
+    # Distributions + threshold suggestions (characters split by style so realistic & stylized never mix)
     analysis = {}
-    for cat, mdefs in METRICS.items():
-        cat_rows = [r for r in rows if r["category"] == cat and not r.get("errors")]
-        if not cat_rows:
-            continue
-        analysis[cat] = {}
+    analysis_groups: list[tuple[str, dict, list[dict]]] = []
+    garment_rows = [r for r in rows if r["category"] == "garment" and not r.get("errors") and r.get("auto") != "SKIPPED_TIER2"]
+    if garment_rows:
+        analysis_groups.append(("garment", METRICS["garment"], garment_rows))
+    char_rows = [r for r in rows if r["category"] == "character" and not r.get("errors") and r.get("auto") != "SKIPPED_TIER2"]
+    char_styles = sorted({r.get("style", "realistic") for r in char_rows}, key=lambda s: (s != "realistic", s != "stylized", s))
+    for st in char_styles:
+        st_rows = [r for r in char_rows if r.get("style", "realistic") == st]
+        if st_rows:
+            analysis_groups.append((f"character_{st}", METRICS["character"], st_rows))
+    for bucket, mdefs, bucket_rows in analysis_groups:
+        analysis[bucket] = {}
         for m, (_, _, direction, tokens) in mdefs.items():
             goods = [
                 r["metrics"][m]
-                for r in cat_rows
+                for r in bucket_rows
                 if r["expected"] == "PASS"
                 and _is_finite_number(r["metrics"].get(m))
             ]
             bads_all = [
                 (r["metrics"][m], r)
-                for r in cat_rows
+                for r in bucket_rows
                 if r["expected"] in ("FAIL", "WARN")
                 and _is_finite_number(r["metrics"].get(m))
             ]
             rel = [
                 v
                 for v, r in bads_all
-                if tokens and any(t in d for t in tokens for d in r.get("known_defects", []))
+                if tokens and any(t in _normalize_defect_token(d) for t in tokens for d in r.get("known_defects", []) if isinstance(d, str))
             ]
-            analysis[cat][m] = {
+            analysis[bucket][m] = {
                 "good": sorted(round(float(v), 4) for v in goods),
                 "bad_relevant": sorted(round(float(v), 4) for v in rel),
                 "bad_all": sorted(round(float(v), 4) for v, _ in bads_all),
@@ -339,10 +434,12 @@ def main() -> int:
     n_eval = sum(1 for r in rows if r["correct"] is not None)
     n_ok = sum(1 for r in rows if r["correct"])
     n_errors = sum(1 for r in rows if r.get("errors"))
+    n_skipped_tier2 = sum(1 for r in rows if r.get("auto") == "SKIPPED_TIER2")
     report = {
         "generated": time.strftime("%Y-%m-%dT%H:%M:%S"),
         "accuracy": f"{n_ok}/{n_eval}",
         "skipped_count": len(skipped),
+        "skipped_tier2_count": n_skipped_tier2,
         "error_count": n_errors,
         "skipped": skipped,
         "rows": rows,
@@ -353,12 +450,14 @@ def main() -> int:
     for cat, ms in analysis.items():
         for m, a in ms.items():
             print(f"[{cat}] {m}: good={a['good']} bad={a['bad_relevant']} sep={a.get('separable')} warn={a.get('suggest_warn')} fail={a.get('suggest_fail')}")
-    print(f"\n=== AUTOMATED VERDICT ACCURACY: {n_ok}/{n_eval} (skipped={len(skipped)}, errors={n_errors}) ===")
+    print(f"\n=== AUTOMATED VERDICT ACCURACY: {n_ok}/{n_eval} (skipped={len(skipped)}, skipped_tier2={n_skipped_tier2}, errors={n_errors}) ===")
     for s in skipped:
         print(f"  SKIPPED {s['id']}: {s['reason']}")
     for r in rows:
         if r["correct"] is False:
             extra = f" errors={r['errors']}" if r.get("errors") else ""
+            if r["expected"] in ("FAIL", "WARN") and r["auto"] == r["expected"] and r.get("known_defects") and not r.get("matched_defects"):
+                extra += f" defect_mismatch(expected_any={r['known_defects']})"
             print(f"  MISMATCH {r['id']}: expected {r['expected']} got {r['auto']} flags={r['flags']} warnings={r['warnings']}{extra}")
     print(f"=== SAVED {CAL / 'calibration_report.json'} ===")
     if n_eval == 0 or n_ok < n_eval or skipped or n_errors > 0:

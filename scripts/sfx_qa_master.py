@@ -19,7 +19,10 @@ from __future__ import annotations
 import argparse
 import math
 import os
+import struct
 import sys
+import tempfile
+import warnings
 import wave
 from dataclasses import dataclass
 from pathlib import Path
@@ -27,6 +30,7 @@ from typing import Optional
 
 import numpy as np
 from scipy import signal
+from scipy.io import wavfile
 
 
 # Role-based loudness targets (active RMS dBFS and peak ceiling dBFS)
@@ -89,78 +93,230 @@ def db_to_lin(db: float) -> float:
 
 
 def lin_to_db(val: float, floor: float = -120.0) -> float:
+    if not math.isfinite(val):
+        if math.isnan(val) or val < 0.0:
+            return floor
+        return max(floor, 120.0)
     if val <= 1e-12:
         return floor
     return max(floor, 20.0 * math.log10(val))
 
 
-def read_wav_float(path: str | Path) -> tuple[np.ndarray, int]:
-    """Read 16-bit, 24-bit, or 32-bit PCM WAV as float64 array shape (N, C) in [-1, 1]."""
-    with wave.open(str(path), "rb") as wf:
-        sr = wf.getframerate()
-        nch = wf.getnchannels()
-        sw = wf.getsampwidth()
-        nframes = wf.getnframes()
-        raw = wf.readframes(nframes)
+_GUID_PCM = b"\x01\x00\x00\x00\x00\x00\x10\x00\x80\x00\x00\xaa\x00\x38\x9b\x71"
+_GUID_IEEE_FLOAT = b"\x03\x00\x00\x00\x00\x00\x10\x00\x80\x00\x00\xaa\x00\x38\x9b\x71"
 
-    if sw == 2:
-        data = np.frombuffer(raw, dtype=np.int16).astype(np.float64) / 32768.0
-    elif sw == 3:
-        # 24-bit signed little-endian
-        b = np.frombuffer(raw, dtype=np.uint8).reshape(-1, 3)
-        ints = (
-            b[:, 0].astype(np.int32)
-            | (b[:, 1].astype(np.int32) << 8)
-            | (b[:, 2].astype(np.int32) << 16)
-        )
-        ints = np.where(ints >= 0x800000, ints - 0x1000000, ints)
-        data = ints.astype(np.float64) / 8388608.0
-    elif sw == 4:
-        data = np.frombuffer(raw, dtype=np.int32).astype(np.float64) / 2147483648.0
+
+def _decode_raw_wav_frames(raw: bytes, fmt_tag: int, sw: int, nch: int, path: str | Path) -> np.ndarray:
+    """Decode raw WAV payload bytes into float64 shape (N, C), truncating trailing partial frames."""
+    if nch <= 0:
+        raise ValueError(f"Invalid WAV channel count {nch} in {path}")
+    if sw <= 0:
+        raise ValueError(f"Invalid WAV sample width {sw} in {path}")
+    frame_bytes = sw * nch
+    usable = len(raw) - (len(raw) % frame_bytes)
+    raw = raw[:usable]
+    if usable == 0:
+        return np.zeros((0, nch), dtype=np.float64)
+
+    if fmt_tag == 1:  # WAVE_FORMAT_PCM
+        if sw == 1:
+            data = (np.frombuffer(raw, dtype=np.uint8).astype(np.float64) - 128.0) / 128.0
+        elif sw == 2:
+            data = np.frombuffer(raw, dtype="<i2").astype(np.float64) / 32768.0
+        elif sw == 3:
+            b = np.frombuffer(raw, dtype=np.uint8).reshape(-1, 3)
+            ints = (
+                b[:, 0].astype(np.int32)
+                | (b[:, 1].astype(np.int32) << 8)
+                | (b[:, 2].astype(np.int32) << 16)
+            )
+            ints = np.where(ints >= 0x800000, ints - 0x1000000, ints)
+            data = ints.astype(np.float64) / 8388608.0
+        elif sw == 4:
+            data = np.frombuffer(raw, dtype="<i4").astype(np.float64) / 2147483648.0
+        else:
+            raise ValueError(f"Unsupported PCM WAV sample width {sw} bytes in {path}")
+    elif fmt_tag == 3:  # WAVE_FORMAT_IEEE_FLOAT
+        if sw == 4:
+            data = np.frombuffer(raw, dtype="<f4").astype(np.float64)
+        elif sw == 8:
+            data = np.frombuffer(raw, dtype="<f8").astype(np.float64)
+        else:
+            raise ValueError(f"Unsupported IEEE float WAV sample width {sw} bytes in {path}")
     else:
-        raise ValueError(f"Unsupported WAV sample width {sw} bytes in {path}")
+        raise ValueError(f"Unsupported WAV format tag 0x{fmt_tag:04x} in {path}")
 
-    data = data.reshape(-1, nch)
-    return data, sr
+    return data.reshape(-1, nch)
+
+
+def _read_wav_riff_fallback(path: str | Path) -> tuple[np.ndarray, int]:
+    """RIFF/WAVE parser supporting PCM (8/16/24/32), IEEE float (32/64), WAVE_FORMAT_EXTENSIBLE, and truncated data chunks."""
+    buf = Path(path).read_bytes()
+    if len(buf) < 12 or buf[:4] not in (b"RIFF", b"RF64") or buf[8:12] != b"WAVE":
+        raise ValueError(f"Not a valid RIFF/WAVE file: {path}")
+
+    pos = 12
+    fmt_tag: int | None = None
+    nch = 0
+    sr = 0
+    bits = 0
+    data_bytes: bytes | None = None
+
+    while pos + 8 <= len(buf):
+        chunk_id = buf[pos : pos + 4]
+        chunk_size = struct.unpack_from("<I", buf, pos + 4)[0]
+        payload_start = pos + 8
+        payload_end = min(len(buf), payload_start + chunk_size)
+        if chunk_id == b"fmt ":
+            if payload_end - payload_start < 16:
+                raise ValueError(f"Truncated fmt chunk in WAV: {path}")
+            fmt_tag, nch, sr, _byte_rate, _block_align, bits = struct.unpack_from("<HHIIHH", buf, payload_start)
+            if fmt_tag == 0xFFFE:
+                if payload_end - payload_start < 40:
+                    raise ValueError(f"Truncated WAVE_FORMAT_EXTENSIBLE fmt chunk in WAV: {path}")
+                sub_guid = buf[payload_start + 24 : payload_start + 40]
+                if sub_guid == _GUID_PCM:
+                    fmt_tag = 1
+                elif sub_guid == _GUID_IEEE_FLOAT:
+                    fmt_tag = 3
+                else:
+                    raise ValueError(f"Unsupported WAVE_FORMAT_EXTENSIBLE SubFormat GUID in {path}")
+        elif chunk_id == b"data":
+            data_bytes = buf[payload_start:payload_end]
+            break
+        # RIFF chunks are word-aligned (padded to even byte boundary)
+        next_pos = payload_start + chunk_size + (chunk_size & 1)
+        if next_pos <= pos:
+            break
+        pos = next_pos
+
+    if fmt_tag is None or data_bytes is None:
+        raise ValueError(f"Missing fmt or data chunk in WAV: {path}")
+    if sr <= 0:
+        raise ValueError(f"Invalid WAV sample rate {sr} in {path}")
+    if nch <= 0:
+        raise ValueError(f"Invalid WAV channel count {nch} in {path}")
+    if bits <= 0 or bits % 8 != 0:
+        raise ValueError(f"Unsupported WAV bit depth {bits} in {path}")
+    sw = bits // 8
+    return _decode_raw_wav_frames(data_bytes, fmt_tag, sw, nch, path), sr
+
+
+def read_wav_float(path: str | Path) -> tuple[np.ndarray, int]:
+    """Read PCM (8/16/24/32-bit), IEEE float (32/64-bit), WAVE_FORMAT_EXTENSIBLE, or truncated WAV as float64 shape (N, C)."""
+    p = Path(path)
+    if not p.is_file():
+        raise FileNotFoundError(f"WAV file not found: {p}")
+
+    # Fast path via scipy.io.wavfile (handles PCM, IEEE float tag 3, WAVE_FORMAT_EXTENSIBLE, and 24-bit PCM in modern SciPy)
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", wavfile.WavFileWarning)
+            sr, raw = wavfile.read(str(p))
+        if sr <= 0:
+            raise ValueError(f"Invalid WAV sample rate {sr} in {p}")
+        if raw.ndim == 1:
+            raw = raw[:, None]
+        if raw.ndim != 2 or raw.shape[1] <= 0:
+            raise ValueError(f"Invalid WAV shape {raw.shape} in {p}")
+        if raw.dtype == np.uint8:
+            data = (raw.astype(np.float64) - 128.0) / 128.0
+        elif raw.dtype == np.int16:
+            data = raw.astype(np.float64) / 32768.0
+        elif raw.dtype == np.int32:
+            data = raw.astype(np.float64) / 2147483648.0
+        elif raw.dtype in (np.float32, np.float64):
+            data = raw.astype(np.float64)
+        else:
+            raise ValueError(f"Unsupported WAV dtype {raw.dtype} in {p}")
+        return data, int(sr)
+    except Exception:
+        # Fallback for truncated WAVs, older SciPy 24-bit PCM, or non-standard chunk layouts
+        try:
+            return _read_wav_riff_fallback(p)
+        except Exception:
+            with wave.open(str(p), "rb") as wf:
+                sr = wf.getframerate()
+                nch = wf.getnchannels()
+                sw = wf.getsampwidth()
+                nframes = wf.getnframes()
+                raw_bytes = wf.readframes(nframes)
+            if sr <= 0:
+                raise ValueError(f"Invalid WAV sample rate {sr} in {p}")
+            return _decode_raw_wav_frames(raw_bytes, fmt_tag=1, sw=sw, nch=nch, path=p), int(sr)
 
 
 def write_wav_pcm16(path: str | Path, audio: np.ndarray, sr: int) -> None:
-    """Write float array (N,) or (N, C) in [-1, 1] to 16-bit PCM WAV."""
+    """Atomically write float array (N,) or (N, C) in [-1, 1] to 16-bit PCM WAV."""
     if sr <= 0:
         raise ValueError(f"Sample rate must be > 0, got {sr}")
-    Path(path).parent.mkdir(parents=True, exist_ok=True)
-    if audio.ndim == 1:
-        audio = audio[:, None]
-    clean = np.nan_to_num(audio.astype(np.float64), nan=0.0, posinf=1.0, neginf=-1.0)
+    arr = np.asarray(audio, dtype=np.float64)
+    if arr.ndim == 1:
+        arr = arr[:, None]
+    elif arr.ndim != 2 or arr.shape[1] <= 0:
+        raise ValueError(f"Expected 1D or 2D audio array with channels > 0, got shape {arr.shape}")
+    out_path = Path(path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    clean = np.nan_to_num(arr, nan=0.0, posinf=1.0, neginf=-1.0)
     clipped = np.clip(clean, -0.999969, 0.999969)
     pcm = np.round(clipped * 32767.0).astype(np.int16)
-    with wave.open(str(path), "wb") as wf:
-        wf.setnchannels(audio.shape[1])
-        wf.setsampwidth(2)
-        wf.setframerate(sr)
-        wf.writeframes(pcm.tobytes())
+
+    fd, tmp_name = tempfile.mkstemp(dir=str(out_path.parent), prefix=f".{out_path.name}.", suffix=".part")
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        with wave.open(str(tmp_path), "wb") as wf:
+            wf.setnchannels(arr.shape[1])
+            wf.setsampwidth(2)
+            wf.setframerate(sr)
+            wf.writeframes(pcm.tobytes())
+        os.replace(tmp_path, out_path)
+    except BaseException:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def pcm_bytes_to_wav(raw_pcm: bytes, out_path: str | Path, sr: int = 44100, channels: int = 1) -> None:
-    """Wrap raw 16-bit signed little-endian PCM bytes into a standard WAV file."""
-    Path(out_path).parent.mkdir(parents=True, exist_ok=True)
-    # Ensure even byte count
-    if len(raw_pcm) % (2 * channels) != 0:
-        raw_pcm = raw_pcm[: len(raw_pcm) - (len(raw_pcm) % (2 * channels))]
-    with wave.open(str(out_path), "wb") as wf:
-        wf.setnchannels(channels)
-        wf.setsampwidth(2)
-        wf.setframerate(sr)
-        wf.writeframes(raw_pcm)
+    """Wrap raw 16-bit signed little-endian PCM bytes into a standard WAV file atomically."""
+    if sr <= 0:
+        raise ValueError(f"Sample rate must be > 0, got {sr}")
+    if channels <= 0:
+        raise ValueError(f"Channels must be > 0, got {channels}")
+    dest = Path(out_path)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    frame_bytes = 2 * channels
+    if len(raw_pcm) % frame_bytes != 0:
+        raw_pcm = raw_pcm[: len(raw_pcm) - (len(raw_pcm) % frame_bytes)]
+    fd, tmp_name = tempfile.mkstemp(dir=str(dest.parent), prefix=f".{dest.name}.", suffix=".part")
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        with wave.open(str(tmp_path), "wb") as wf:
+            wf.setnchannels(channels)
+            wf.setsampwidth(2)
+            wf.setframerate(sr)
+            wf.writeframes(raw_pcm)
+        os.replace(tmp_path, dest)
+    except BaseException:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def analyze_audio(audio: np.ndarray, sr: int, path_label: str = "") -> AudioMetrics:
     """Compute acoustic QA telemetry for a sound effect."""
     if sr <= 0:
         raise ValueError(f"Sample rate must be > 0, got {sr}")
+    audio = np.asarray(audio, dtype=np.float64)
     if audio.ndim == 1:
         audio = audio[:, None]
-    audio = np.asarray(audio, dtype=np.float64)
+    elif audio.ndim != 2:
+        raise ValueError(f"Expected 1D or 2D audio array, got shape {audio.shape}")
     n_samples, nch = audio.shape
     dur_s = n_samples / float(sr)
 
@@ -184,6 +340,10 @@ def analyze_audio(audio: np.ndarray, sr: int, path_label: str = "") -> AudioMetr
             flags=["SILENT"],
         )
 
+    has_non_finite = not bool(np.all(np.isfinite(audio)))
+    if has_non_finite:
+        audio = np.nan_to_num(audio, nan=0.0, posinf=1.0, neginf=-1.0)
+
     # Max-magnitude per-channel DC offset (avoids L/R cancellation)
     ch_means = np.mean(audio, axis=0)
     dc = float(ch_means[int(np.argmax(np.abs(ch_means)))])
@@ -197,14 +357,17 @@ def analyze_audio(audio: np.ndarray, sr: int, path_label: str = "") -> AudioMetr
     overall_rms = float(np.sqrt(np.mean(audio ** 2)))
     overall_rms_db = lin_to_db(overall_rms)
 
-    # Frame-based multi-channel RMS (10 ms windows, 5 ms hop) for active RMS
+    # Frame-based multi-channel RMS (10 ms windows, 5 ms hop) using O(N) prefix sums
     win = max(64, int(sr * 0.010))
     hop = max(32, int(sr * 0.005))
     if n_samples >= win:
-        n_frames = 1 + (n_samples - win) // hop
-        idx = np.arange(win)[None, :] + (np.arange(n_frames) * hop)[:, None]
         sample_pow = np.mean(audio ** 2, axis=1)
-        frame_rms = np.sqrt(np.mean(sample_pow[idx], axis=1))
+        csum = np.empty(n_samples + 1, dtype=np.float64)
+        csum[0] = 0.0
+        np.cumsum(sample_pow, out=csum[1:])
+        starts = np.arange(0, n_samples - win + 1, hop)
+        win_means = np.maximum(0.0, (csum[starts + win] - csum[starts]) / float(win))
+        frame_rms = np.sqrt(win_means)
         max_frame_rms = float(np.max(frame_rms))
         # Active frames: within 24 dB of peak frame AND above -50 dBFS
         thresh = max(db_to_lin(-50.0), max_frame_rms * db_to_lin(-24.0))
@@ -215,8 +378,8 @@ def analyze_audio(audio: np.ndarray, sr: int, path_label: str = "") -> AudioMetr
     active_rms_db = lin_to_db(active_rms)
     crest_db = peak_db - active_rms_db
 
-    # Onset latency: first sample exceeding max(-42 dBFS, peak - 28 dB) on max-abs channel envelope
-    onset_thresh = max(db_to_lin(-42.0), peak * db_to_lin(-28.0))
+    # Onset latency: match master_audio relative-to-peak threshold bounded below by tiny noise floor
+    onset_thresh = max(1e-5, peak * db_to_lin(-28.0))
     above = np.where(abs_env >= onset_thresh)[0]
     onset_ms = (float(above[0]) / sr * 1000.0) if len(above) > 0 else dur_s * 1000.0
 
@@ -249,6 +412,8 @@ def analyze_audio(audio: np.ndarray, sr: int, path_label: str = "") -> AudioMetr
         screech_ratio = 1.0
 
     flags: list[str] = []
+    if has_non_finite:
+        flags.append("NON_FINITE")
     if peak_db < -35.0 or active_rms_db < -45.0:
         flags.append("SILENT")
     elif active_rms_db < -26.0:
@@ -332,16 +497,28 @@ def _high_shelf_biquad(sr: int, freq_hz: float, gain_db: float, slope: float = 0
 
 
 def soft_limit(audio: np.ndarray, ceiling_db: float) -> np.ndarray:
-    """Transparent soft-knee limiter capping peaks smoothly at ceiling_db."""
+    """Transparent stereo-linked soft-knee limiter capping peaks smoothly at ceiling_db."""
     ceil = db_to_lin(ceiling_db)
     knee_start = ceil * 0.72
-    out = audio.copy()
-    mag = np.abs(out)
-    over = mag > knee_start
-    if np.any(over):
-        excess = (mag[over] - knee_start) / (ceil - knee_start)
-        limited = knee_start + (ceil - knee_start) * np.tanh(excess)
-        out[over] = np.sign(out[over]) * limited
+    out = np.asarray(audio, dtype=np.float64).copy()
+    if out.size == 0:
+        return out
+    if out.ndim >= 2:
+        frame_mag = np.max(np.abs(out), axis=1, keepdims=True)
+        over = frame_mag > knee_start
+        if np.any(over):
+            gain = np.ones_like(frame_mag)
+            excess = (frame_mag[over] - knee_start) / (ceil - knee_start)
+            limited_mag = knee_start + (ceil - knee_start) * np.tanh(excess)
+            gain[over] = limited_mag / frame_mag[over]
+            out *= gain
+    else:
+        mag = np.abs(out)
+        over = mag > knee_start
+        if np.any(over):
+            excess = (mag[over] - knee_start) / (ceil - knee_start)
+            limited = knee_start + (ceil - knee_start) * np.tanh(excess)
+            out[over] = np.sign(out[over]) * limited
     return np.clip(out, -ceil, ceil)
 
 
@@ -375,9 +552,12 @@ def master_audio(
     if not math.isfinite(max_duration_s) or max_duration_s <= 0.0:
         raise ValueError(f"max_duration_s must be finite and > 0, got {max_duration_s}")
 
-    if audio.ndim == 1:
-        audio = audio[:, None]
-    x = np.nan_to_num(audio.astype(np.float64), nan=0.0, posinf=1.0, neginf=-1.0).copy()
+    audio_arr = np.asarray(audio, dtype=np.float64)
+    if audio_arr.ndim == 1:
+        audio_arr = audio_arr[:, None]
+    elif audio_arr.ndim != 2:
+        raise ValueError(f"Expected 1D or 2D audio array, got shape {audio_arr.shape}")
+    x = np.nan_to_num(audio_arr, nan=0.0, posinf=1.0, neginf=-1.0).copy()
     if x.shape[0] == 0 or x.shape[1] == 0:
         notes.append("REJECT_EMPTY")
         return x, target_sr, notes
@@ -389,11 +569,11 @@ def master_audio(
         notes.append(f"resampled {sr}->{target_sr}")
         sr = target_sr
 
-    # 2. Remove DC offset + gentle 30 Hz high-pass
+    # 2. Remove DC offset + causal 30 Hz high-pass (zero acausal pre-ringing before onset)
     x -= np.mean(x, axis=0, keepdims=True)
     if 30.0 < 0.45 * sr and x.shape[0] > 64:
         sos_hp = signal.butter(2, 30.0, btype="highpass", fs=sr, output="sos")
-        x = signal.sosfiltfilt(sos_hp, x, axis=0)
+        x = signal.sosfilt(sos_hp, x, axis=0)
 
     # Check if silent
     peak = float(np.max(np.abs(x)))
@@ -401,10 +581,9 @@ def master_audio(
         notes.append("REJECT_SILENT")
         return x, sr, notes
 
-    # 3. Trim leading & trailing silence
+    # 3. Trim leading & trailing silence (relative to peak, bounded below only by tiny noise floor)
     mono_abs = np.max(np.abs(x), axis=1)
-    # Onset threshold: max(-42 dBFS, peak - 28 dB), capped at peak * 0.5 for quiet recordings
-    onset_thresh = min(peak * 0.5, max(db_to_lin(-42.0), peak * db_to_lin(-28.0)))
+    onset_thresh = max(1e-5, peak * db_to_lin(-28.0))
     above_onset = np.where(mono_abs >= onset_thresh)[0]
     if len(above_onset) > 0:
         pre_roll = int(sr * 0.004)  # 4 ms pre-roll
@@ -412,8 +591,7 @@ def master_audio(
     else:
         start_idx = 0
 
-    # Tail threshold: max(-54 dBFS, peak - 44 dB), capped at peak * 0.25 for quiet tails
-    tail_thresh = min(peak * 0.25, max(db_to_lin(-54.0), peak * db_to_lin(-44.0)))
+    tail_thresh = max(1e-5, peak * db_to_lin(-44.0))
     above_tail = np.where(mono_abs >= tail_thresh)[0]
     if len(above_tail) > 0:
         tail_pad = int(sr * 0.090)  # 90 ms natural decay cushion
@@ -421,7 +599,7 @@ def master_audio(
     else:
         end_idx = x.shape[0]
 
-    if end_idx > start_idx + max(1, int(sr * 0.005)):
+    if end_idx > start_idx:
         x = x[start_idx:end_idx]
 
     # Cap excessive trailing duration cleanly
@@ -442,8 +620,9 @@ def master_audio(
                 b, a = _peaking_eq_biquad(sr, center_hz=center, q=1.3, gain_db=cut_db)
                 x = signal.lfilter(b, a, x, axis=0)
                 applied_eq = True
-            # Add a subtle warm high-shelf roll-off if still bright above 7 kHz
-            if pre_m.centroid_hz > 4200.0 and 6800.0 < 0.45 * sr:
+            # Compute post-EQ centroid before deciding whether to apply the >7 kHz brightness shelf
+            post_eq_m = analyze_audio(x, sr) if applied_eq else pre_m
+            if post_eq_m.centroid_hz > 4200.0 and 6800.0 < 0.45 * sr:
                 bh, ah = _high_shelf_biquad(sr, freq_hz=6800.0, gain_db=-2.5)
                 x = signal.lfilter(bh, ah, x, axis=0)
                 applied_eq = True
@@ -507,11 +686,35 @@ def format_metrics_table(rows: list[AudioMetrics]) -> str:
 
 def audit_directory(directory: str | Path) -> list[AudioMetrics]:
     d = Path(directory)
-    wavs = sorted(d.rglob("*.wav"))
+    if not d.exists() or not d.is_dir():
+        raise FileNotFoundError(f"Audit directory does not exist: {d}")
+    wavs = sorted(p for p in d.rglob("*") if p.is_file() and p.suffix.lower() == ".wav")
     results: list[AudioMetrics] = []
     for w in wavs:
-        audio, sr = read_wav_float(w)
-        results.append(analyze_audio(audio, sr, str(w)))
+        try:
+            audio, sr = read_wav_float(w)
+            results.append(analyze_audio(audio, sr, str(w)))
+        except Exception as exc:
+            results.append(
+                AudioMetrics(
+                    path=str(w),
+                    sample_rate=0,
+                    channels=0,
+                    duration_s=0.0,
+                    onset_ms=0.0,
+                    active_rms_db=-120.0,
+                    overall_rms_db=-120.0,
+                    peak_db=-120.0,
+                    crest_db=0.0,
+                    centroid_hz=0.0,
+                    harsh_ratio=0.0,
+                    screech_peak_hz=0.0,
+                    screech_ratio=1.0,
+                    dc_offset=0.0,
+                    clipped_samples=0,
+                    flags=[f"READ_ERROR({type(exc).__name__}: {exc})"],
+                )
+            )
     return results
 
 
@@ -526,7 +729,11 @@ def main() -> int:
     args = parser.parse_args()
 
     if args.audit:
-        rows = audit_directory(args.audit)
+        try:
+            rows = audit_directory(args.audit)
+        except FileNotFoundError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
         if not rows:
             print(f"No .wav files found in {args.audit}")
             return 1
@@ -537,7 +744,11 @@ def main() -> int:
 
     if args.master:
         in_p, out_p = args.master
-        audio, sr = read_wav_float(in_p)
+        try:
+            audio, sr = read_wav_float(in_p)
+        except Exception as exc:
+            print(f"ERROR: Failed to read WAV '{in_p}': {exc}", file=sys.stderr)
+            return 2
         before = analyze_audio(audio, sr, in_p)
         try:
             mastered, out_sr, notes = master_audio(

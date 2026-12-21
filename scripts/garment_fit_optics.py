@@ -119,23 +119,33 @@ COL_DRAPE = (0.36, 0.66, 0.78)
 COL_BODY_FILL = (0.27, 0.27, 0.29)
 COL_BODY_EDGE = (0.62, 0.60, 0.58)
 
+BASE_YAW = {"-Y": 0.0, "+Y": 180.0, "+X": 90.0, "-X": -90.0}
+
+
+def _yaw_mat(deg: float) -> np.ndarray:
+    r = math.radians(deg)
+    c, s = math.cos(r), math.sin(r)
+    return np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+
 
 # ---------------------------------------------------------------------------
 # Geometry extraction
 # ---------------------------------------------------------------------------
-def world_mesh_arrays(objs: list[bpy.types.Object]) -> tuple[np.ndarray, np.ndarray]:
-    """Evaluated (modifiers/armature applied) world-space verts (N,3) float64 + tris (M,3) int64."""
+def _world_mesh_arrays_checked(objs: list[bpy.types.Object]) -> tuple[np.ndarray, np.ndarray, int]:
+    """Evaluated world-space finite verts (N,3) float64, valid tris (M,3) int64, and stripped non-finite vert count."""
     depsgraph = bpy.context.evaluated_depsgraph_get()
     v_parts: list[np.ndarray] = []
     t_parts: list[np.ndarray] = []
     offset = 0
+    bad_verts = 0
     for obj in objs:
         if obj.type != "MESH":
             continue
         eo = obj.evaluated_get(depsgraph)
         me = eo.to_mesh()
         if me is None or len(me.vertices) == 0:
-            eo.to_mesh_clear()
+            if me is not None:
+                eo.to_mesh_clear()
             continue
         nv = len(me.vertices)
         co = np.empty(nv * 3, dtype=np.float64)
@@ -148,35 +158,109 @@ def world_mesh_arrays(objs: list[bpy.types.Object]) -> tuple[np.ndarray, np.ndar
         tri = np.empty(nt * 3, dtype=np.int64)
         me.loop_triangles.foreach_get("vertices", tri)
         tri = tri.reshape(nt, 3)
-        if np.linalg.det(mw[:3, :3]) < 0.0:
+        det = float(np.linalg.det(mw[:3, :3]))
+        if math.isfinite(det) and det < 0.0:
             tri = tri[:, [0, 2, 1]]
+        finite_v = np.all(np.isfinite(co) & (np.abs(co) < 1e12), axis=1)
+        if not np.all(finite_v):
+            bad_verts += int(np.sum(~finite_v))
+            valid_idx = np.flatnonzero(finite_v)
+            if len(valid_idx) == 0:
+                eo.to_mesh_clear()
+                continue
+            remap = np.full(nv, -1, dtype=np.int64)
+            remap[valid_idx] = np.arange(len(valid_idx), dtype=np.int64)
+            co = co[valid_idx]
+            tri = remap[tri]
+            tri = tri[(tri[:, 0] >= 0) & (tri[:, 1] >= 0) & (tri[:, 2] >= 0)]
+            nv = len(valid_idx)
         v_parts.append(co)
         t_parts.append(tri + offset)
         offset += nv
         eo.to_mesh_clear()
     if not v_parts:
-        return np.zeros((0, 3)), np.zeros((0, 3), dtype=np.int64)
-    return np.concatenate(v_parts, axis=0), np.concatenate(t_parts, axis=0)
+        return np.zeros((0, 3), dtype=np.float64), np.zeros((0, 3), dtype=np.int64), bad_verts
+    return np.concatenate(v_parts, axis=0), np.concatenate(t_parts, axis=0), bad_verts
+
+
+def world_mesh_arrays(objs: list[bpy.types.Object]) -> tuple[np.ndarray, np.ndarray]:
+    """Evaluated (modifiers/armature applied) world-space verts (N,3) float64 + tris (M,3) int64."""
+    v, t, _ = _world_mesh_arrays_checked(objs)
+    return v, t
 
 
 def weld(verts: np.ndarray, tris: np.ndarray, tol: float = 0.0002) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Quantized weld of coincident (UV-seam split) vertices. Returns (Vw, Tw, orig->welded map)."""
+    """Quantized weld of coincident (UV-seam split) vertices. Strips non-finite verts. Returns (Vw, Tw, orig->welded map)."""
+    verts = np.asarray(verts, dtype=np.float64)
+    tris = np.asarray(tris, dtype=np.int64)
     if len(verts) == 0:
-        return verts, tris, np.zeros(0, dtype=np.int64)
-    q = np.round(verts / tol).astype(np.int64)
-    _, first_idx, inv = np.unique(q, axis=0, return_index=True, return_inverse=True)
-    inv = inv.reshape(-1)
-    vw = verts[first_idx]
-    tw = inv[tris]
-    keep = (tw[:, 0] != tw[:, 1]) & (tw[:, 1] != tw[:, 2]) & (tw[:, 2] != tw[:, 0])
+        return np.zeros((0, 3), dtype=np.float64), np.zeros((0, 3), dtype=np.int64), np.zeros(0, dtype=np.int64)
+    finite_v = np.all(np.isfinite(verts) & (np.abs(verts) < 1e12), axis=1)
+    if not np.all(finite_v):
+        valid_idx = np.flatnonzero(finite_v)
+        if len(valid_idx) == 0:
+            return (
+                np.zeros((0, 3), dtype=np.float64),
+                np.zeros((0, 3), dtype=np.int64),
+                np.full(len(verts), -1, dtype=np.int64),
+            )
+        q = np.round(verts[valid_idx] / tol).astype(np.int64)
+        _, first_sub, inv_sub = np.unique(q, axis=0, return_index=True, return_inverse=True)
+        inv_sub = inv_sub.reshape(-1)
+        vw = verts[valid_idx[first_sub]]
+        inv = np.full(len(verts), -1, dtype=np.int64)
+        inv[valid_idx] = inv_sub
+    else:
+        q = np.round(verts / tol).astype(np.int64)
+        _, first_idx, inv = np.unique(q, axis=0, return_index=True, return_inverse=True)
+        inv = inv.reshape(-1)
+        vw = verts[first_idx]
+    if len(tris) == 0:
+        return vw, np.zeros((0, 3), dtype=np.int64), inv
+    in_b = (
+        (tris[:, 0] >= 0) & (tris[:, 0] < len(verts))
+        & (tris[:, 1] >= 0) & (tris[:, 1] < len(verts))
+        & (tris[:, 2] >= 0) & (tris[:, 2] < len(verts))
+    )
+    tw = inv[tris[in_b]]
+    keep = (
+        (tw[:, 0] >= 0) & (tw[:, 1] >= 0) & (tw[:, 2] >= 0)
+        & (tw[:, 0] != tw[:, 1]) & (tw[:, 1] != tw[:, 2]) & (tw[:, 2] != tw[:, 0])
+    )
     return vw, tw[keep], inv
 
 
 def vertex_normals(verts: np.ndarray, tris: np.ndarray) -> np.ndarray:
+    if len(verts) == 0 or len(tris) == 0:
+        return np.zeros_like(verts, dtype=np.float64)
     fn = np.cross(verts[tris[:, 1]] - verts[tris[:, 0]], verts[tris[:, 2]] - verts[tris[:, 0]])
-    vn = np.zeros_like(verts)
+    vn = np.zeros_like(verts, dtype=np.float64)
     for k in range(3):
         np.add.at(vn, tris[:, k], fn)
+    ln = np.linalg.norm(vn, axis=1, keepdims=True)
+    return vn / np.maximum(ln, 1e-12)
+
+
+def _angle_weighted_vertex_normals(verts: np.ndarray, tris: np.ndarray, unit_fn: np.ndarray) -> np.ndarray:
+    """Baerentzen-Aanaes angle-weighted vertex pseudonormals using interior triangle corner angles."""
+    vn = np.zeros_like(verts, dtype=np.float64)
+    if len(verts) == 0 or len(tris) == 0:
+        return vn
+    p0 = verts[tris[:, 0]]
+    p1 = verts[tris[:, 1]]
+    p2 = verts[tris[:, 2]]
+    e01 = p1 - p0
+    e12 = p2 - p1
+    e20 = p0 - p2
+    l01 = np.maximum(np.linalg.norm(e01, axis=1), 1e-12)
+    l12 = np.maximum(np.linalg.norm(e12, axis=1), 1e-12)
+    l20 = np.maximum(np.linalg.norm(e20, axis=1), 1e-12)
+    c0 = np.clip(np.einsum("ij,ij->i", e01, -e20) / (l01 * l20), -1.0, 1.0)
+    c1 = np.clip(np.einsum("ij,ij->i", e12, -e01) / (l12 * l01), -1.0, 1.0)
+    c2 = np.clip(np.einsum("ij,ij->i", e20, -e12) / (l20 * l12), -1.0, 1.0)
+    angs = (np.arccos(c0), np.arccos(c1), np.arccos(c2))
+    for k in range(3):
+        np.add.at(vn, tris[:, k], unit_fn * angs[k][:, None])
     ln = np.linalg.norm(vn, axis=1, keepdims=True)
     return vn / np.maximum(ln, 1e-12)
 
@@ -213,33 +297,77 @@ def boundary_loops(tris: np.ndarray, n_verts: int) -> list[np.ndarray]:
 
 
 # ---------------------------------------------------------------------------
-# Reference body signed-distance field (BVH + smooth pseudo-normal sign)
+# Reference body signed-distance field (BVH + Baerentzen-Aanaes pseudonormals)
 # ---------------------------------------------------------------------------
 class BodyField:
     def __init__(self, verts: np.ndarray, tris: np.ndarray) -> None:
-        self.v, self.t, _ = weld(verts, tris, tol=0.0001)
-        self.vn = vertex_normals(self.v, self.t)
-        self.bvh = BVHTree.FromPolygons(self.v.tolist(), self.t.tolist(), all_triangles=True)
+        self.v, t_raw, _ = weld(verts, tris, tol=0.0001)
+        if len(self.v) > 0 and len(t_raw) > 0:
+            e0 = self.v[t_raw[:, 1]] - self.v[t_raw[:, 0]]
+            e1 = self.v[t_raw[:, 2]] - self.v[t_raw[:, 0]]
+            cr = np.cross(e0, e1)
+            area2 = np.linalg.norm(cr, axis=1)
+            area = 0.5 * area2
+            good_t = np.isfinite(area) & (area > 1e-12)
+            self.t = t_raw[good_t]
+            self.fn = cr[good_t] / area2[good_t, None]
+        else:
+            self.t = np.zeros((0, 3), dtype=np.int64)
+            self.fn = np.zeros((0, 3), dtype=np.float64)
+
+        self.vn = _angle_weighted_vertex_normals(self.v, self.t, self.fn)
+        self.edge_normals: dict[tuple[int, int], np.ndarray] = {}
+        self._edge_nrm_arr = np.zeros((0, 3), dtype=np.float64)
+        self._edge_nrm_valid = np.zeros(0, dtype=bool)
+        self._tri_edge_idx = np.zeros((0, 3), dtype=np.int64)
+        if len(self.t) > 0:
+            m = len(self.t)
+            e_pairs = np.concatenate([self.t[:, [0, 1]], self.t[:, [1, 2]], self.t[:, [2, 0]]], axis=0)
+            e_sorted = np.sort(e_pairs, axis=1)
+            e_fn = np.concatenate([self.fn, self.fn, self.fn], axis=0)
+            uniq_e, inv_e = np.unique(e_sorted, axis=0, return_inverse=True)
+            inv_e = inv_e.reshape(-1)
+            en = np.zeros((len(uniq_e), 3), dtype=np.float64)
+            np.add.at(en, inv_e, e_fn)
+            en_len = np.linalg.norm(en, axis=1, keepdims=True)
+            en_valid = en_len[:, 0] > 1e-12
+            en_unit = en / np.maximum(en_len, 1e-12)
+            self._edge_nrm_arr = en_unit
+            self._edge_nrm_valid = en_valid
+            self._tri_edge_idx = inv_e.reshape(3, m).T
+            self.edge_normals = {
+                (int(u), int(v)): en_unit[idx]
+                for idx, (u, v) in enumerate(uniq_e.tolist())
+            }
+            self.bvh = BVHTree.FromPolygons(self.v.tolist(), self.t.tolist(), all_triangles=True)
+        else:
+            self.bvh = None
         self.bmin = self.v.min(axis=0) if len(self.v) else np.zeros(3, dtype=np.float64)
         self.bmax = self.v.max(axis=0) if len(self.v) else np.zeros(3, dtype=np.float64)
 
     def query(self, pts: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """Returns (signed clearance mm (N,), nearest body point (N,3), smooth body normal (N,3))."""
+        """Returns (signed clearance mm (N,), nearest body point (N,3), Baerentzen-Aanaes pseudonormal (N,3))."""
+        pts = np.asarray(pts, dtype=np.float64)
         n = len(pts)
-        if n == 0 or len(self.t) == 0:
+        if n == 0 or len(self.t) == 0 or self.bvh is None:
             return (
                 np.full(n, np.nan, dtype=np.float64),
                 np.full((n, 3), np.nan, dtype=np.float64),
                 np.full((n, 3), np.nan, dtype=np.float64),
             )
-        loc = np.zeros((n, 3))
+        loc = np.zeros((n, 3), dtype=np.float64)
+        hit_nrm = np.zeros((n, 3), dtype=np.float64)
         fidx = np.zeros(n, dtype=np.int64)
         ok = np.zeros(n, dtype=bool)
+        pts_finite = np.all(np.isfinite(pts), axis=1)
         find = self.bvh.find_nearest
         for i in range(n):
+            if not pts_finite[i]:
+                continue
             hit = find(Vector(pts[i]))
             if hit[0] is not None:
                 loc[i] = hit[0]
+                hit_nrm[i] = hit[1]
                 fidx[i] = hit[2]
                 ok[i] = True
         tri = self.t[fidx]
@@ -254,7 +382,45 @@ class BodyField:
         wb = (d11 * d20 - d01 * d21) / den
         wc = (d00 * d21 - d01 * d20) / den
         wa = 1.0 - wb - wc
-        nrm = wa[:, None] * self.vn[tri[:, 0]] + wb[:, None] * self.vn[tri[:, 1]] + wc[:, None] * self.vn[tri[:, 2]]
+        # Clamp barycentrics to [0, 1] and renormalize
+        wa = np.clip(wa, 0.0, 1.0)
+        wb = np.clip(wb, 0.0, 1.0)
+        wc = np.clip(wc, 0.0, 1.0)
+        wsum = np.maximum(wa + wb + wc, 1e-12)
+        wa /= wsum
+        wb /= wsum
+        wc /= wsum
+
+        # Exact Baerentzen-Aanaes pseudonormal selection (face interior -> edge -> vertex)
+        eps = 1e-4
+        za = wa <= eps
+        zb = wb <= eps
+        zc = wc <= eps
+        n_zero = za.astype(np.int32) + zb.astype(np.int32) + zc.astype(np.int32)
+
+        hit_nrm_len = np.linalg.norm(hit_nrm, axis=1, keepdims=True)
+        face_nrm = np.where(hit_nrm_len > 1e-12, hit_nrm / np.maximum(hit_nrm_len, 1e-12), self.fn[fidx])
+        nrm = face_nrm.copy()
+
+        # Exactly one barycentric weight <= eps -> closest point lies on the opposite edge
+        on_edge = n_zero == 1
+        if np.any(on_edge):
+            # wc <= eps -> edge (v0, v1) [slot 0]; wa <= eps -> edge (v1, v2) [slot 1]; wb <= eps -> edge (v2, v0) [slot 2]
+            edge_slot = np.where(zc, 0, np.where(za, 1, 2))
+            e_idx = self._tri_edge_idx[fidx[on_edge], edge_slot[on_edge]]
+            e_nrm = self._edge_nrm_arr[e_idx]
+            e_ok = self._edge_nrm_valid[e_idx]
+            nrm[on_edge] = np.where(e_ok[:, None], e_nrm, face_nrm[on_edge])
+
+        # Two (or more) weights <= eps -> closest point lies on the vertex with largest weight
+        on_vert = n_zero >= 2
+        if np.any(on_vert):
+            best_corner = np.argmax(np.stack([wa[on_vert], wb[on_vert], wc[on_vert]], axis=1), axis=1)
+            v_idx = tri[on_vert, best_corner]
+            v_nrm = self.vn[v_idx]
+            v_ok = np.linalg.norm(v_nrm, axis=1) > 1e-12
+            nrm[on_vert] = np.where(v_ok[:, None], v_nrm, face_nrm[on_vert])
+
         nrm /= np.maximum(np.linalg.norm(nrm, axis=1, keepdims=True), 1e-12)
         diff = pts - loc
         dist = np.linalg.norm(diff, axis=1)
@@ -295,8 +461,16 @@ _FRACTIONS = {
 
 
 def compute_landmarks(
-    body_v: np.ndarray, armature_obj: bpy.types.Object | None = None, landmarks_json: dict | None = None
+    body_v: np.ndarray,
+    armature_obj: bpy.types.Object | None = None,
+    landmarks_json: dict | None = None,
+    to_can: np.ndarray | None = None,
 ) -> dict[str, Any]:
+    body_v = np.asarray(body_v, dtype=np.float64)
+    body_v = body_v[np.all(np.isfinite(body_v), axis=1)]
+    if len(body_v) == 0:
+        body_v = np.zeros((1, 3), dtype=np.float64)
+    tc = np.eye(3, dtype=np.float64) if to_can is None else np.asarray(to_can, dtype=np.float64)
     bmin, bmax = body_v.min(axis=0), body_v.max(axis=0)
     height = float(bmax[2] - bmin[2])
     zf = lambda f: float(bmin[2] + f * height)  # noqa: E731
@@ -316,10 +490,11 @@ def compute_landmarks(
         "knee_z": zf(_FRACTIONS["knee_z"]),
     }
     cx = float(np.median(body_v[:, 0]))
+    cy = float(np.median(body_v[:, 1]))
     arm_l = [
-        [cx + _FRACTIONS["sh_x"] * height, 0.0, zf(_FRACTIONS["sh_z"])],
-        [cx + _FRACTIONS["elbow_x"] * height, 0.0, zf(_FRACTIONS["elbow_z"])],
-        [cx + _FRACTIONS["hand_x"] * height, 0.0, zf(_FRACTIONS["hand_z"])],
+        [cx + _FRACTIONS["sh_x"] * height, cy, zf(_FRACTIONS["sh_z"])],
+        [cx + _FRACTIONS["elbow_x"] * height, cy, zf(_FRACTIONS["elbow_z"])],
+        [cx + _FRACTIONS["hand_x"] * height, cy, zf(_FRACTIONS["hand_z"])],
     ]
     lm["arm_l"] = arm_l
     lm["arm_r"] = [[2 * cx - p[0], p[1], p[2]] for p in arm_l]
@@ -327,12 +502,27 @@ def compute_landmarks(
 
     bones: dict[str, np.ndarray] = {}
     if armature_obj is not None and armature_obj.type == "ARMATURE":
-        mw = armature_obj.matrix_world
-        names = {b.name: b for b in armature_obj.data.bones}
+        deps = None
+        try:
+            deps = bpy.context.evaluated_depsgraph_get()
+        except Exception:
+            deps = None
+        eo = armature_obj.evaluated_get(deps) if deps is not None else armature_obj
+        mw = eo.matrix_world if eo is not None else armature_obj.matrix_world
+        pose = getattr(eo, "pose", None) if eo is not None else getattr(armature_obj, "pose", None)
+        pbones = getattr(pose, "bones", None) if pose is not None else None
+        data_bones = {b.name: b for b in armature_obj.data.bones} if getattr(armature_obj, "data", None) else {}
         for key, cands in _BONE_CANDIDATES.items():
             for c in cands:
-                if c in names:
-                    bones[key] = np.array(mw @ names[c].head_local, dtype=np.float64)
+                if pbones is not None and c in pbones:
+                    pos = tc @ np.array(mw @ pbones[c].head, dtype=np.float64)
+                    if np.all(np.isfinite(pos)):
+                        bones[key] = pos
+                    break
+                if c in data_bones:
+                    pos = tc @ np.array(mw @ data_bones[c].head_local, dtype=np.float64)
+                    if np.all(np.isfinite(pos)):
+                        bones[key] = pos
                     break
         if bones:
             lm["source"] = "armature"
@@ -343,7 +533,9 @@ def compute_landmarks(
                 if c in bc:
                     b = bc[c]
                     # UE left-handed cm (x, y, z) maps to Blender right-handed meters (x, -y, z) * 0.01
-                    bones[key] = np.array([b["x"], -b["y"], b["z"]], dtype=np.float64) * 0.01
+                    pos = tc @ (np.array([b["x"], -b["y"], b["z"]], dtype=np.float64) * 0.01)
+                    if np.all(np.isfinite(pos)):
+                        bones[key] = pos
                     break
         if bones:
             lm["source"] = "landmarks_json"
@@ -370,17 +562,20 @@ def compute_landmarks(
 
     # Torso mid-depth (front/back split) table per 2.5 cm height bin
     torso = body_v[np.abs(body_v[:, 0] - cx) < 0.6 * lm["sh_x"]]
-    bins = np.arange(bmin[2], bmax[2] + 0.025, 0.025)
+    if math.isfinite(float(bmin[2])) and math.isfinite(float(bmax[2])) and float(bmax[2] - bmin[2]) < 1e4:
+        bins = np.arange(float(bmin[2]), float(bmax[2]) + 0.025, 0.025)
+    else:
+        bins = np.array([0.0], dtype=np.float64)
     mids = []
     for z0 in bins:
         sl = torso[(torso[:, 2] >= z0) & (torso[:, 2] < z0 + 0.025)]
         mids.append(0.5 * (sl[:, 1].min() + sl[:, 1].max()) if len(sl) > 8 else np.nan)
-    mids = np.array(mids)
-    good = ~np.isnan(mids)
+    mids = np.array(mids, dtype=np.float64)
+    good = np.isfinite(mids)
     if good.any():
         mids = np.interp(np.arange(len(mids)), np.flatnonzero(good), mids[good])
     else:
-        mids = np.zeros(len(bins))
+        mids = np.full(len(bins), cy, dtype=np.float64)
     lm["_mid_y_bins_z0"] = bins
     lm["_mid_y_vals"] = mids
     return lm
@@ -408,11 +603,37 @@ def _dist_to_polyline(pts: np.ndarray, poly: list[list[float]]) -> np.ndarray:
 def classify_rims(gv: np.ndarray, loops: list[np.ndarray], lm: dict[str, Any]) -> list[dict[str, Any]]:
     rims = []
     cx = lm["center_x"]
+    hem_split_z = max(lm["pelvis_z"], lm["knee_z"] + 0.05)
     for lp in loops:
         p = gv[lp]
         c = p.mean(axis=0)
         zr = float(p[:, 2].max() - p[:, 2].min())
         if p[:, 2].max() >= lm["clav_z"] - 0.06 and abs(c[0] - cx) < 0.75 * lm["sh_x"]:
+            min_z = float(p[:, 2].min())
+            # Front-open coat / robe / cape: a single continuous boundary loop runs from collar down to bottom hem.
+            # Split the bottom-most Z band into a dedicated "hem" rim so skirt gravity & neckline plunge stay accurate.
+            if min_z < hem_split_z:
+                hem_band = max(0.06, min(0.12, 0.05 * lm["body_height_m"]))
+                hem_cut = min(hem_split_z, min_z + hem_band, lm["clav_z"] - 0.10)
+                is_hem = p[:, 2] <= hem_cut
+                hem_lp = lp[is_hem]
+                rem_lp = lp[~is_hem]
+                if len(hem_lp) > 0 and len(rem_lp) > 0:
+                    pr = gv[rem_lp]
+                    ph = gv[hem_lp]
+                    rims.append({
+                        "label": "collar",
+                        "verts": rem_lp,
+                        "centroid": pr.mean(axis=0),
+                        "z_range_m": float(pr[:, 2].max() - pr[:, 2].min()),
+                    })
+                    rims.append({
+                        "label": "hem",
+                        "verts": hem_lp,
+                        "centroid": ph.mean(axis=0),
+                        "z_range_m": float(ph[:, 2].max() - ph[:, 2].min()),
+                    })
+                    continue
             label = "collar"
         elif abs(c[0] - cx) > lm["sh_x"] and c[2] > lm["pelvis_z"] - 0.10:
             label = "left_cuff" if c[0] > cx else "right_cuff"
@@ -464,7 +685,7 @@ def classify_zones(
             continue
         lp = r["verts"]
         ring = lp[gv[lp, 2] >= clav_z - 0.06]
-        plunge = lp[gv[lp, 2] < clav_z - 0.06]
+        plunge = lp[(gv[lp, 2] < clav_z - 0.06) & (gv[lp, 2] >= lm["pelvis_z"])]
         if len(plunge):
             zones[plunge] = "neckline_plunge"
         if len(ring):
@@ -538,8 +759,9 @@ def skirt_gravity_metrics(gv: np.ndarray, gn: np.ndarray, zones: np.ndarray, lm:
     hem = [rr for rr in rims if rr["label"] == "hem"]
     if hem:
         hv = np.concatenate([h["verts"] for h in hem])
-        out["hem_upward_normal_fraction"] = round(float(np.mean(gn[hv, 2] > 0.55)), 4)
-        out["hem_z_range_m"] = round(float(gv[hv, 2].max() - gv[hv, 2].min()), 4)
+        if len(hv):
+            out["hem_upward_normal_fraction"] = round(float(np.mean(gn[hv, 2] > 0.55)), 4)
+            out["hem_z_range_m"] = round(float(gv[hv, 2].max() - gv[hv, 2].min()), 4)
     return out
 
 
@@ -561,25 +783,41 @@ def run_garment_fit_optics(
     render_strip: bool = True,
     max_samples: int = 160000,
     title: str = "",
+    front_axis: str = "-Y",
 ) -> dict[str, Any]:
     style = style if style in GARMENT_STYLE_PRESETS else "fitted"
     preset = GARMENT_STYLE_PRESETS[style]
-    gv0, gt0 = world_mesh_arrays(garment_objs)
-    bv0, bt0 = world_mesh_arrays(collect_body_meshes(body_objs))
-    report: dict[str, Any] = {"garment_style": style, "flags": [], "warnings": []}
+    active_support = tuple(z for z in SUPPORT_ZONES if z in preset)
+    front_axis_norm = (front_axis or "-Y").upper()
+    to_can = _yaw_mat(-BASE_YAW.get(front_axis_norm, 0.0))
+    from_can = to_can.T
+
+    gv0, gt0, bad_gv = _world_mesh_arrays_checked(garment_objs)
+    bv0, bt0, bad_bv = _world_mesh_arrays_checked(collect_body_meshes(body_objs))
+    report: dict[str, Any] = {"garment_style": style, "front_axis": front_axis_norm, "flags": [], "warnings": []}
+    if bad_gv > 0 or bad_bv > 0:
+        report["flags"].append(
+            f"GARMENT_FIT_NON_FINITE_VERTICES (stripped {bad_gv} garment / {bad_bv} body NaN/Inf vertices)"
+        )
     if len(gv0) == 0 or len(bv0) == 0 or len(bt0) == 0:
         report["flags"].append("GARMENT_FIT_EMPTY_INPUT (garment or reference body has 0 vertices or body has 0 triangles)")
         report["status"] = "FAIL"
         return report
 
-    gv, gt, _ = weld(gv0, gt0)
+    gv0_can = gv0 @ to_can.T
+    bv0_can = bv0 @ to_can.T
+    gv, gt, _ = weld(gv0_can, gt0)
+    if len(gv) == 0:
+        report["flags"].append("GARMENT_FIT_EMPTY_INPUT (garment has 0 finite vertices after welding)")
+        report["status"] = "FAIL"
+        return report
     gn = vertex_normals(gv, gt)
-    body = BodyField(bv0, bt0)
-    if len(body.t) == 0:
+    body = BodyField(bv0_can, bt0)
+    if len(body.v) == 0 or len(body.t) == 0:
         report["flags"].append("GARMENT_FIT_EMPTY_INPUT (reference body has 0 non-degenerate triangles after welding)")
         report["status"] = "FAIL"
         return report
-    lm = compute_landmarks(body.v, armature_obj, landmarks_json)
+    lm = compute_landmarks(body.v, armature_obj, landmarks_json, to_can=to_can)
     report["landmark_source"] = lm["source"]
     report["landmarks_m"] = {k: (round(v, 4) if isinstance(v, float) else v) for k, v in lm.items() if not k.startswith("_") and k not in ("arm_l", "arm_r")}
     report["garment_vertex_count"] = int(len(gv))
@@ -606,7 +844,7 @@ def run_garment_fit_optics(
     clear[query_idx] = c_q
     near[query_idx] = n_q
     bnrm[query_idx] = bn_q
-    have = ~np.isnan(clear)
+    have = np.isfinite(clear)
 
     zones = classify_zones(gv, bnrm, lm, rims)
     zones[~have] = "unsampled"
@@ -618,7 +856,7 @@ def run_garment_fit_optics(
 
     far_fail = far_frac_eval > 0.35
     if far_fail and style in ("cape", "robe") and abs(dx) <= 0.05:
-        sup_mask = have & np.isin(zones, SUPPORT_ZONES)
+        sup_mask = have & np.isin(zones, active_support)
         if (
             int(sup_mask.sum()) >= 3
             and float(np.median(np.abs(clear[sup_mask]))) <= 50.0
@@ -646,11 +884,14 @@ def run_garment_fit_optics(
     # Zone metrics
     zone_rows: dict[str, Any] = {}
     over_bound = np.zeros(len(gv), dtype=bool)
-    is_support = np.isin(zones, SUPPORT_ZONES)
+    is_support = np.isin(zones, active_support)
     for zname in ALL_ZONES:
         m = have & (zones == zname)
         st = _stats(clear[m])
-        st["kind"] = "support" if zname in SUPPORT_ZONES else ("ease" if zname in EASE_ZONES else ("drape" if zname in DRAPE_ZONES else "report_only"))
+        st["kind"] = (
+            "support" if zname in active_support
+            else ("report_only" if zname in SUPPORT_ZONES else ("ease" if zname in EASE_ZONES else ("drape" if zname in DRAPE_ZONES else "report_only")))
+        )
         rule = preset.get(zname)
         st["poke_vert_count"] = int((m & (clear < 0)).sum())
         if rule and st["n"] > 0:
@@ -658,11 +899,15 @@ def run_garment_fit_optics(
             val = st.get(f"{metric}_mm")
             st["bound"] = {"metric": metric, "max_mm": bound, "severity": sev}
             hov = m & (clear > bound)
-            if zname in SUPPORT_ZONES:
+            if zname in active_support:
                 over_bound |= hov
             st["over_bound_vert_count"] = int(hov.sum())
-            st["status"] = "PASS" if (val is not None and val <= bound) else sev
-            if val is not None and val > bound:
+            if val is None or not math.isfinite(val):
+                st["status"] = "UNKNOWN"
+            elif val <= bound:
+                st["status"] = "PASS"
+            else:
+                st["status"] = sev
                 token = FLAG_TOKEN_FOR_ZONE.get(zname, f"GARMENT_{zname.upper()}_BOUND")
                 msg = f"{token} ({zname} {metric} {val:.1f} mm > {bound:.1f} mm; {int(hov.sum())} verts over bound)"
                 (report["flags"] if sev == "FAIL" else report["warnings"]).append(msg)
@@ -673,16 +918,20 @@ def run_garment_fit_optics(
     rim_rows = []
     for r in rims:
         lp = r["verts"]
-        vals = clear[lp]
-        vals = vals[~np.isnan(vals)]
-        row = {"label": r["label"], "vert_count": int(len(lp)), "centroid_m": [round(float(c), 4) for c in r["centroid"]], **_stats(vals)}
+        raw_vals = clear[lp]
+        fin_mask = np.isfinite(raw_vals)
+        vals = raw_vals[fin_mask]
+        c_world = from_can @ np.asarray(r["centroid"], dtype=np.float64)
+        row = {"label": r["label"], "vert_count": int(len(lp)), "centroid_m": [round(float(c), 4) for c in c_world], **_stats(vals)}
         if len(vals):
-            w = lp[np.nanargmax(clear[lp])]
-            row["worst_gap_location_m"] = [round(float(c), 4) for c in gv[w]]
+            fin_lp = lp[fin_mask]
+            w = fin_lp[int(np.argmax(vals))]
+            w_world = from_can @ gv[w]
+            row["worst_gap_location_m"] = [round(float(c), 4) for c in w_world]
         if r["label"] == "collar":
             ring = lp[gv[lp, 2] >= lm["clav_z"] - 0.06]
             rv = clear[ring]
-            rv = rv[~np.isnan(rv)]
+            rv = rv[np.isfinite(rv)]
             row["support_ring_vert_count"] = int(len(rv))
             row["support_ring_p95_mm"] = _r(_q(rv, 95)) if len(rv) else None
             row["support_ring_p50_mm"] = _r(_q(rv, 50)) if len(rv) else None
@@ -698,12 +947,12 @@ def run_garment_fit_optics(
     sup_vals = np.where(have & is_support, clear, -np.inf)
     if np.isfinite(sup_vals).any() and sup_vals.max() > -np.inf:
         wi = int(np.argmax(sup_vals))
-        report["worst_floating_world_location_m"] = [round(float(c), 4) for c in gv[wi]]
+        report["worst_floating_world_location_m"] = [round(float(c), 4) for c in (from_can @ gv[wi])]
         report["worst_floating_clearance_mm"] = _r(clear[wi])
         report["worst_floating_zone"] = str(zones[wi])
     if poke_mask.any():
-        pi = int(np.nanargmin(np.where(have, clear, np.inf)))
-        report["worst_poke_world_location_m"] = [round(float(c), 4) for c in gv[pi]]
+        pi = int(np.argmin(np.where(have, clear, np.inf)))
+        report["worst_poke_world_location_m"] = [round(float(c), 4) for c in (from_can @ gv[pi])]
         report["worst_poke_clearance_mm"] = _r(clear[pi])
         report["worst_poke_zone"] = str(zones[pi])
 
@@ -713,11 +962,12 @@ def run_garment_fit_optics(
     # Poke-through rules (two-sided: penetration FAIL + contact-too-tight WARN)
     gmin = report["global"].get("min_mm")
     if poke_frac > POKE_FAIL_FRACTION or int(deep_mask.sum()) >= 3:
+        gmin_txt = f"{gmin:.1f} mm" if (gmin is not None and math.isfinite(gmin)) else "N/A"
         report["flags"].append(
-            f"GARMENT_BODY_POKE_THROUGH ({poke_mask.sum()} verts / {poke_frac * 100:.2f}% inside body; min {gmin:.1f} mm; "
+            f"GARMENT_BODY_POKE_THROUGH ({poke_mask.sum()} verts / {poke_frac * 100:.2f}% inside body; min {gmin_txt}; "
             f"{int(deep_mask.sum())} verts deeper than {abs(POKE_FAIL_DEPTH_MM):.0f} mm)"
         )
-    elif gmin is not None and gmin < CONTACT_TIGHT_WARN_MM:
+    elif gmin is not None and math.isfinite(gmin) and gmin < CONTACT_TIGHT_WARN_MM:
         report["warnings"].append(f"GARMENT_CONTACT_TOO_TIGHT (min clearance {gmin:.2f} mm < {CONTACT_TIGHT_WARN_MM:.1f} mm; UE skinning clip risk)")
 
     # Drape sanity: unbelted tunics/robes should bridge from the bust apex, not shrink-wrap the ribcage
@@ -743,7 +993,8 @@ def run_garment_fit_optics(
     if render_strip and out_dir is not None:
         try:
             strip = render_garment_fit_strip(
-                gv, gt, clear, near, zones, over_bound, body, lm, report, Path(out_dir), title=title
+                gv, gt, clear, near, zones, over_bound, body, lm, report, Path(out_dir),
+                title=title, support_zones=active_support, to_can=to_can,
             )
             report["strip_path"] = str(strip)
         except Exception as exc:  # never let a diagnostic render kill the metrics
@@ -773,10 +1024,16 @@ def summarize_for_prep(report: dict[str, Any]) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 # Diagnostic strip: Row 1 cutaway slices (pure NumPy) + Row 2 3D heatmap (Workbench)
 # ---------------------------------------------------------------------------
-def clearance_colors(clear: np.ndarray, zones: np.ndarray, over_bound: np.ndarray) -> np.ndarray:
+def clearance_colors(
+    clear: np.ndarray,
+    zones: np.ndarray,
+    over_bound: np.ndarray,
+    support_zones: tuple[str, ...] = SUPPORT_ZONES,
+) -> np.ndarray:
     col = np.empty((len(clear), 3), dtype=np.float32)
-    c = np.nan_to_num(clear, nan=1e6)
-    support = np.isin(zones, SUPPORT_ZONES)
+    fin = np.isfinite(clear)
+    c = np.where(fin, clear, 1e6)
+    support = np.isin(zones, support_zones)
     col[:] = COL_DRAPE
     col[c <= 30.0] = COL_EASE
     col[c <= 12.0] = COL_CONTACT
@@ -784,7 +1041,7 @@ def clearance_colors(clear: np.ndarray, zones: np.ndarray, over_bound: np.ndarra
     col[over_bound & support] = COL_HOVER
     col[c < 2.0] = COL_TIGHT
     col[c < 0.0] = COL_POKE
-    col[np.isnan(clear)] = (0.5, 0.5, 0.5)
+    col[~fin] = (0.5, 0.5, 0.5)
     return col
 
 
@@ -932,14 +1189,34 @@ def _draw_section_panel(
 def _render_heatmap_tiles(gv, gt, gcol, body: BodyField, tile_w: int, tile_h: int, out_dir: Path, marks: list) -> list[np.ndarray]:
     scene = bpy.context.scene
     sh = scene.display.shading
-    prev_engine = scene.render.engine
+    r = scene.render
+    im_set = r.image_settings
+    vs = scene.view_settings
+    prev_engine = r.engine
     prev_hidden = {o.name: o.hide_render for o in scene.objects}
     prev_cam = scene.camera
     prev = {
-        "rx": scene.render.resolution_x, "ry": scene.render.resolution_y, "pct": scene.render.resolution_percentage,
-        "transp": scene.render.film_transparent, "fmt": scene.render.image_settings.file_format,
-        "cm": scene.render.image_settings.color_mode, "vt": scene.view_settings.view_transform, "fp": scene.render.filepath,
-        "sh_light": sh.light, "sh_col": sh.color_type, "sh_shad": sh.show_shadows, "sh_cav": sh.show_cavity,
+        "rx": r.resolution_x,
+        "ry": r.resolution_y,
+        "pct": r.resolution_percentage,
+        "transp": r.film_transparent,
+        "use_border": r.use_border,
+        "use_crop": r.use_crop_to_border,
+        "use_comp": r.use_compositing,
+        "use_seq": r.use_sequencer,
+        "fmt": im_set.file_format,
+        "cm": im_set.color_mode,
+        "cd": im_set.color_depth,
+        "vt": vs.view_transform,
+        "look": vs.look,
+        "exp": vs.exposure,
+        "gamma": vs.gamma,
+        "curve": vs.use_curve_mapping,
+        "fp": r.filepath,
+        "sh_light": sh.light,
+        "sh_col": sh.color_type,
+        "sh_shad": sh.show_shadows,
+        "sh_cav": sh.show_cavity,
     }
     g_obj = None
     b_obj = None
@@ -974,23 +1251,33 @@ def _render_heatmap_tiles(gv, gt, gcol, body: BodyField, tile_w: int, tile_h: in
         scene.collection.objects.link(cam)
         scene.camera = cam
 
-        scene.render.engine = "BLENDER_WORKBENCH"
+        r.engine = "BLENDER_WORKBENCH"
         sh.light = "STUDIO"
         sh.color_type = "VERTEX"
         sh.show_shadows = False
         sh.show_cavity = False
-        scene.render.resolution_x = tile_w
-        scene.render.resolution_y = tile_h
-        scene.render.resolution_percentage = 100
-        scene.render.film_transparent = True
-        scene.render.image_settings.file_format = "PNG"
-        scene.render.image_settings.color_mode = "RGBA"
-        scene.view_settings.view_transform = "Standard"
+        r.resolution_x = tile_w
+        r.resolution_y = tile_h
+        r.resolution_percentage = 100
+        r.film_transparent = True
+        r.use_border = False
+        r.use_crop_to_border = False
+        r.use_compositing = False
+        r.use_sequencer = False
+        im_set.file_format = "PNG"
+        im_set.color_mode = "RGBA"
+        im_set.color_depth = "8"
+        vs.view_transform = "Standard"
+        vs.look = "None"
+        vs.exposure = 0.0
+        vs.gamma = 1.0
+        vs.use_curve_mapping = False
 
         allv = np.concatenate([gv, body.v[body.v[:, 2] >= gv[:, 2].min() - 0.05]])
         lo, hi = allv.min(axis=0), allv.max(axis=0)
         c = 0.5 * (lo + hi)
         ext = hi - lo
+        cam_dist = max(5.0, float(np.linalg.norm(ext)) * 2.0)
         views = [
             ("FRONT", np.array([0.0, -1.0, 0.0]), np.array([0.0, 0.0, 1.0])),
             ("LEFT SIDE", np.array([1.0, 0.0, 0.0]), np.array([0.0, 0.0, 1.0])),
@@ -1006,10 +1293,11 @@ def _render_heatmap_tiles(gv, gt, gcol, body: BodyField, tile_w: int, tile_h: in
             else:
                 horiz = ext[0] if label != "LEFT SIDE" else ext[1]
                 span = max(ext[2], horiz * tile_h / tile_w) * 1.06
+            span = max(float(span), 1e-3)
             cam_data.ortho_scale = span
             cam_data.clip_start = 0.01
-            cam_data.clip_end = 20.0
-            cam_pos = c + back_dir * 5.0
+            cam_data.clip_end = cam_dist * 4.0
+            cam_pos = c + back_dir * cam_dist
             cam.location = Vector(cam_pos)
             if label == "OVERHEAD":
                 # Identity rotation = camera looks straight down -Z with +Y (garment back) at the top of the frame
@@ -1017,7 +1305,7 @@ def _render_heatmap_tiles(gv, gt, gcol, body: BodyField, tile_w: int, tile_h: in
             else:
                 cam.rotation_euler = Vector(-back_dir).to_track_quat("-Z", "Y").to_euler()
             fp = tmp / f"heat_{idx}.png"
-            scene.render.filepath = str(fp)
+            r.filepath = str(fp)
             bpy.ops.render.render(write_still=True)
             img = bpy.data.images.load(str(fp), check_existing=False)
             try:
@@ -1039,10 +1327,11 @@ def _render_heatmap_tiles(gv, gt, gcol, body: BodyField, tile_w: int, tile_h: in
             right = np.cross(up, back_dir) if label != "OVERHEAD" else np.array([1.0, 0.0, 0.0])
             cam_up = up if label != "OVERHEAD" else np.array([0.0, 1.0, 0.0])
             for pt, col in marks:
-                rel = np.asarray(pt) - c
+                rel = np.asarray(pt, dtype=np.float64) - c
                 px = tile_w * 0.5 + (rel @ right) / span * max(tile_w, tile_h)
                 py = tile_h * 0.5 - (rel @ cam_up) / span * max(tile_w, tile_h)
-                od.draw_ring(tile, px, py, 9, col, 3)
+                if math.isfinite(px) and math.isfinite(py):
+                    od.draw_ring(tile, px, py, 9, col, 3)
             od.draw_text(tile, label, 10, 8, (0.88, 0.91, 0.96), scale=2)
             tiles.append(tile.astype(np.float32))
         return tiles
@@ -1071,23 +1360,44 @@ def _render_heatmap_tiles(gv, gt, gcol, body: BodyField, tile_w: int, tile_h: in
             if o.name in prev_hidden:
                 o.hide_render = prev_hidden[o.name]
         scene.camera = prev_cam
-        scene.render.engine = prev_engine
+        r.engine = prev_engine
         sh.light = prev["sh_light"]
         sh.color_type = prev["sh_col"]
         sh.show_shadows = prev["sh_shad"]
         sh.show_cavity = prev["sh_cav"]
-        scene.render.resolution_x = prev["rx"]
-        scene.render.resolution_y = prev["ry"]
-        scene.render.resolution_percentage = prev["pct"]
-        scene.render.film_transparent = prev["transp"]
-        scene.render.image_settings.file_format = prev["fmt"]
-        scene.render.image_settings.color_mode = prev["cm"]
-        scene.view_settings.view_transform = prev["vt"]
-        scene.render.filepath = prev["fp"]
+        r.resolution_x = prev["rx"]
+        r.resolution_y = prev["ry"]
+        r.resolution_percentage = prev["pct"]
+        r.film_transparent = prev["transp"]
+        r.use_border = prev["use_border"]
+        r.use_crop_to_border = prev["use_crop"]
+        r.use_compositing = prev["use_comp"]
+        r.use_sequencer = prev["use_seq"]
+        im_set.file_format = prev["fmt"]
+        im_set.color_mode = prev["cm"]
+        im_set.color_depth = prev["cd"]
+        vs.view_transform = prev["vt"]
+        vs.look = prev["look"]
+        vs.exposure = prev["exp"]
+        vs.gamma = prev["gamma"]
+        vs.use_curve_mapping = prev["curve"]
+        r.filepath = prev["fp"]
 
 
 def render_garment_fit_strip(
-    gv, gt, clear, near, zones, over_bound, body: BodyField, lm: dict[str, Any], report: dict[str, Any], out_dir: Path, title: str = ""
+    gv,
+    gt,
+    clear,
+    near,
+    zones,
+    over_bound,
+    body: BodyField,
+    lm: dict[str, Any],
+    report: dict[str, Any],
+    out_dir: Path,
+    title: str = "",
+    support_zones: tuple[str, ...] = SUPPORT_ZONES,
+    to_can: np.ndarray | None = None,
 ) -> Path:
     out_dir.mkdir(parents=True, exist_ok=True)
     pw, ph = 512, 640
@@ -1097,7 +1407,7 @@ def render_garment_fit_strip(
     canvas = np.zeros((total_h, total_w, 3), dtype=np.float32)
     canvas[:] = 0.06
 
-    support = np.isin(zones, SUPPORT_ZONES).astype(np.float64)
+    support = np.isin(zones, support_zones).astype(np.float64)
     valid = np.isfinite(clear).astype(np.float64)
     clear_clean = np.where(np.isfinite(clear), clear, 0.0)
     attrs = np.concatenate([clear_clean[:, None], support[:, None], over_bound.astype(np.float64)[:, None], near, valid[:, None]], axis=1)
@@ -1150,12 +1460,13 @@ def render_garment_fit_strip(
     canvas[y : y + hdr_h] = 0.11
     od.draw_text(canvas, "ROW 2: 3D SIGNED-DISTANCE CLEARANCE HEATMAP (RINGS: MAGENTA = WORST SUPPORT HOVER, RED = WORST POKE)", 14, y + 7, (0.93, 0.94, 0.98), 2)
     y += hdr_h
-    gcol = clearance_colors(clear, zones, over_bound)
+    gcol = clearance_colors(clear, zones, over_bound, support_zones=support_zones)
+    tc = np.eye(3, dtype=np.float64) if to_can is None else np.asarray(to_can, dtype=np.float64)
     marks = []
     if report.get("worst_floating_world_location_m") and (report.get("worst_floating_clearance_mm") or 0) > 12.0:
-        marks.append((report["worst_floating_world_location_m"], COL_HOVER))
+        marks.append((tc @ np.asarray(report["worst_floating_world_location_m"], dtype=np.float64), COL_HOVER))
     if report.get("worst_poke_world_location_m"):
-        marks.append((report["worst_poke_world_location_m"], COL_POKE))
+        marks.append((tc @ np.asarray(report["worst_poke_world_location_m"], dtype=np.float64), COL_POKE))
     try:
         tiles = _render_heatmap_tiles(gv, gt, gcol, body, pw, ph, out_dir, marks)
         canvas[y : y + ph] = np.concatenate(tiles, axis=1)

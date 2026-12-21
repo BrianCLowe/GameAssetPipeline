@@ -55,6 +55,26 @@ def _import(path: str) -> list[bpy.types.Object]:
     return [o for o in bpy.context.scene.objects if o not in before]
 
 
+def _visible_non_boneshape_meshes(objs: list[bpy.types.Object]) -> list[bpy.types.Object]:
+    arms = [o for o in objs if o.type == "ARMATURE"]
+    bone_shapes = {
+        pb.custom_shape
+        for a in arms
+        if a.pose is not None
+        for pb in a.pose.bones
+        if pb.custom_shape is not None
+    }
+    return [
+        o
+        for o in objs
+        if o.type == "MESH"
+        and not o.hide_get()
+        and o.visible_get()
+        and o not in bone_shapes
+        and not any(c.name == "glTF_not_exported" for c in o.users_collection)
+    ]
+
+
 def _adjacency_blur(weights: np.ndarray, tris: np.ndarray, iters: int) -> np.ndarray:
     n = len(weights)
     e = np.concatenate([tris[:, [0, 1]], tris[:, [1, 2]], tris[:, [2, 0]]])
@@ -92,14 +112,21 @@ def main() -> None:
 
     bpy.ops.wm.read_factory_settings(use_empty=True)
     body_new = _import(args.ref_body)
-    body_meshes = gfo.collect_body_meshes(body_new)
+    body_visible = _visible_non_boneshape_meshes(body_new)
+    if not body_visible:
+        raise RuntimeError(f"--ref-body imported 0 visible non-boneshape mesh objects: {args.ref_body}")
+    body_meshes = gfo.collect_body_meshes(body_visible)
+    if not body_meshes:
+        raise RuntimeError(f"--ref-body yielded 0 body skin meshes after filtering: {args.ref_body}")
     body_arm = next((o for o in body_new if o.type == "ARMATURE"), None)
     bv0, bt0 = gfo.world_mesh_arrays(body_meshes)
     body = gfo.BodyField(bv0, bt0)
     lm = gfo.compute_landmarks(body.v, body_arm, None)
 
     g_new = _import(args.garment)
-    g_meshes = [o for o in g_new if o.type == "MESH"]
+    g_meshes = _visible_non_boneshape_meshes(g_new)
+    if not g_meshes:
+        raise RuntimeError(f"--garment imported 0 visible non-boneshape mesh objects: {args.garment}")
     bpy.ops.object.select_all(action="DESELECT")
     for o in g_meshes:
         o.select_set(True)

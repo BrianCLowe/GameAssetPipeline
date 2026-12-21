@@ -12,7 +12,7 @@ Usage (headless UnrealEditor-Cmd.exe):
 
 Optional env / CLI overrides:
   MH_REF_OUT_DIR / --out-dir
-  MH_FULLBODY_ASSET / --fullbody-asset
+  MH_FULLBODY_ASSET (or MH_REF_FULLBODY_PATH) / --fullbody-asset
   MH_TINA_ASSET / --tina-asset (optional secondary comparison body; empty by default)
 """
 
@@ -31,6 +31,7 @@ DEFAULT_OUT_DIR = REPO_ROOT / "output" / "metahuman_ref"
 DEFAULT_FULLBODY_ASSET = (
     "/Game/Fab/MetaHuman_Casual_Shorts_01/OA_ARCJ_SHORTS/BINDING/NewMetaHumanCharacter_FullBody"
 )
+ENV_EXAMPLE_FULLBODY_ASSET = "/Game/MetaHumans/Common/Face/NewMetaHumanCharacter_FullBody"
 DEFAULT_TINA_ASSET = ""
 
 LANDMARK_BONES = [
@@ -153,8 +154,13 @@ def parse_args() -> argparse.Namespace:
     )
     ap.add_argument(
         "--fullbody-asset",
-        default=os.environ.get("MH_FULLBODY_ASSET", DEFAULT_FULLBODY_ASSET),
-        help="UE asset path for the combined MetaHuman Body+Head SkeletalMesh (env: MH_FULLBODY_ASSET).",
+        default=os.environ.get("MH_FULLBODY_ASSET")
+        or os.environ.get("MH_REF_FULLBODY_PATH")
+        or DEFAULT_FULLBODY_ASSET,
+        help=(
+            "UE asset path for the combined MetaHuman Body+Head SkeletalMesh "
+            "(env: MH_FULLBODY_ASSET or MH_REF_FULLBODY_PATH; see .env.example)."
+        ),
     )
     ap.add_argument(
         "--tina-asset",
@@ -167,10 +173,29 @@ def parse_args() -> argparse.Namespace:
     return args
 
 
+def resolve_fullbody_asset_path(requested_path: str) -> str:
+    """Resolve fullbody asset path, checking .env.example fallback and warning clearly when missing."""
+    if unreal.EditorAssetLibrary.does_asset_exist(requested_path):
+        return requested_path
+    if requested_path == DEFAULT_FULLBODY_ASSET:
+        if unreal.EditorAssetLibrary.does_asset_exist(ENV_EXAMPLE_FULLBODY_ASSET):
+            unreal.log_warning(
+                f"[MH_REF] Fallback Fab MetaHuman asset '{DEFAULT_FULLBODY_ASSET}' not found; "
+                f"using standard MetaHuman path '{ENV_EXAMPLE_FULLBODY_ASSET}' (set MH_FULLBODY_ASSET to override)."
+            )
+            return ENV_EXAMPLE_FULLBODY_ASSET
+        unreal.log_warning(
+            f"[MH_REF] Default fallback Fab MetaHuman asset '{DEFAULT_FULLBODY_ASSET}' is missing in this project "
+            f"(and '{ENV_EXAMPLE_FULLBODY_ASSET}' was not found). "
+            "Set the MH_FULLBODY_ASSET environment variable (see .env.example) or pass --fullbody-asset."
+        )
+    return requested_path
+
+
 def main() -> None:
     args = parse_args()
     out_dir = Path(args.out_dir)
-    fullbody_asset = args.fullbody_asset
+    fullbody_asset = resolve_fullbody_asset_path(args.fullbody_asset)
     tina_asset = args.tina_asset
 
     out_dir.mkdir(parents=True, exist_ok=True)
