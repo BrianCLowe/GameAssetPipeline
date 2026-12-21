@@ -54,7 +54,7 @@
       "normal_deg": "angle between DSINE monocular normal prior of the aligned 2D ref face and the actual 3D camera-space normal AOV, warped with the same alignment, over the face hull.",
       "normal_relief_ratio": "mean normal tilt-from-camera of the 3D face / same for the DSINE prior (flat, relief-less geometry hidden under albedo -> <0.65).",
       "arcface_feat_norm": "raw (un-normalised) ArcFace feature norm = recognisability proxy (clean 23-26, melted ~17, faceless egg ~10-12).",
-      "hand": "mediapipe HandLandmarker (Tasks API) on hand ROI crops. finger_ratio = finger chain length / palm length (wrist->middle MCP), world landmarks."
+      "hand": "mediapipe HandLandmarker (Tasks API) on hand ROI crops. finger_ratio = finger chain length / palm length (wrist->middle MCP), world landmarks. hand_score_warn warns on low handedness confidence (MediaPipe 2-class Left/Right softmax is >=0.50 when detected)."
     },
     "realistic": {
       "det_score_warn": 0.70,
@@ -88,7 +88,7 @@
       "normal_relief_ratio_fail": 0.65,
       "arcface_feat_norm_warn": 18.0,
       "ref_feat_norm_warn": 18.0,
-      "hand_score_fail": 0.50,
+      "hand_score_warn": 0.50,
       "hand_finger_ratio_min": 0.35,
       "hand_finger_ratio_max": 2.10,
       "hand_tip_fuse_ratio": 0.06,
@@ -140,7 +140,7 @@
       "normal_relief_ratio_fail": 0.55,
       "arcface_feat_norm_warn": 15.0,
       "ref_feat_norm_warn": 15.0,
-      "hand_score_fail": 0.40,
+      "hand_score_warn": 0.40,
       "hand_finger_ratio_min": 0.25,
       "hand_finger_ratio_max": 2.35,
       "hand_tip_fuse_ratio": 0.04,

@@ -70,12 +70,25 @@ def _yaw_mat(deg: float) -> np.ndarray:
 
 
 def _find_bone(arm_objs, names) -> tuple[np.ndarray | None, np.ndarray | None]:
+    deps = None
+    try:
+        deps = bpy.context.evaluated_depsgraph_get()
+    except Exception:
+        deps = None
     for a in arm_objs:
+        eo = a.evaluated_get(deps) if deps is not None else a
+        mw = eo.matrix_world if eo is not None else a.matrix_world
+        pose = getattr(eo, "pose", None) if eo is not None else getattr(a, "pose", None)
+        if pose is not None and getattr(pose, "bones", None):
+            pbones = pose.bones
+            for n in names:
+                if n in pbones:
+                    pb = pbones[n]
+                    return np.array(mw @ pb.head), np.array(mw @ pb.tail)
         bones = {b.name: b for b in a.data.bones}
         for n in names:
             if n in bones:
                 b = bones[n]
-                mw = a.matrix_world
                 return np.array(mw @ b.head_local), np.array(mw @ b.tail_local)
     return None, None
 
@@ -117,6 +130,7 @@ def locate_regions(v_world: np.ndarray, arm_objs, front_axis: str) -> dict[str, 
         }
     )
     hands = {}
+    body_cx = float(np.median(v[:, 0]))
     for side, sgn in (("l", 1.0), ("r", -1.0)):
         hh, ht = _find_bone(arm_objs, _HAND_BONES[side])
         fh, _ = _find_bone(arm_objs, _FOREARM_BONES[side])
@@ -130,8 +144,8 @@ def locate_regions(v_world: np.ndarray, arm_objs, front_axis: str) -> dict[str, 
             band = v[(v[:, 2] > bmin[2] + 0.42 * h) & (v[:, 2] < bmin[2] + 0.78 * h)]
             if len(band) == 0:
                 continue
-            tip = band[np.argmax(sgn * band[:, 0])]
-            if sgn * tip[0] < 0.18 * h:
+            tip = band[np.argmax(sgn * (band[:, 0] - body_cx))]
+            if sgn * (tip[0] - body_cx) < 0.18 * h:
                 continue  # arms down/at sides: no clear A-pose tip
             near = band[np.linalg.norm(band - tip, axis=1) < 0.09]
             hands[side] = {"center": near.mean(axis=0).tolist(), "source": "arm_tip"}
@@ -163,11 +177,19 @@ def best_mirror_symmetry(bvh: BVHTree, pts: np.ndarray, cx0: float, pivot: np.nd
     best = (np.inf, cx0, 0.0)
     for dx in np.arange(-0.010, 0.0101, 0.0025):
         for yaw in np.arange(-8.0, 8.01, 2.0):
-            med = float(np.nanmedian(_mirror_dists(bvh, coarse, cx0 + dx, yaw, pivot)))
+            md = _mirror_dists(bvh, coarse, cx0 + dx, yaw, pivot)
+            valid_md = md[~np.isnan(md)]
+            if len(valid_md) == 0:
+                continue
+            med = float(np.median(valid_md))
             if med < best[0]:
                 best = (med, cx0 + dx, yaw)
+    if not math.isfinite(best[0]):
+        return {}
     d = _mirror_dists(bvh, pts, best[1], best[2], pivot)
     d = d[~np.isnan(d)]
+    if len(d) == 0:
+        return {}
     return {
         "p50_mm": round(float(np.percentile(d, 50)), 3),
         "p95_mm": round(float(np.percentile(d, 95)), 3),
@@ -220,13 +242,35 @@ def _masked_blur(img: np.ndarray, mask: np.ndarray, sigma_px: float) -> np.ndarr
     return num / np.maximum(den, 1e-6)
 
 
-def face_heightfield_metrics(bvh: BVHTree, info: dict[str, Any], to_can: np.ndarray, step_m: float = 0.001) -> dict[str, Any]:
-    hmin = np.array(info["head_min"])
-    hmax = np.array(info["head_max"])
-    cx = info.get("mirror_cx", info["head_center_x"])
-    half_w = max(abs(hmax[0] - cx), abs(cx - hmin[0]))
-    xs = np.arange(cx - half_w, cx + half_w + 1e-9, step_m)
-    zs = np.arange(hmax[2], hmin[2] - 1e-9, -step_m)
+def face_heightfield_metrics(
+    bvh: BVHTree,
+    info: dict[str, Any],
+    to_can: np.ndarray,
+    step_m: float = 0.001,
+    max_dim: int = 512,
+) -> dict[str, Any]:
+    hmin = np.array(info["head_min"], dtype=np.float64)
+    hmax = np.array(info["head_max"], dtype=np.float64)
+    head_h = float(hmax[2] - hmin[2])
+    if not math.isfinite(head_h) or head_h < 0.05 or head_h > 1.0:
+        return {
+            "skipped": f"head height {head_h:.4f} m outside metric bounds [0.05, 1.0] m (unscaled mesh?)",
+            "grid_px": [0, 0],
+            "step_mm": round(step_m * 1000.0, 4),
+        }
+    cx = float(info.get("mirror_cx", info["head_center_x"]))
+    half_w = float(max(abs(hmax[0] - cx), abs(cx - hmin[0])))
+    span = max(2.0 * half_w, head_h)
+    if span <= 1e-6:
+        return {"skipped": "degenerate head bounding box", "grid_px": [0, 0], "step_mm": round(step_m * 1000.0, 4)}
+    eff_step = max(float(step_m), span / float(max(max_dim - 1, 1)))
+    half_n = max(1, int(math.ceil(half_w / eff_step)))
+    if 2 * half_n + 1 > max_dim:
+        half_n = max(1, (max_dim - 1) // 2)
+        eff_step = half_w / float(half_n)
+    xs = cx + np.arange(-half_n, half_n + 1, dtype=np.float64) * eff_step
+    nz = max(2, min(max_dim, int(math.floor(head_h / eff_step)) + 1))
+    zs = hmax[2] - np.arange(nz, dtype=np.float64) * eff_step
     y0 = info["face_front_y"] - 0.06
     depth = np.full((len(zs), len(xs)), np.nan)
     from_can = to_can.T
@@ -239,13 +283,13 @@ def face_heightfield_metrics(bvh: BVHTree, info: dict[str, Any], to_can: np.ndar
             if hit[0] is not None:
                 depth[i, j] = hit[3]
     valid = ~np.isnan(depth)
-    out: dict[str, Any] = {"grid_px": [int(len(zs)), int(len(xs))], "step_mm": step_m * 1000.0}
+    out: dict[str, Any] = {"grid_px": [int(len(zs)), int(len(xs))], "step_mm": round(eff_step * 1000.0, 4)}
     if valid.sum() < 500:
         return out
     dmm = np.nan_to_num(depth) * 1000.0
-    sp = 1.0 / (step_m * 1000.0)  # px per mm
+    sp = 1.0 / (eff_step * 1000.0)  # px per mm
     # Reject depth jumps (eyelash cards, nostril/eyelid edges) before filtering
-    gy0, gx0 = np.gradient(dmm, step_m * 1000.0)
+    gy0, gx0 = np.gradient(dmm, eff_step * 1000.0)
     raw_slope = np.hypot(gx0, gy0)
     smooth_valid = valid & (raw_slope < 2.2)
     # 4th-order biharmonic high-pass (I - G_2.5mm)(I - G_7.5mm) d: vanishes on smooth quadratic surfaces
@@ -254,11 +298,12 @@ def face_heightfield_metrics(bvh: BVHTree, info: dict[str, Any], to_can: np.ndar
     lap = (dmm - g_lo) * smooth_valid
     biharm = lap - _masked_blur(lap, smooth_valid, 7.5 * sp)
     g_macro = _masked_blur(dmm, smooth_valid, 6.0 * sp)
-    gy, gx = np.gradient(g_macro, step_m * 1000.0)
+    gy, gx = np.gradient(g_macro, eff_step * 1000.0)
     slope = np.hypot(gx, gy)
     core = smooth_valid.copy()
     for _ in range(5):
-        core = core & np.roll(core, 1, 0) & np.roll(core, -1, 0) & np.roll(core, 1, 1) & np.roll(core, -1, 1)
+        p = np.pad(core, 1, mode="constant", constant_values=False)
+        core = core & p[:-2, 1:-1] & p[2:, 1:-1] & p[1:-1, :-2] & p[1:-1, 2:]
     frontal = core & (slope < 1.0)  # < 45 deg from the view axis
     # Skin bands in head-box fractions (v from top, u from mirror plane), excluding eyes/lips/nostrils
     hh, ww = depth.shape
@@ -336,7 +381,20 @@ class _RoiStudio:
         self.prev_cam = sc.camera
         self.prev_world = sc.world
         r = sc.render
-        self.prev = (r.engine, r.resolution_x, r.resolution_y, r.resolution_percentage, r.film_transparent, r.filepath)
+        im_set = r.image_settings
+        vs = sc.view_settings
+        self.prev = (
+            r.engine,
+            r.resolution_x,
+            r.resolution_y,
+            r.resolution_percentage,
+            r.film_transparent,
+            r.filepath,
+            r.use_border,
+        )
+        self.prev_img = (im_set.file_format, im_set.color_mode, im_set.color_depth)
+        self.prev_view = (vs.view_transform, vs.look, vs.exposure, vs.gamma, vs.use_curve_mapping)
+        self.prev_cycles = None
         keep = set(o.name for o in mesh_objs)
         for o in sc.objects:
             if o.name not in keep and o.type in ("MESH", "LIGHT", "CURVE", "SURFACE", "META", "FONT", "VOLUME", "GPENCIL", "GREASEPENCIL"):
@@ -348,18 +406,27 @@ class _RoiStudio:
         except Exception:
             pass
         r.engine = "CYCLES"
+        if hasattr(sc, "cycles"):
+            self.prev_cycles = (sc.cycles.device, sc.cycles.samples, sc.cycles.use_denoising)
         try:
             cprefs = bpy.context.preferences.addons["cycles"].preferences
+            found_gpu = False
             for dtype in ("OPTIX", "CUDA"):
-                cprefs.compute_device_type = dtype
-                cprefs.get_devices()
+                try:
+                    cprefs.compute_device_type = dtype
+                    cprefs.get_devices()
+                except Exception:
+                    continue
                 ok = False
                 for d in cprefs.devices:
                     d.use = d.type == dtype
                     ok = ok or d.use
                 if ok:
                     sc.cycles.device = "GPU"
+                    found_gpu = True
                     break
+            if not found_gpu:
+                sc.cycles.device = "CPU"
         except Exception:
             sc.cycles.device = "CPU"
         sc.cycles.samples = samples
@@ -368,10 +435,15 @@ class _RoiStudio:
         r.resolution_y = ROI_RES
         r.resolution_percentage = 100
         r.film_transparent = True
-        r.image_settings.file_format = "PNG"
-        r.image_settings.color_mode = "RGBA"
-        sc.view_settings.view_transform = "Standard"
-        sc.view_settings.look = "None"
+        r.use_border = False
+        im_set.file_format = "PNG"
+        im_set.color_mode = "RGBA"
+        im_set.color_depth = "8"
+        vs.view_transform = "Standard"
+        vs.look = "None"
+        vs.exposure = 0.0
+        vs.gamma = 1.0
+        vs.use_curve_mapping = False
         self.world = bpy.data.worlds.new("_ROI_World")
         sc.world = self.world
         self.bg = self.world.node_tree.nodes.get("Background")
@@ -477,7 +549,21 @@ class _RoiStudio:
         sc.world = self.prev_world
         bpy.data.worlds.remove(self.world)
         r = sc.render
-        r.engine, r.resolution_x, r.resolution_y, r.resolution_percentage, r.film_transparent, r.filepath = self.prev
+        (
+            r.engine,
+            r.resolution_x,
+            r.resolution_y,
+            r.resolution_percentage,
+            r.film_transparent,
+            r.filepath,
+            r.use_border,
+        ) = self.prev
+        im_set = r.image_settings
+        im_set.file_format, im_set.color_mode, im_set.color_depth = self.prev_img
+        vs = sc.view_settings
+        vs.view_transform, vs.look, vs.exposure, vs.gamma, vs.use_curve_mapping = self.prev_view
+        if self.prev_cycles is not None and hasattr(sc, "cycles"):
+            sc.cycles.device, sc.cycles.samples, sc.cycles.use_denoising = self.prev_cycles
 
 
 def _save_rgba(rgba: np.ndarray, path: Path) -> None:
@@ -491,20 +577,49 @@ def _save_rgba(rgba: np.ndarray, path: Path) -> None:
     bpy.data.images.remove(img)
 
 
-def _swap_materials(mesh_objs, mat_or_none):
-    """mat_or_none=None restores originals (stored on first call)."""
+def _snapshot_materials(mesh_objs) -> dict[str, Any]:
+    """Snapshot all original Material references across all mesh datablocks and object slots BEFORE any mutation."""
+    data_orig: dict[Any, list[Any]] = {}
+    obj_slots: dict[Any, list[tuple[str, Any]]] = {}
+    appended_meshes: list[Any] = []
     for o in mesh_objs:
-        if "_roi_orig" not in o.keys():
-            o["_roi_orig"] = [s.material.name if s.material else "" for s in o.material_slots]
-            if len(o.material_slots) == 0:
-                o.data.materials.append(None)
-                o["_roi_orig"] = [""]
-        for i, s in enumerate(o.material_slots):
-            if mat_or_none is None:
-                nm = o["_roi_orig"][i] if i < len(o["_roi_orig"]) else ""
-                s.material = bpy.data.materials.get(nm) if nm else None
-            else:
+        if o.data not in data_orig:
+            data_orig[o.data] = list(o.data.materials)
+        obj_slots[o] = [(s.link, s.material) for s in o.material_slots]
+    for mesh_data, orig_mats in data_orig.items():
+        if len(orig_mats) == 0:
+            mesh_data.materials.append(None)
+            appended_meshes.append(mesh_data)
+    return {"data_orig": data_orig, "obj_slots": obj_slots, "appended_meshes": appended_meshes}
+
+
+def _swap_materials(mesh_objs, mat_or_none, snapshot: dict[str, Any]):
+    """Apply an override material or restore original PBR materials from `snapshot` (safe for shared Mesh datablocks)."""
+    if mat_or_none is None:
+        for mesh_data, orig_mats in snapshot["data_orig"].items():
+            for i, orig_m in enumerate(orig_mats):
+                if i < len(mesh_data.materials):
+                    mesh_data.materials[i] = orig_m
+        for mesh_data in snapshot["appended_meshes"]:
+            if len(mesh_data.materials) > 0:
+                mesh_data.materials[0] = None
+        for o, slots in snapshot["obj_slots"].items():
+            for i, (lnk, orig_m) in enumerate(slots):
+                if i < len(o.material_slots):
+                    o.material_slots[i].link = lnk
+                    if lnk == "OBJECT":
+                        o.material_slots[i].material = orig_m
+    else:
+        for o in mesh_objs:
+            for s in o.material_slots:
                 s.material = mat_or_none
+
+
+def _restore_materials(mesh_objs, snapshot: dict[str, Any]) -> None:
+    """Restore all original materials and remove temporary slots appended to material-less meshes."""
+    _swap_materials(mesh_objs, None, snapshot)
+    for mesh_data in snapshot["appended_meshes"]:
+        mesh_data.materials.clear()
 
 
 def render_roi_tiles(mesh_objs, info: dict[str, Any], out_dir: Path, samples: int = 32) -> dict[str, Any]:
@@ -518,12 +633,13 @@ def render_roi_tiles(mesh_objs, info: dict[str, Any], out_dir: Path, samples: in
     dist = (head_h * 1.30 * 0.5) / math.tan(fov * 0.5)
     studio = _RoiStudio(mesh_objs, samples)
     mats = {"clay": _mat_clay(), "matcap": _mat_matcap(), "normal": _mat_cam_normal()}
+    mat_snapshot = _snapshot_materials(mesh_objs)
     manifest: dict[str, Any] = {"resolution": ROI_RES, "lens_mm": 85.0, "normal_convention": "camera_space_opengl_+X_right_+Y_up_+Z_to_camera", "face": {}, "hands": {}, "collar_bust": {}}
     tiles: dict[str, np.ndarray] = {}
     try:
         studio.build_lights(dist)
         for pass_name in FACE_PASSES:
-            _swap_materials(mesh_objs, mats.get(pass_name))
+            _swap_materials(mesh_objs, mats.get(pass_name), mat_snapshot)
             studio.set_pass(pass_name)
             for key, yaw, _ in FACE_VIEWS:
                 studio.aim(center, yaw, 4.0, dist, to_world)
@@ -536,7 +652,7 @@ def render_roi_tiles(mesh_objs, info: dict[str, Any], out_dir: Path, samples: in
             yaw = 62.0 if side == "l" else -62.0
             hd = (0.26 * 0.5) / math.tan(fov * 0.5)
             for pass_name in ("clay", "pbr"):
-                _swap_materials(mesh_objs, mats.get(pass_name))
+                _swap_materials(mesh_objs, mats.get(pass_name), mat_snapshot)
                 studio.set_pass(pass_name)
                 studio.aim(c, yaw, 10.0, hd, to_world)
                 p = roi_dir / f"hand_{side}_{pass_name}.png"
@@ -546,17 +662,14 @@ def render_roi_tiles(mesh_objs, info: dict[str, Any], out_dir: Path, samples: in
         cb = np.array([center[0], 0.5 * (hmin[1] + hmax[1]), hmin[2] - 0.12 * info["height_m"] / 1.7])
         cd = (0.42 * 0.5) / math.tan(fov * 0.5)
         for pass_name in ("clay", "pbr"):
-            _swap_materials(mesh_objs, mats.get(pass_name))
+            _swap_materials(mesh_objs, mats.get(pass_name), mat_snapshot)
             studio.set_pass(pass_name)
             studio.aim(cb, 0.0, 6.0, cd, to_world)
             p = roi_dir / f"collar_bust_{pass_name}.png"
             tiles[f"collar_bust_{pass_name}"] = studio.render(p, backdrop=True)
             manifest["collar_bust"][pass_name] = p.name
     finally:
-        _swap_materials(mesh_objs, None)
-        for o in mesh_objs:
-            if "_roi_orig" in o.keys():
-                del o["_roi_orig"]
+        _restore_materials(mesh_objs, mat_snapshot)
         studio.close()
         for m in mats.values():
             bpy.data.materials.remove(m)
@@ -635,9 +748,11 @@ def run_character_roi_optics(
 ) -> dict[str, Any]:
     v0, t0 = gfo.world_mesh_arrays(mesh_objs)
     res: dict[str, Any] = {"evaluated": False}
-    if len(v0) == 0:
+    if len(v0) == 0 or len(t0) == 0:
         return res
     vw, tw, inv = gfo.weld(v0, t0)
+    if len(vw) == 0 or len(tw) == 0:
+        return res
     info = locate_regions(vw, arm_objs, front_axis)
     res["head_source"] = info.get("head_source")
     res["has_head"] = bool(info.get("has_head"))
@@ -659,9 +774,12 @@ def run_character_roi_optics(
         hc = vc[hmask]
         front_half = hc[:, 1] <= (0.5 * (info["head_min"][1] + info["head_max"][1]))
         face_pts = hc[front_half]
-        fsel = rng.choice(len(face_pts), size=min(3000, len(face_pts)), replace=False)
-        pivot_f = np.array(info["head_center"])
-        face_sym = best_mirror_symmetry_canonical(bvh, vw, face_pts[fsel], info["head_center_x"], pivot_f, to_can)
+        if len(face_pts) > 0:
+            fsel = rng.choice(len(face_pts), size=min(3000, len(face_pts)), replace=False)
+            pivot_f = np.array(info["head_center"])
+            face_sym = best_mirror_symmetry_canonical(bvh, vw, face_pts[fsel], info["head_center_x"], pivot_f, to_can)
+        else:
+            face_sym = {}
         res["face_3d_symmetry"] = face_sym
         res["face_3d_symmetry_p95_mm"] = face_sym.get("p95_mm")
         info["mirror_cx"] = face_sym.get("plane_x_m", info["head_center_x"])

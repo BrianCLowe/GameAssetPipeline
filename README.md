@@ -8,18 +8,24 @@ Reusable 3D art, PBR polish, **Data Optics** (deterministic multi-buffer & pixel
 GameAssetPipeline/
 ├── README.md
 ├── .env.example                          # API key template (FAL_KEY, ELEVENLABS_API_KEY)
+├── docs/
+│   └── agent-data-optics-plan.md         # 3-repo Agent Data Optics architecture, calibration & implementation plan
 ├── skills/
 │   ├── ue-3d-asset-pipeline/SKILL.md          # Multi-view turnarounds, fal.ai/ComfyUI 3D, Blender 5.3, UE 5.9 import & Data Optics
 │   ├── artcraft-data-optics/SKILL.md          # Data Optics for MaterialCraft, TextureCraft, VectorCraft, 2D I2I Edit-Drift & Turnarounds
 │   ├── ue-modular-seams-and-metahuman/SKILL.md # UE 5.6-5.9 modular character, MetaHuman BlendableBody, outfit & glTF seam runbook
 │   └── game-sfx-pipeline/SKILL.md             # ElevenLabs v3 PCM, atomic prompts, RMS mastering & listening QA
 ├── scripts/
-│   ├── data_optics.py                    # Unified Data Optics CLI router across all 8 2D, UI, ArtCraft, Blender 3D & UE 5.9 GPU lenses
+│   ├── data_optics.py                    # Unified Data Optics CLI router across all 9 2D, UI, ArtCraft, Blender 3D, UE 5.9 GPU & Tier-2 lenses
 │   ├── run_flux3_character.py            # Local RTX 4090 FLUX.3 Klein 2K Front & 1-page turnaround generator
 │   ├── run_tatami_pbr.py                 # Local RTX 4090 Comfy Tatami seamless PBR generator + Data Optics + MaterialCraft handoff
 │   ├── slice_turnaround_upscale.py       # Stage 3 cyclorama turnaround slicer, 4x-UltraSharp upscaler & baseline QA
 │   ├── run_fal_3d.py                     # Paid fal.ai 3D runner (Tripo H3.1 MV, Hunyuan 3.6 MV, Rodin, Meshy)
 │   ├── mesh_qa_inspect.py                # Data Optics (`mesh` / Gate 1): Blender 5.3 topology, PBR mud, AOVs & 2D Ref IoU/Z-calipers
+│   ├── garment_fit_optics.py             # Tier-1 two-sided garment clearance, collar rim gap & cutaway strip module
+│   ├── character_roi_optics.py           # Tier-1 Face/Hand/Collar ROI auto-zoom, glossy matcap & 3D mirror symmetry
+│   ├── optics_draw.py                    # Shared PNG/heatmap/annotation drawing helpers
+│   ├── optics_thresholds.json            # Empirically calibrated Tier-1/Tier-2 WARN/FAIL thresholds
 │   ├── ue_gpu_asset_qa.py                # Data Optics (`ue_gpu` / Gate 2): UE 5.9 D3D12 float32 G-Buffer, pinhole, HDR & GPU motion
 │   ├── ue_export_metahuman_ref.py        # UE 5.9 headless MetaHuman CombinedSkelMesh + bone landmark exporter
 │   ├── prep_metahuman_garment.py         # Blender 5.3 open-shell garment prep, 5-slice arm fit, PBR bake & MetaHuman weights
@@ -27,13 +33,16 @@ GameAssetPipeline/
 │   ├── ue_verify_metahuman_outfit.py     # UE 5.9 multi-build ResizeOutfitTemplate + PhysicsDirector Gate 2 D3D12 verifier
 │   ├── artcraft_qa_inspect.py            # Data Optics (`material`/`texture`/`vector`/`ui`/`edit_drift`/`turnaround`)
 │   ├── learned_optics.py                 # Optional Tier-2 learned optics (`character` lens): face/identity/DINOv2/multi-view DSINE/eye-gaze/hands/full-body pose
+│   ├── setup_learned_optics.ps1          # Reproducible GPU/CPU `.venv-optics` & model cache setup script for Tier-2 learned optics
 │   ├── blind_critic.py                   # Tier-3 context-isolated blind critic packet + verdict schema + "Stop Polishing Garbage" router
 │   ├── sfx_qa_master.py                  # Role-based active-RMS mastering, onset trim & de-harshing
-│   └── run_blender.ps1                   # Blender 5.3 OptiX launcher (keeps optix7cache.db out of repo root)
+│   ├── run_blender.ps1                   # Blender 5.3 OptiX launcher (keeps optix7cache.db out of repo root)
+│   └── calibration/                      # Calibration corpus manifest, synthetic defect generators & `run_calibration.py`
 └── rules/
     ├── ultrawide-hud-centering.md        # 32:9 Dual-4K centered 16:9 HUD/UI safe-zone rule
     ├── data-optics-planning.md           # Proactive Data Optics planning + Upstream-vs-Downstream escalation gate
-    └── visual-sanity-validation.md       # Two-Pass ("What Shouldn't Be There?" Clay + Multi-Angle first) + blind-critic rule
+    ├── plugin-agent-discoverability.md   # Source-less MCP/Python plugin & tool discoverability standard
+    └── visual-sanity-validation.md       # Two-Pass ("What Shouldn't Be There?" Clay + 4-Angle first) + blind-critic rule
 ```
 
 ## API Keys & `.env` Setup (Zero Duplication Across Projects)
@@ -74,9 +83,9 @@ Copy-Item ".\rules\*" "<YourGame>\.agents\rules\" -Force
 | `rodin` | Hyper3D Rodin v2.5 | `$0.40` | Budget delighted PBR |
 | `meshy` | Meshy 7.1 | `$1.20` | 4K geometry comparison |
 
-## Data Optics — Unified 8-Lens Deterministic Agent Verification (`scripts/data_optics.py`)
+## Data Optics — Unified 9-Lens Deterministic Agent Verification (`scripts/data_optics.py`)
 
-Vision models squint at single PNG screenshots and rationalize away subtle seams, baked lighting mud, `I2I` pose drift, unreadable `14 pt` HUD labels, or UE5 fallback shaders. **Data Optics** pairs uncamouflaged multi-angle/multi-buffer contact sheets with deterministic floating-point metrology across 8 lenses:
+Vision models squint at single PNG screenshots and rationalize away subtle seams, baked lighting mud, `I2I` pose drift, unreadable `14 pt` HUD labels, or UE5 fallback shaders. **Data Optics** pairs uncamouflaged multi-angle/multi-buffer contact sheets with deterministic floating-point metrology across 9 lenses (plus Tier-3 blind-critic routing):
 
 | Lens (`data_optics.py <lens>`) | Target Stage | Key Failure Modes Caught |
 | :--- | :--- | :--- |
@@ -93,7 +102,7 @@ Vision models squint at single PNG screenshots and rationalize away subtle seams
 
 ```powershell
 # Dry-run fal.ai cost check (zero spend):
-python scripts\run_fal_3d.py --image front.jpg --left left.jpg --back back.jpg --slug hero_prop --models tripo_mv --dry-run
+python scripts\run_fal_3d.py --images front.jpg left.jpg back.jpg --slug hero_prop --models tripo_mv --dry-run
 
 # 2D I2I Edit-Drift & Pre-3D Turnaround Optics:
 python scripts\data_optics.py edit_drift --before living.png --after wounded.png --max-mutated-pct 35 --strict

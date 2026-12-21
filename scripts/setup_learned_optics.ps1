@@ -4,11 +4,12 @@
 
 .DESCRIPTION
   Creates a dedicated, gitignored uv venv (default <repo>/.venv-optics, Python 3.12) and installs:
-    torch/torchvision (PyTorch CUDA 13.0 index), onnxruntime-gpu, insightface (buffalo_l), timm (DINOv2),
-    lpips, mediapipe (HandLandmarker), geffnet (DSINE encoder), opencv-python-headless, fastapi/uvicorn.
-  Then runs `learned_optics.py --selftest`, which downloads every model weight into the gitignored cache
-  <repo>/.optics_models/ (INSIGHTFACE_HOME / TORCH_HOME / HF_HOME are forced there by the script) and verifies
-  CUDAExecutionProvider (onnxruntime) + torch.cuda.
+    torch/torchvision (PyTorch CUDA 13.0 or CPU index with explicit local tags), onnxruntime-gpu (or CPU
+    onnxruntime under -Cpu), insightface (buffalo_l), timm (DINOv2), lpips, mediapipe (HandLandmarker +
+    PoseLandmarker), geffnet (DSINE encoder), opencv-python-headless, fastapi/uvicorn.
+  Then runs `learned_optics.py --selftest`, which downloads every model weight (including
+  pose_landmarker_lite.task) into the gitignored cache <repo>/.optics_models/ (INSIGHTFACE_HOME /
+  TORCH_HOME / HF_HOME are forced there by the script) and verifies CUDAExecutionProvider + torch.cuda.
 
   WHY CUDA 13.0 torch (not cu12x): onnxruntime-gpu 1.32 on PyPI is built for CUDA 13 + cuDNN 9 and borrows
   cublas64_13 / cudart64_13 / cudnn from the torch wheel (onnxruntime.preload_dlls). With torch cu128 the
@@ -35,9 +36,23 @@ $Repo = Split-Path -Parent $PSScriptRoot
 if (-not $VenvPath) { $VenvPath = Join-Path $Repo ".venv-optics" }
 $Req = Join-Path $PSScriptRoot "requirements-learned-optics.txt"
 $TorchIndex = if ($Cpu) { "https://download.pytorch.org/whl/cpu" } else { "https://download.pytorch.org/whl/cu130" }
+$TorchTag = if ($Cpu) { "+cpu" } else { "+cu130" }
 
 function Step($msg) { Write-Host "`n==> $msg" -ForegroundColor Cyan }
 function Check($what) { if ($LASTEXITCODE -ne 0) { throw "$what failed (exit $LASTEXITCODE)" } }
+function Invoke-UvUninstall([string[]]$Packages) {
+    $prevEap = $ErrorActionPreference
+    $hasNativePref = $null -ne (Get-Variable -Name PSNativeCommandUseErrorActionPreference -ErrorAction SilentlyContinue)
+    if ($hasNativePref) { $prevNative = $PSNativeCommandUseErrorActionPreference }
+    try {
+        $ErrorActionPreference = "Continue"
+        if ($hasNativePref) { $PSNativeCommandUseErrorActionPreference = $false }
+        & $uv pip uninstall --python $py @Packages 2>$null | Out-Null
+    } finally {
+        $ErrorActionPreference = $prevEap
+        if ($hasNativePref) { $PSNativeCommandUseErrorActionPreference = $prevNative }
+    }
+}
 
 $uv = (Get-Command uv -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Source)
 if (-not $uv) { $uv = Join-Path $env:USERPROFILE ".local\bin\uv.exe" }
@@ -50,17 +65,17 @@ Step "Python $Python via uv"
 $py = Join-Path $VenvPath "Scripts\python.exe"
 if (-not (Test-Path $py)) { & $uv venv --python $Python $VenvPath; Check "uv venv" }
 
-Step "torch + torchvision from $TorchIndex"
-& $uv pip install --python $py "torch==2.14.1" "torchvision==0.29.1" --index-url $TorchIndex; Check "torch install"
+Step "torch + torchvision ($TorchTag) from $TorchIndex"
+& $uv pip install --python $py --reinstall-package torch --reinstall-package torchvision "torch==2.14.1$TorchTag" "torchvision==0.29.1$TorchTag" --index-url $TorchIndex; Check "torch install"
 
 Step "Sidecar requirements ($Req)"
-# torch==2.14.1 in the requirements is already satisfied by the +cu130 local build (PEP 440 local-version match)
+# torch==2.14.1 in the requirements is already satisfied by the +cu130/+cpu local build (PEP 440 local-version match)
 & $uv pip install --python $py -r $Req; Check "requirements install"
 
-Step "Removing shadowing CPU wheels (onnxruntime / opencv-python / opencv-contrib-python)"
-& $uv pip uninstall --python $py onnxruntime opencv-python opencv-contrib-python 2>$null
+Step "Removing shadowing wheels & installing target ONNX / headless OpenCV runtime"
+Invoke-UvUninstall @("onnxruntime", "opencv-python", "opencv-contrib-python")
 if ($Cpu) {
-    & $uv pip uninstall --python $py onnxruntime-gpu 2>$null
+    Invoke-UvUninstall @("onnxruntime-gpu")
     & $uv pip install --python $py --no-deps --reinstall "onnxruntime==1.32.0" "opencv-python-headless==5.1.0.95"; Check "cpu runtime reinstall"
 } else {
     & $uv pip install --python $py --no-deps --reinstall "onnxruntime-gpu==1.32.0" "opencv-python-headless==5.1.0.95"; Check "gpu runtime reinstall"

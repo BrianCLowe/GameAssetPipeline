@@ -2,7 +2,7 @@
 
 > **Target Repositories**
 > 1. `Solarian-Industries/AgentDataOptics` — Standalone, free Fab-ready UE 5.9+ Editor plugin & pure-C++ core source of truth (**100% native UE C++, zero Python/ML/vendor-GPU dependencies**, runs on any GPU or `-NullRHI` CI)
-> 2. `BrianCLowe/PhysicsPainter` — Zero-dependency consumer vendoring only the core slices it uses
+> 2. `Solarian-Industries/PhysicsDirector` *(formerly `BrianCLowe/PhysicsPainter`)* — Zero-dependency consumer vendoring only the core slices it uses
 > 3. `BrianCLowe/GameAssetPipeline` — Blender Gate 1, UE 5.9 Gate 2, optional Tier-2 Learned Optics Python sidecar (CPU or any CUDA/ONNX-capable GPU), Tier-3 Blind Critic workflow, and Agent Skills/Rules
 >
 > **Scope Note:** Tier 1 (`AgentDataOptics`) is completely self-contained for all Unreal Engine users. Tier 2 (optional open-source Python vision models) lives strictly in `GameAssetPipeline` for 2D-to-3D concept-reference verification and is **not** required by or bundled in the `AgentDataOptics` plugin.
@@ -19,7 +19,7 @@ However, recent failures exposed **two structurally distinct gaps** that require
 
 | Failure Example | Root Cause in Current Stack | Solution Tier |
 | :--- | :--- | :--- |
-| **Floating / hovering dress** (failing to rest and drape on the body) | **One-sided geometric invariants.** `PhysicsPainter`'s `RunActorMultiComponentDataOptics` silently skips pixel pairs separated by `> 3.5 cm`, erodes 2 px off rims (skipping collars), and only flags `< -0.25 mm` poke-through. `prep_metahuman_garment.py` only logs `min_real_body_clearance_mm`. `mesh_qa_inspect.py --mode garment` inspects the garment without the body. | **Tier 1 (Deterministic Geometry & Physics Optics):** Two-sided zone-stratified clearance bounds, boundary-rim 3D gap metrology, 2D cutaway slices, and pre/post-sim VRAM delta checks. |
+| **Floating / hovering dress** (failing to rest and drape on the body) | **One-sided geometric invariants.** `PhysicsDirector`'s `RunActorMultiComponentDataOptics` silently skips pixel pairs separated by `> 3.5 cm`, erodes 2 px off rims (skipping collars), and only flags `< -0.25 mm` poke-through. `prep_metahuman_garment.py` only logs `min_real_body_clearance_mm`. `mesh_qa_inspect.py --mode garment` inspects the garment without the body. | **Tier 1 (Deterministic Geometry & Physics Optics):** Two-sided zone-stratified clearance bounds, boundary-rim 3D gap metrology, 2D cutaway slices, and pre/post-sim VRAM delta checks. |
 | **Lovely noblewoman turned into a deformed monster** | **Resolution starvation + interior-anatomy blindness + agent confirmation bias.** Full-body contact sheets give faces only ~35–55 px vertically. `bilateral_x_symmetry_ratio` in `mesh_qa_inspect.py` checks only bounding-box X extents (`min(abs(bmin.x), abs(bmax.x)) / max(...)`), not actual surface symmetry. Outer silhouette `IoU` ignores melted facial features inside the oval. Finally, asking the same agent that built/patched the asset to perform "naive Pass 1" visual QA fails due to sunk-cost confirmation bias. | **Tier 1 (ROI Auto-Zoom + 3D Surface Symmetry + Glossy Matcap)** + **Tier 2 (Optional Local Frozen Specialist Vision Models -> Floats, in `GameAssetPipeline`)** + **Tier 3 (Context-Isolated Blind Critic + Upstream Re-Roll Gate)**. |
 
 ### The 3-Tier Perception Architecture
@@ -52,13 +52,13 @@ However, recent failures exposed **two structurally distinct gaps** that require
 
 ### The Unreal Engine UHT Collision Constraint
 
-Because plugins like `PhysicsPainter` must have **zero plugin dependency** on `AgentDataOptics`—while a user must still be able to enable **both** `PhysicsPainter` and `AgentDataOptics` in the same UE 5.9 project—you **cannot** vendor `USTRUCT` / `UCLASS` / `UENUM` headers verbatim across plugins (UHT reflection names and linker symbols will collide).
+Because plugins like `PhysicsDirector` must have **zero plugin dependency** on `AgentDataOptics`—while a user must still be able to enable **both** `PhysicsDirector` and `AgentDataOptics` in the same UE 5.9 project—you **cannot** vendor `USTRUCT` / `UCLASS` / `UENUM` headers verbatim across plugins (UHT reflection names and linker symbols will collide).
 
 ### Two-Layer Split in `Solarian-Industries/AgentDataOptics`
 
 1. **Layer A — Pure C++ Core (`Source/AgentDataOpticsCore/Public/ADO/`):**
    - **Zero UHT macros** (`no USTRUCT`, `no UCLASS`, `no UENUM`, `no .generated.h`).
-   - **Configurable namespace macro** (`#ifndef ADO_NS` -> `#define ADO_NS AgentDataOpticsCore`, overridden to `PhysicsPainterADO` when vendored into `PhysicsPainter`).
+   - **Configurable namespace macro** (`#ifndef ADO_NS` -> `#define ADO_NS AgentDataOpticsCore`, overridden to `PhysicsDirectorADO` when vendored into `PhysicsDirector`).
    - **Feature-sliced headers & `.cpp` units with compile-time opt-in macros**, so a consumer plugin never pulls in unnecessary engine modules:
      - Always-on base modules (`Core`, `Engine`, `RenderCore`, `RHI`, `UnrealEd`, `ImageCore`, `ImageWrapper`, `Json`):
        - `ADO_Types.h` — plain C++ result structs + JSON serialization
@@ -79,12 +79,13 @@ Because plugins like `PhysicsPainter` must have **zero plugin dependency** on `A
    - Lives **only** in the standalone `AgentDataOptics` plugin.
    - Exposes `UAgentDataOpticsSubsystem` (`UEditorSubsystem`), Blueprint/Python `USTRUCT` mirrors of `ADO_Types.h`, UE CLI commandlet runner, MCP tool surface, and optional bridge to invoke `GameAssetPipeline`'s Tier-2 Learned Optics & Tier-3 Blind Critic scripts.
 
-3. **Manifest-Driven Vendoring Script (`tools/vendor_ado.py`):**
-   - Each consumer plugin stores a tiny manifest (e.g., `Plugins/PhysicsPainter/ado_vendor.json`) specifying:
-     - `namespace`: `"PhysicsPainterADO"`
-     - `target_dir`: `"Source/PhysicsPainterEditor/Private/ThirdParty/ADO"`
-     - `slices`: `["Core", "RhiGuards", "PngStrip", "SkinCache", "Gbuffer", "MultiComponent", "GarmentFit", "ContourSymmetry", "ChaosCloth", "Groom", "Destructible"]`
-   - `vendor_ado.py` copies only those slices, stamps a `ADO_VENDOR_STAMP.json` with upstream commit SHA + file hashes, and supports `--check` for CI/pre-commit drift checks.
+3. **CLI-Driven Vendoring Script (`tools/vendor_ado.py`):**
+   - Each consumer plugin records its vendoring config (e.g., `Plugins/PhysicsDirector/ado_vendor.json`) specifying:
+     - `namespace`: `"PhysicsDirectorADO"`
+     - `dest`: `"Source/PhysicsDirectorEditor/Private/ThirdParty/AgentDataOptics"`
+     - `slices`: `["core", "multicomp", "garment", "contour", "groom", "destructible", "seam_diff"]`
+     - `update_command`: `python tools/vendor_ado.py --dest "<PhysicsDirector>/Plugins/PhysicsDirector/Source/PhysicsDirectorEditor/Private/ThirdParty/AgentDataOptics" --namespace PhysicsDirectorADO --slices core,multicomp,garment,contour,groom,destructible,seam_diff`
+   - `vendor_ado.py` copies only those slices, stamps an `ADO_VENDOR_STAMP.json` with upstream commit SHA + file hashes, and supports `--check` for CI/pre-commit drift checks.
 
 ---
 
@@ -129,11 +130,11 @@ AgentDataOptics/
     └── vendoring-guide.md
 ```
 
-### Extraction Map from `BrianCLowe/PhysicsPainter`
+### Extraction Map from `Solarian-Industries/PhysicsDirector` *(formerly `BrianCLowe/PhysicsPainter`)*
 
-Refactor `Plugins/PhysicsPainter/Source/PhysicsPainterEditor/Private/PhysicsPainterAgentSubsystem_DataOptics.cpp` (~5,268 lines) cleanly into `AgentDataOpticsCore`:
+Refactor `Plugins/PhysicsDirector/Source/PhysicsDirectorEditor/Private/PhysicsDirectorAgentSubsystem_DataOptics.cpp` (~5,268 lines) cleanly into `AgentDataOpticsCore`:
 
-| Existing `PhysicsPainter` Method | Destination Core Slice | Notes |
+| Existing `PhysicsDirector` Method | Destination Core Slice | Notes |
 | :--- | :--- | :--- |
 | Low-level CPU buffer guards + PNG utilities | `ADO_RhiGuards` + `ADO_PngStrip` | Keep exact UE 5.9 `FMultiSizeIndexContainer`, `FStaticMeshVertexBuffer`, `FSkinWeightVertexBuffer` safety checks. |
 | `RunMeshDataOptics` / `ValidateActualRenderedMesh` | `ADO_SkinCache` + `ADO_Gbuffer` | Preserve `RTF_RGBA32F` / `RTF_RGBA16F` readback (never `RTF_R32F`), `PRM_USE_SHOW_ONLY_LIST`, and synchronous texture/shader flush. |
@@ -142,11 +143,11 @@ Refactor `Plugins/PhysicsPainter/Source/PhysicsPainterEditor/Private/PhysicsPain
 | `RunContourAndSymmetryDataOptics` | `ADO_ContourSymmetry` | Upgrade with Phase 3 true 3D surface mirror symmetry + face ROI auto-zoom. |
 | `InspectGroomDataOptics` | `ADO_Groom` (`ADO_WITH_GROOM`) | Keep Niagara strand VRAM readback + headgear poke-through + differential hair pass. |
 | `RenderDataOpticsDiagnosticStrip` + `CaptureFullDetailShowcaseScreenshot` | `ADO_PngStrip` + `ADO_RhiGuards` | Keep `bCastContactShadow = false` option and neutral lookdev camera framing. |
-| `InspectDomainDataOptics` (`Deformable`, `Destructible`, `Muscle`, `HairPhysicsPainterComponent`) | **Split:** generic `Destructible` / `GeometryCache` metrics go to `ADO_Destructible`; `PhysicsPainterRuntime`-specific component hooks stay in `PhysicsPainter` and call `ADO_Gbuffer` / `ADO_SkinCache` primitives. | Keeps `AgentDataOptics` 100% independent of `PhysicsPainterRuntime`. |
+| `InspectDomainDataOptics` (`Deformable`, `Destructible`, `Muscle`, `HairPhysicsDirectorComponent`) | **Split:** generic `Destructible` / `GeometryCache` metrics go to `ADO_Destructible`; `PhysicsDirectorRuntime`-specific component hooks stay in `PhysicsDirector` and call `ADO_Gbuffer` / `ADO_SkinCache` primitives. | Keeps `AgentDataOptics` 100% independent of `PhysicsDirectorRuntime`. |
 
 ### Phase 1 Exit Gate
 - `AgentDataOptics.uplugin` compiles cleanly on UE 5.9 Win64 (`Development Editor`) with zero warnings and zero `.uasset` dependencies.
-- Ported UE Automation Tests (`AgentDataOpticsTests.cpp`, ported from `PhysicsPainterDataOpticsTests.cpp`) pass via `UnrealEditor-Cmd.exe ... -ExecCmds="Automation RunTests AgentDataOptics;Quit"`.
+- Ported UE Automation Tests (`AgentDataOpticsTests.cpp`, ported from `PhysicsDirectorDataOpticsTests.cpp`) pass via `UnrealEditor-Cmd.exe ... -ExecCmds="Automation RunTests AgentDataOptics;Quit"`.
 
 ---
 
@@ -155,7 +156,7 @@ Refactor `Plugins/PhysicsPainter/Source/PhysicsPainterEditor/Private/PhysicsPain
 ### 4.1 UE C++ Core Changes (`ADO_MultiComponent` & `ADO_GarmentFit`)
 
 1. **Remove the Silent `3.5 cm` Discard & Track Full Clearance Distribution:**
-   In `RunActorMultiComponentDataOptics` (currently `PhysicsPainterAgentSubsystem_DataOptics.cpp` lines 3830–3860):
+   In `RunActorMultiComponentDataOptics` (originally `PhysicsDirectorAgentSubsystem_DataOptics.cpp` lines 3830–3860):
    - Replace `if (FMath::Abs(Di - Do) > 3.5f) continue;` with a configurable `MaxLayerSearchDepthCm` (default `25.0f`, filtering out only background / opposite-side limbs via normal alignment `Dot(N_in, N_out) > 0.15f`).
    - Expand `FDataOpticsLayerPairMetric` / `ADO::FLayerPairMetric` with:
      - `MinScreenSpaceClearanceMm` (existing — catches poke-through `< -0.25 mm`)
@@ -194,7 +195,7 @@ Refactor `Plugins/PhysicsPainter/Source/PhysicsPainterEditor/Private/PhysicsPain
    - Add optional `--ref-body` flag accepting the MetaHuman/character body `.fbx` or `.glb`.
    - Compute exact 3D BVH signed clearance from every garment vertex to `ref_body`, broken down by anatomical zone (`collar_rim`, `shoulders`, `upper_back`, `bust`, `sleeves`, `skirt`) with `min`, `p50`, `p90`, `p95`, `max` in `mesh_qa_report.json`.
    - Add strict FAIL/WARN rules:
-     - `GARMENT_BODY_POKE_THROUGH` (`min < 1.0 mm` or `> 0.5%` verts `< 0 mm`)
+     - `GARMENT_BODY_POKE_THROUGH` (`> 0.5%` verts `< 0 mm` or `>= 3` verts `< -1.0 mm`; `0 <= min < 1.0 mm` emits `WARN: GARMENT_CONTACT_TOO_TIGHT`)
      - `GARMENT_COLLAR_FLOATING_GAP` (`collar_rim_p95 > 12.0 mm`)
      - `GARMENT_SHOULDER_FLOATING_GAP` (`shoulders_p90 > 14.0 mm`)
    - Emit **`qa_garment_fit_optics_strip.png`** ("Tailor's Cutaway + Gap Heatmap Strip"):
@@ -237,7 +238,7 @@ Refactor `Plugins/PhysicsPainter/Source/PhysicsPainterEditor/Private/PhysicsPain
 3. **Replace BBox-Only `bilateral_x_symmetry_ratio` with True 3D Mirrored-Surface Symmetry & Lumpiness:**
    In `scripts/mesh_qa_inspect.py`:
    - Keep `bbox_x_symmetry_ratio` for legacy reference, and add true BVH-based **3D mirrored-surface symmetry**: reflect sampled vertices `(x, y, z) -> (-x, y, z)` and query nearest surface distance on the original BVH:
-     - `face_3d_symmetry_p95_mm` (flag `> 4.5 mm` on symmetric A-pose heads — catches melted eyes/jaws/noses)
+     - `face_3d_symmetry_p95_mm` (`fail: > 4.0 mm`, `warn: > 2.0 mm` on symmetric A-pose heads — catches melted eyes/jaws/noses)
      - `body_3d_symmetry_p95_mm`
    - Add **Face Skin Laplacian Lumpiness** (`face_laplacian_roughness_p90`): measures high-frequency discrete mean-curvature jitter over cheek/forehead/chin regions (flags melted/blobby AI sculpts even when symmetric).
 
@@ -300,17 +301,17 @@ Do **not** hard-code arbitrary thresholds on day one:
 
 ---
 
-## 7. Phase 5 — Re-Vendor Core into `BrianCLowe/PhysicsPainter` & Co-Existence Verification
+## 7. Phase 5 — Re-Vendor Core into `Solarian-Industries/PhysicsDirector` & Co-Existence Verification
 
-1. Add `Plugins/PhysicsPainter/ado_vendor.json` listing the exact slices `PhysicsPainter` uses (`Core`, `RhiGuards`, `PngStrip`, `SkinCache`, `Gbuffer`, `MultiComponent`, `GarmentFit`, `ContourSymmetry`, `ChaosCloth`, `Groom`, `Destructible`) under `namespace: "PhysicsPainterADO"`.
-2. Run `python tools/vendor_ado.py --manifest <PhysicsPainter>/Plugins/PhysicsPainter/ado_vendor.json`.
-3. Refactor `PhysicsPainterAgentSubsystem_DataOptics.cpp` to become a thin adapter (~500–800 lines instead of 5,268 lines):
-   - Keeps every existing `UPhysicsPainterAgentSubsystem` Blueprint/Python method signature (`RunMeshDataOptics`, `RunAnimationDataOptics`, `RunActorMultiComponentDataOptics`, `RunContourAndSymmetryDataOptics`, `InspectGroomDataOptics`, `InspectDomainDataOptics`, `RenderDataOpticsDiagnosticStrip`) backward-compatible.
-   - Delegates core GPU readback, two-sided garment clearance, cutaway strips, and contour/symmetry math to `PhysicsPainterADO::*`.
-   - Keeps `PhysicsPainterRuntime`-specific domain probes (`DeformablePhysicsComponent`, `MusclePhysicsComponent`, `HairPhysicsPainterComponent`) inside `PhysicsPainter`.
+1. Add `Plugins/PhysicsDirector/ado_vendor.json` documenting the exact slices `PhysicsDirector` uses (`core`, `multicomp`, `garment`, `contour`, `groom`, `destructible`, `seam_diff`) under `namespace: "PhysicsDirectorADO"`.
+2. Run `python tools/vendor_ado.py --dest "<PhysicsDirector>/Plugins/PhysicsDirector/Source/PhysicsDirectorEditor/Private/ThirdParty/AgentDataOptics" --namespace PhysicsDirectorADO --slices core,multicomp,garment,contour,groom,destructible,seam_diff`.
+3. Refactor `PhysicsDirectorAgentSubsystem_DataOptics.cpp` to become a thin adapter (~500–800 lines instead of 5,268 lines):
+   - Keeps every existing `UPhysicsDirectorAgentSubsystem` Blueprint/Python method signature (`RunMeshDataOptics`, `RunAnimationDataOptics`, `RunActorMultiComponentDataOptics`, `RunContourAndSymmetryDataOptics`, `InspectGroomDataOptics`, `InspectDomainDataOptics`, `RenderDataOpticsDiagnosticStrip`) backward-compatible.
+   - Delegates core GPU readback, two-sided garment clearance, cutaway strips, seam differential, and contour/symmetry math to `PhysicsDirectorADO::*`.
+   - Keeps `PhysicsDirectorRuntime`-specific domain probes (`DeformablePhysicsComponent`, `MusclePhysicsComponent`, `HairPhysicsDirectorComponent`) inside `PhysicsDirector`.
 4. **Co-Existence & Zero-Dependency Verification:**
-   - **Test A (Zero-Dep Build):** Build a clean UE 5.9 project with **only** `PhysicsPainter` enabled (`AgentDataOptics` absent). Verify compilation + `PhysicsPainter.DataOptics.*` automation tests pass.
-   - **Test B (Side-by-Side Co-Existence Build):** Build a UE 5.9 project with **both** `PhysicsPainter` and `AgentDataOptics` enabled simultaneously. Verify zero UHT reflection collisions, zero duplicate linker symbols, and both test suites pass.
+   - **Test A (Zero-Dep Build):** Build a clean UE 5.9 project with **only** `PhysicsDirector` enabled (`AgentDataOptics` absent). Verify compilation + `PhysicsDirector.DataOptics.*` automation tests pass.
+   - **Test B (Side-by-Side Co-Existence Build):** Build a UE 5.9 project with **both** `PhysicsDirector` and `AgentDataOptics` enabled simultaneously. Verify zero UHT reflection collisions, zero duplicate linker symbols, and both test suites pass.
 
 ---
 
@@ -346,7 +347,7 @@ Execute in this dependency order on any UE 5.9 + Blender development environment
 
 ### Milestone 6 — Re-Vendor into `Solarian-Industries/PhysicsDirector` & Co-Existence Test
 - [x] Renamed & migrated `BrianCLowe/PhysicsPainter` -> `Solarian-Industries/PhysicsDirector` (complete UE `[CoreRedirects]`, 3 plugin modules, host project, skills/docs).
-- [x] Added `Plugins/PhysicsDirector/ado_vendor.json`, ran `vendor_ado.py --namespace PhysicsDirectorADO --slices core,multicomp,garment,contour,groom,destructible`, and wired `UPhysicsDirectorAgentSubsystem` to delegate `CaptureFullDetailShowcaseScreenshot`, `InspectGroomDataOptics`, `RunGarmentFitDataOptics`, `RunClothSettleDeltaOptics`, plus hover/3D-mirror-symmetry metrics on `RunActorMultiComponentDataOptics` & `RunContourAndSymmetryDataOptics` to `PhysicsDirectorADO::*` (`vendor_ado.py --check` green).
+- [x] Added `Plugins/PhysicsDirector/ado_vendor.json`, ran `python tools/vendor_ado.py --dest "Source/PhysicsDirectorEditor/Private/ThirdParty/AgentDataOptics" --namespace PhysicsDirectorADO --slices core,multicomp,garment,contour,groom,destructible,seam_diff`, and wired `UPhysicsDirectorAgentSubsystem` to delegate `CaptureFullDetailShowcaseScreenshot`, `InspectGroomDataOptics`, `RunGarmentFitDataOptics`, `RunClothSettleDeltaOptics`, `RunModularSeamDifferentialOptics`, plus hover/3D-mirror-symmetry metrics on `RunActorMultiComponentDataOptics` & `RunContourAndSymmetryDataOptics` to `PhysicsDirectorADO::*` (`vendor_ado.py --check` green).
 - [x] **Verify:** Test A (`PhysicsDirector` standalone, zero `AgentDataOptics` dep: 0 warnings/errors, 4/4 `PhysicsDirector.DataOptics.*` automation tests pass under `-NullRHI`) and Test B (`PhysicsDirector` + standalone `AgentDataOptics` enabled together in one UE 5.9 project: 0 UHT/symbol/linker collisions, 8/8 combined `AgentDataOptics+PhysicsDirector.DataOptics` automation tests pass in the same UE 5.9 process).
 
 ---
@@ -355,7 +356,7 @@ Execute in this dependency order on any UE 5.9 + Blender development environment
 
 | Risk | Mitigation |
 | :--- | :--- |
-| **UHT / linker collisions when vendoring into `PhysicsPainter`** | Enforce zero `USTRUCT`/`UCLASS`/`UENUM` in `AgentDataOpticsCore` and wrap all symbols in `ADO_NS` macro; test side-by-side compilation in Milestone 6. |
+| **UHT / linker collisions when vendoring into `PhysicsDirector`** | Enforce zero `USTRUCT`/`UCLASS`/`UENUM` in `AgentDataOpticsCore` and wrap all symbols in `ADO_NS` macro; test side-by-side compilation in Milestone 6. |
 | **False positives on stylized/non-photoreal characters in `InsightFace`** | Pair `InsightFace` with `DINOv2` + `DSINE` normal-prior comparison, calibrate thresholds separately for `--style realistic` vs. `--style stylized` using the calibration corpus, and downgrade single-model misses to `WARN` that escalate to Tier-3 Blind Critic rather than blindly failing stylized art. |
 | **False positives on intentionally loose garments (capes, bell sleeves, ballgowns)** | Never apply tight upper clearance bounds globally—enforce them *strictly* on gravity support zones (collar rim, shoulder tops, upper yoke) and support `--garment-style fitted | tunic | robe | cape` presets. |
 | **Slow cold-start loading optional Tier-2 vision weights on every QA call** | Support an optional local persistent worker (`learned_optics.py --serve 127.0.0.1:8791`) so `data_optics.py character` finishes in `< 300 ms` once models are resident in memory/VRAM. |

@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -28,7 +29,20 @@ REPO = Path(__file__).resolve().parents[2]
 SCRIPTS = REPO / "scripts"
 CAL = REPO / "output" / "optics_calibration"
 RUNS = CAL / "runs"
-VENV_PY = Path(os.environ.get("LEARNED_OPTICS_PYTHON", REPO / ".venv-optics" / "Scripts" / "python.exe"))
+
+
+def _resolve_venv_py() -> Path | None:
+    override = os.environ.get("LEARNED_OPTICS_PYTHON")
+    if override:
+        p = Path(override)
+        return p if p.is_file() else None
+    for cand in (REPO / ".venv-optics" / "Scripts" / "python.exe", REPO / ".venv-optics" / "bin" / "python"):
+        if cand.is_file():
+            return cand
+    return None
+
+
+VENV_PY = _resolve_venv_py()
 
 # metric -> (source, json path, direction, defect tokens that make a FAIL entry "relevant")
 METRICS = {
@@ -45,7 +59,7 @@ METRICS = {
         "face_depth_mirror_p95_mm": ("mesh", ["face_depth_mirror_p95_mm"], "high_bad", ["MIRROR_ASYMMETRY"]),
         "face_laplacian_roughness_p90": ("mesh", ["face_laplacian_roughness_p90"], "high_bad", ["LUMPINESS"]),
         "face_laplacian_umbrella_p90_mm": ("mesh", ["face_laplacian_umbrella_p90_mm"], "high_bad", ["LUMPINESS"]),
-        "body_3d_symmetry_p95_mm": ("mesh", ["body_3d_symmetry_p95_mm"], "high_bad", []),
+        "body_3d_symmetry_p95_mm": ("mesh", ["body_3d_symmetry_p95_mm"], "high_bad", ["BODY_ASYMMETRY", "BODY_3D_MIRROR_ASYMMETRY"]),
         "face_det_score_front_pbr": ("learned", ["detection", "front", "pbr", "det_score"], "low_bad", ["DETECTION_COLLAPSE"]),
         "identity_cosine": ("learned", ["identity", "arcface_cosine"], "low_bad", ["IDENTITY_DRIFT"]),
         "dino_patch_cosine_mean": ("learned", ["structure", "dino_patch_cos_mean"], "low_bad", ["DINO_STRUCTURE", "IDENTITY_DRIFT"]),
@@ -68,54 +82,65 @@ def _dig(d, path):
     return cur
 
 
-def _find_key(d, key):
-    """Fallback: first value for `key` anywhere in a nested dict (learned report layout tolerant)."""
-    if isinstance(d, dict):
-        if key in d and not isinstance(d[key], (dict, list)):
-            return d[key]
-        for v in d.values():
-            r = _find_key(v, key)
-            if r is not None:
-                return r
-    elif isinstance(d, list):
-        for v in d:
-            r = _find_key(v, key)
-            if r is not None:
-                return r
-    return None
+def _is_finite_number(val) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val)
 
 
 def run_mesh(entry: dict, out: Path, force: bool) -> dict | None:
     rep = out / "mesh_qa_report.json"
-    if rep.is_file() and not force:
-        return json.loads(rep.read_text(encoding="utf-8"))
+    if rep.is_file():
+        if not force:
+            try:
+                return json.loads(rep.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError) as exc:
+                print(f"  !! mesh report unreadable ({exc}); re-running", file=sys.stderr)
+        rep.unlink(missing_ok=True)
     cmd = [sys.executable, str(SCRIPTS / "mesh_qa_inspect.py"), "--input", str(REPO / entry["asset"]), "--out-dir", str(out), "--samples", "8"]
     if entry["category"] == "garment":
         cmd += ["--mode", "garment", "--ref-body", str(REPO / entry["ref_body"]), "--garment-style", entry.get("garment_style", "fitted")]
     else:
         cmd += ["--mode", "biped", "--roi", "on"]
     if entry.get("front_axis"):
-        cmd += ["--front-axis", entry["front_axis"]]
+        cmd += [f"--front-axis={entry['front_axis']}"]
     t0 = time.time()
     proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
     (out / "mesh_qa_stdout.log").write_text(proc.stdout[-200000:] + "\n--- STDERR ---\n" + proc.stderr[-50000:], encoding="utf-8")
+    if proc.returncode != 0:
+        tail = (proc.stderr or "").strip()[-500:]
+        print(f"  !! mesh lens failed (exit {proc.returncode}); see {out / 'mesh_qa_stdout.log'}", file=sys.stderr)
+        if tail:
+            print(f"     stderr: {tail}", file=sys.stderr)
+        return None
     if not rep.is_file():
-        print(f"  !! mesh lens produced no report (exit {proc.returncode}); see {out / 'mesh_qa_stdout.log'}")
+        print(f"  !! mesh lens produced no report (exit {proc.returncode}); see {out / 'mesh_qa_stdout.log'}", file=sys.stderr)
+        return None
+    try:
+        data = json.loads(rep.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        print(f"  !! mesh report invalid JSON ({exc}): {rep}", file=sys.stderr)
         return None
     print(f"  mesh lens {time.time() - t0:.0f}s")
-    return json.loads(rep.read_text(encoding="utf-8"))
+    return data
 
 
 def run_learned(entry: dict, out: Path, ref_face: Path | None, force: bool, server: str = "") -> dict | None:
     rep = out / "learned" / "learned_optics_report.json"
-    if rep.is_file() and not force:
-        return json.loads(rep.read_text(encoding="utf-8"))
-    if not VENV_PY.is_file():
+    if rep.is_file():
+        if not force:
+            try:
+                return json.loads(rep.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError) as exc:
+                print(f"  !! learned report unreadable ({exc}); re-running", file=sys.stderr)
+        rep.unlink(missing_ok=True)
+    venv_py = _resolve_venv_py()
+    if venv_py is None or not venv_py.is_file():
+        print("  !! learned lens interpreter not found (.venv-optics or LEARNED_OPTICS_PYTHON)", file=sys.stderr)
         return None
     roi = out / "roi"
     if not roi.is_dir():
+        print(f"  !! learned lens ROI directory missing: {roi}", file=sys.stderr)
         return None
-    cmd = [str(VENV_PY), str(SCRIPTS / "learned_optics.py"), "character", "--roi-dir", str(roi), "--out-dir", str(out / "learned")]
+    cmd = [str(venv_py), str(SCRIPTS / "learned_optics.py"), "character", "--roi-dir", str(roi), "--out-dir", str(out / "learned")]
     if server:
         cmd += ["--server", server]
     if ref_face is not None and ref_face.is_file():
@@ -125,7 +150,20 @@ def run_learned(entry: dict, out: Path, ref_face: Path | None, force: bool, serv
         cmd += ["--style", style]
     proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
     (out / "learned_stdout.log").write_text(proc.stdout[-100000:] + "\n--- STDERR ---\n" + proc.stderr[-50000:], encoding="utf-8")
-    return json.loads(rep.read_text(encoding="utf-8")) if rep.is_file() else None
+    if proc.returncode != 0:
+        tail = (proc.stderr or "").strip()[-500:]
+        print(f"  !! learned lens failed (exit {proc.returncode}); see {out / 'learned_stdout.log'}", file=sys.stderr)
+        if tail:
+            print(f"     stderr: {tail}", file=sys.stderr)
+        return None
+    if not rep.is_file():
+        print(f"  !! learned lens produced no report (exit {proc.returncode}); see {out / 'learned_stdout.log'}", file=sys.stderr)
+        return None
+    try:
+        return json.loads(rep.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        print(f"  !! learned report invalid JSON ({exc}): {rep}", file=sys.stderr)
+        return None
 
 
 def suggest(goods: list[float], bads: list[float], direction: str) -> dict:
@@ -158,71 +196,140 @@ def main() -> int:
     args = ap.parse_args()
 
     man = json.loads(Path(args.manifest).read_text(encoding="utf-8"))
+    by_id = {e["id"]: e for e in man["entries"]}
+    if args.only:
+        unknown_ids = [oid for oid in args.only if oid not in by_id]
+        if unknown_ids:
+            print(
+                f"ERROR: Unknown --only ID(s): {', '.join(unknown_ids)}. Valid IDs: {', '.join(sorted(by_id))}",
+                file=sys.stderr,
+            )
+            return 2
     CAL.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(args.manifest, CAL / "manifest.json")
+    manifest_src = Path(args.manifest).resolve()
+    manifest_dst = (CAL / "manifest.json").resolve()
+    if manifest_src != manifest_dst:
+        shutil.copyfile(manifest_src, manifest_dst)
     entries = [e for e in man["entries"] if (args.category is None or e["category"] == args.category) and (not args.only or e["id"] in args.only)]
     # character controls first so ref_face_from renders exist
     entries.sort(key=lambda e: (e["category"], "ref_face_from" in e))
-    by_id = {e["id"]: e for e in man["entries"]}
     rows = []
+    skipped = []
     for e in entries:
+        if not (REPO / e["asset"]).is_file():
+            reason = f"asset missing: {e['asset']}"
+            print(f"[SKIP] {e['id']}: {reason}", file=sys.stderr)
+            skipped.append({"id": e["id"], "category": e["category"], "reason": reason})
+            continue
+        if e["category"] == "garment":
+            ref_body_rel = e.get("ref_body", "")
+            if not ref_body_rel or not (REPO / ref_body_rel).is_file():
+                reason = f"ref_body missing: {ref_body_rel or '<unset>'}"
+                print(f"[SKIP] {e['id']}: {reason}", file=sys.stderr)
+                skipped.append({"id": e["id"], "category": e["category"], "reason": reason})
+                continue
         out = RUNS / e["id"]
         out.mkdir(parents=True, exist_ok=True)
-        if not (REPO / e["asset"]).is_file():
-            print(f"[SKIP] {e['id']}: asset missing {e['asset']}")
-            continue
         print(f"[RUN] {e['id']}")
         mesh = run_mesh(e, out, args.force)
         learned = None
-        if e["category"] == "character" and not args.no_learned:
-            ref = None
+        entry_errors: list[str] = []
+        needs_learned = e["category"] == "character" and not args.no_learned
+        if mesh is None:
+            entry_errors.append("mesh lens failed")
+        if needs_learned:
+            ref: Path | None = None
+            ref_ok = True
             if e.get("ref_face"):
                 ref = REPO / e["ref_face"]
+                if not ref.is_file():
+                    msg = f"ref_face missing: {e['ref_face']}"
+                    print(f"  !! {e['id']}: {msg}", file=sys.stderr)
+                    entry_errors.append(msg)
+                    ref_ok = False
             elif e.get("ref_face_from"):
-                ref = RUNS / e["ref_face_from"] / "roi" / "face_front_pbr.png"
-            learned = run_learned(e, out, ref, args.force, server=args.server)
+                parent_id = e["ref_face_from"]
+                ref = RUNS / parent_id / "roi" / "face_front_pbr.png"
+                if not ref.is_file():
+                    parent_entry = by_id.get(parent_id)
+                    if parent_entry and (REPO / parent_entry["asset"]).is_file():
+                        print(f"  [AUTO] materializing ref_face_from parent ROI: {parent_id}")
+                        parent_out = RUNS / parent_id
+                        parent_out.mkdir(parents=True, exist_ok=True)
+                        run_mesh(parent_entry, parent_out, force=False)
+                    if not ref.is_file():
+                        msg = f"ref_face_from parent ROI missing: {parent_id} ({ref})"
+                        print(f"  !! {e['id']}: {msg}", file=sys.stderr)
+                        entry_errors.append(msg)
+                        ref_ok = False
+            if ref_ok and mesh is not None:
+                learned = run_learned(e, out, ref, args.force, server=args.server)
+                if learned is None:
+                    entry_errors.append("learned lens failed")
         metrics = {}
         for m, (src, path, _, _) in METRICS[e["category"]].items():
             d = mesh if src == "mesh" else learned
-            val = _dig(d, path) if d else None
-            if val is None and d is not None and src == "learned":
-                val = _find_key(d, path[-1])
-            metrics[m] = val
+            metrics[m] = _dig(d, path) if d else None
         mesh_status = mesh.get("status") if mesh else None
         learned_status = learned.get("status") if learned else None
         statuses = [s for s in (mesh_status, learned_status) if s]
-        auto = "FAIL" if "FAIL" in statuses else ("WARN" if "WARN" in statuses else ("PASS" if statuses else None))
         lens_flags = []
+        lens_warnings = []
         if mesh:
             lens_flags += [f.split(" ")[0] for f in mesh.get("flags", [])]
+            lens_warnings += [w.split(" ")[0] for w in mesh.get("warnings", [])]
         if learned:
             lens_flags += [f.split(" ")[0] for f in learned.get("flags", [])]
-        if auto is None:
-            correct = None
-        elif e["expected_verdict"] == "FAIL":
-            correct = (auto == "FAIL")
-        elif e["expected_verdict"] == "WARN":
-            correct = (auto in ("WARN", "FAIL"))
+            lens_warnings += [w.split(" ")[0] for w in learned.get("warnings", [])]
+        if entry_errors:
+            auto = "ERROR"
+            correct = False
         else:
-            correct = (auto != "FAIL")
+            auto = "FAIL" if "FAIL" in statuses else ("WARN" if "WARN" in statuses else ("PASS" if statuses else None))
+            if auto is None:
+                entry_errors.append("no lens verdict status returned")
+                auto = "ERROR"
+                correct = False
+            elif e["expected_verdict"] == "FAIL":
+                correct = (auto == "FAIL")
+            elif e["expected_verdict"] == "WARN":
+                correct = (auto == "WARN")
+            else:
+                correct = (auto != "FAIL")
         rows.append({
             "id": e["id"], "category": e["category"], "expected": e["expected_verdict"], "label_source": e["label_source"],
             "auto": auto, "mesh_status": mesh_status, "learned_status": learned_status, "correct": correct,
-            "flags": lens_flags, "metrics": metrics, "known_defects": e.get("known_defects", []),
+            "flags": lens_flags, "warnings": lens_warnings, "errors": entry_errors,
+            "metrics": metrics, "known_defects": e.get("known_defects", []),
         })
-        print(f"  -> expected {e['expected_verdict']:4s} | auto {auto} (mesh {mesh_status}, learned {learned_status}) | {'OK' if correct else 'MISMATCH'} | {lens_flags[:6]}")
+        status_tag = "ERROR" if entry_errors else ("OK" if correct else "MISMATCH")
+        print(f"  -> expected {e['expected_verdict']:4s} | auto {auto} (mesh {mesh_status}, learned {learned_status}) | {status_tag} | {lens_flags[:6]}")
 
     # Distributions + threshold suggestions
     analysis = {}
     for cat, mdefs in METRICS.items():
-        cat_rows = [r for r in rows if r["category"] == cat]
+        cat_rows = [r for r in rows if r["category"] == cat and not r.get("errors")]
         if not cat_rows:
             continue
         analysis[cat] = {}
         for m, (_, _, direction, tokens) in mdefs.items():
-            goods = [r["metrics"][m] for r in cat_rows if r["expected"] != "FAIL" and isinstance(r["metrics"].get(m), (int, float))]
-            bads_all = [(r["metrics"][m], r) for r in cat_rows if r["expected"] == "FAIL" and isinstance(r["metrics"].get(m), (int, float))]
-            rel = [v for v, r in bads_all if not tokens or any(t in d for t in tokens for d in r["known_defects"])]
+            goods = [
+                r["metrics"][m]
+                for r in cat_rows
+                if r["expected"] == "PASS"
+                and _is_finite_number(r["metrics"].get(m))
+            ]
+            bads_all = [
+                (r["metrics"][m], r)
+                for r in cat_rows
+                if r["expected"] in ("FAIL", "WARN")
+                and _is_finite_number(r["metrics"].get(m))
+            ]
+            rel = [
+                v
+                for v, r in bads_all
+                if tokens and any(t in d for t in tokens for d in r.get("known_defects", []))
+            ]
             analysis[cat][m] = {
                 "good": sorted(round(float(v), 4) for v in goods),
                 "bad_relevant": sorted(round(float(v), 4) for v in rel),
@@ -231,17 +338,31 @@ def main() -> int:
             }
     n_eval = sum(1 for r in rows if r["correct"] is not None)
     n_ok = sum(1 for r in rows if r["correct"])
-    report = {"generated": time.strftime("%Y-%m-%dT%H:%M:%S"), "accuracy": f"{n_ok}/{n_eval}", "rows": rows, "analysis": analysis}
+    n_errors = sum(1 for r in rows if r.get("errors"))
+    report = {
+        "generated": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "accuracy": f"{n_ok}/{n_eval}",
+        "skipped_count": len(skipped),
+        "error_count": n_errors,
+        "skipped": skipped,
+        "rows": rows,
+        "analysis": analysis,
+    }
     (CAL / "calibration_report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
     print("\n=== METRIC DISTRIBUTIONS (good vs relevant bad) ===")
     for cat, ms in analysis.items():
         for m, a in ms.items():
             print(f"[{cat}] {m}: good={a['good']} bad={a['bad_relevant']} sep={a.get('separable')} warn={a.get('suggest_warn')} fail={a.get('suggest_fail')}")
-    print(f"\n=== AUTOMATED VERDICT ACCURACY: {n_ok}/{n_eval} ===")
+    print(f"\n=== AUTOMATED VERDICT ACCURACY: {n_ok}/{n_eval} (skipped={len(skipped)}, errors={n_errors}) ===")
+    for s in skipped:
+        print(f"  SKIPPED {s['id']}: {s['reason']}")
     for r in rows:
         if r["correct"] is False:
-            print(f"  MISMATCH {r['id']}: expected {r['expected']} got {r['auto']} flags={r['flags']}")
+            extra = f" errors={r['errors']}" if r.get("errors") else ""
+            print(f"  MISMATCH {r['id']}: expected {r['expected']} got {r['auto']} flags={r['flags']} warnings={r['warnings']}{extra}")
     print(f"=== SAVED {CAL / 'calibration_report.json'} ===")
+    if n_eval == 0 or n_ok < n_eval or skipped or n_errors > 0:
+        return 1
     return 0
 
 

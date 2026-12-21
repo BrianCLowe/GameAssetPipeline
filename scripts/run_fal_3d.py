@@ -36,7 +36,12 @@ import httpx
 from dotenv import load_dotenv
 
 PIPELINE_ROOT = Path(__file__).resolve().parents[1]
-ENV_CANDIDATES = [Path.cwd() / ".env", Path.cwd() / ".env.local", PIPELINE_ROOT / ".env"]
+ENV_CANDIDATES = [
+    Path.cwd() / ".env.local",
+    Path.cwd() / ".env",
+    PIPELINE_ROOT / ".env.local",
+    PIPELINE_ROOT / ".env",
+]
 DEFAULT_OUT_ROOT = Path.cwd() / "output" / "fal_3d"
 
 
@@ -249,14 +254,23 @@ def download_file(url: str, dest: Path) -> int:
     if not is_allowed_download_url(url):
         raise ValueError(f"Refusing non-HTTPS download URL: {url}")
     dest.parent.mkdir(parents=True, exist_ok=True)
-    with httpx.stream("GET", url, timeout=180.0, follow_redirects=True) as resp:
-        resp.raise_for_status()
-        total = 0
-        with dest.open("wb") as fh:
-            for chunk in resp.iter_bytes(chunk_size=65536):
-                fh.write(chunk)
-                total += len(chunk)
-    return total
+    part_path = dest.with_name(f"{dest.name}.part")
+    try:
+        with httpx.stream("GET", url, timeout=180.0, follow_redirects=True) as resp:
+            resp.raise_for_status()
+            total = 0
+            with part_path.open("wb") as fh:
+                for chunk in resp.iter_bytes(chunk_size=65536):
+                    fh.write(chunk)
+                    total += len(chunk)
+        os.replace(part_path, dest)
+        return total
+    except BaseException:
+        try:
+            part_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def run_single_model(
@@ -265,6 +279,7 @@ def run_single_model(
     out_dir: Path,
     symmetry: str,
     image_urls: list[str] | None = None,
+    timeout_s: float = 900.0,
 ) -> dict[str, Any]:
     import fal_client
 
@@ -307,6 +322,41 @@ def run_single_model(
     print(f"[{spec.key}] Queued request_id={request_id}")
 
     try:
+        completed = False
+        for event in handler.iter_events(with_logs=False):
+            if isinstance(event, fal_client.Completed):
+                completed = True
+                break
+            if timeout_s > 0.0 and (time.monotonic() - t0) >= timeout_s:
+                elapsed_to = round(time.monotonic() - t0, 1)
+                print(
+                    f"[{spec.key}] Timed out after {elapsed_to}s (limit {timeout_s:.0f}s, request_id={request_id})",
+                    file=sys.stderr,
+                )
+                return {
+                    "model": spec.key,
+                    "label": spec.label,
+                    "endpoint_id": spec.endpoint_id,
+                    "request_id": request_id,
+                    "status": "timeout",
+                    "elapsed_s": elapsed_to,
+                    "error": f"Timed out after {elapsed_to}s (limit {timeout_s:.0f}s)",
+                }
+        if not completed and timeout_s > 0.0 and (time.monotonic() - t0) >= timeout_s:
+            elapsed_to = round(time.monotonic() - t0, 1)
+            print(
+                f"[{spec.key}] Timed out after {elapsed_to}s (limit {timeout_s:.0f}s, request_id={request_id})",
+                file=sys.stderr,
+            )
+            return {
+                "model": spec.key,
+                "label": spec.label,
+                "endpoint_id": spec.endpoint_id,
+                "request_id": request_id,
+                "status": "timeout",
+                "elapsed_s": elapsed_to,
+                "error": f"Timed out after {elapsed_to}s (limit {timeout_s:.0f}s)",
+            }
         result = handler.get()
     except Exception as exc:
         err_text = str(exc)
@@ -328,8 +378,22 @@ def run_single_model(
     if glb_url:
         ext = ".fbx" if ".fbx" in urllib.parse.urlparse(glb_url).path.lower() else ".glb"
         glb_path = model_dir / f"{out_dir.name}_{spec.key}{ext}"
-        glb_bytes = download_file(glb_url, glb_path)
-        print(f"[{spec.key}] Saved {glb_path.name} ({glb_bytes / (1024 * 1024):.2f} MB) in {elapsed}s")
+        try:
+            glb_bytes = download_file(glb_url, glb_path)
+            print(f"[{spec.key}] Saved {glb_path.name} ({glb_bytes / (1024 * 1024):.2f} MB) in {elapsed}s")
+        except Exception as exc:
+            err_text = str(exc)
+            print(f"[{spec.key}] GLB download failed (request_id={request_id}): {err_text}", file=sys.stderr)
+            return {
+                "model": spec.key,
+                "label": spec.label,
+                "endpoint_id": spec.endpoint_id,
+                "request_id": request_id,
+                "status": "download_error",
+                "elapsed_s": elapsed,
+                "error": err_text,
+                "glb_url": glb_url,
+            }
     else:
         print(f"[{spec.key}] Completed in {elapsed}s, but no GLB URL found in response (see result.json)", file=sys.stderr)
 
@@ -376,8 +440,13 @@ def main() -> int:
         help="Symmetry hint for Meshy 7.1 (default: auto).",
     )
     parser.add_argument("--out-root", default=str(DEFAULT_OUT_ROOT), help="Output root directory.")
+    parser.add_argument("--timeout", type=float, default=900.0, help="Per-model queue polling timeout in seconds (default: 900.0).")
     parser.add_argument("--dry-run", action="store_true", help="Validate setup and print estimated cost without calling fal.")
     args = parser.parse_args()
+
+    if args.timeout <= 0.0:
+        print(f"ERROR: --timeout must be > 0, got {args.timeout}", file=sys.stderr)
+        return 2
 
     for env_file in ENV_CANDIDATES:
         if env_file.is_file():
@@ -404,7 +473,10 @@ def main() -> int:
         image_paths.append(p)
     image_path = image_paths[0]
 
-    selected_keys = [m.strip().lower() for m in args.models.split(",") if m.strip()]
+    selected_keys = list(dict.fromkeys(m.strip().lower() for m in args.models.split(",") if m.strip()))
+    if not selected_keys:
+        print(f"ERROR: --models cannot be empty. Valid: {', '.join(MODELS.keys())}", file=sys.stderr)
+        return 2
     unknown = [m for m in selected_keys if m not in MODELS]
     if unknown:
         print(f"ERROR: Unknown model key(s): {', '.join(unknown)}. Valid: {', '.join(MODELS.keys())}", file=sys.stderr)
@@ -463,12 +535,25 @@ def main() -> int:
 
     results: list[dict[str, Any]] = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=len(selected)) as pool:
-        futs = [
-            pool.submit(run_single_model, spec, uploaded_url, out_dir, args.symmetry, uploaded_urls)
+        fut_to_spec = {
+            pool.submit(run_single_model, spec, uploaded_url, out_dir, args.symmetry, uploaded_urls, args.timeout): spec
             for spec in selected
-        ]
-        for fut in concurrent.futures.as_completed(futs):
-            results.append(fut.result())
+        }
+        for fut in concurrent.futures.as_completed(fut_to_spec):
+            spec = fut_to_spec[fut]
+            try:
+                results.append(fut.result())
+            except Exception as exc:
+                print(f"[{spec.key}] Unexpected worker error: {exc}", file=sys.stderr)
+                results.append(
+                    {
+                        "model": spec.key,
+                        "label": spec.label,
+                        "endpoint_id": spec.endpoint_id,
+                        "status": "worker_error",
+                        "error": str(exc),
+                    }
+                )
 
     results.sort(key=lambda r: selected_keys.index(r["model"]))
     summary = {

@@ -74,6 +74,8 @@ def _relaunch_inside_blender_if_needed() -> None:
         blender_exe,
         "--background",
         "--factory-startup",
+        "--python-exit-code",
+        "1",
         "--python",
         script_path,
         "--",
@@ -99,6 +101,7 @@ if _SCRIPTS_DIR not in sys.path:
 
 import garment_fit_optics  # noqa: E402
 import character_roi_optics  # noqa: E402
+import optics_draw  # noqa: E402
 
 # Calibrated Tier-1 character thresholds — overridden by scripts/optics_thresholds.json ["mesh_tier1"].
 # Locked 2026-12-19 via scripts/calibration/run_calibration.py across 17 character corpus cases.
@@ -335,6 +338,24 @@ def import_asset(input_path: Path) -> None:
         raise ValueError(f"Unsupported 3D asset extension: {ext}")
 
 
+def append_blend_asset(input_path: Path) -> list[bpy.types.Object]:
+    """Append all objects from a .blend file into the current scene without wiping existing objects."""
+    with bpy.data.libraries.load(str(input_path), link=False) as (data_from, data_to):
+        data_to.objects = list(data_from.objects)
+    appended: list[bpy.types.Object] = []
+    scene_col = bpy.context.scene.collection
+    for obj in data_to.objects:
+        if obj is None:
+            continue
+        try:
+            scene_col.objects.link(obj)
+        except RuntimeError:
+            pass
+        appended.append(obj)
+    bpy.context.view_layer.update()
+    return appended
+
+
 # ---------------------------------------------------------------------------
 # Evaluated Depsgraph World-Space BMesh Extraction & Topology Analysis
 # ---------------------------------------------------------------------------
@@ -352,6 +373,8 @@ def build_combined_world_bmesh(mesh_objs: list[bpy.types.Object]) -> tuple[bmesh
         bm_part = bmesh.new()
         bm_part.from_mesh(eval_mesh)
         bm_part.transform(eval_obj.matrix_world)
+        if eval_obj.matrix_world.to_3x3().determinant() < 0.0:
+            bmesh.ops.reverse_faces(bm_part, faces=bm_part.faces[:])
         bmesh.ops.triangulate(bm_part, faces=bm_part.faces[:])
 
         # Append into combined bmesh via temporary mesh datablock
@@ -387,6 +410,8 @@ def compute_welded_islands_and_topology(
             "largest_island_tri_fraction": 0.0,
             "floating_trash_island_count": 0,
             "non_manifold_edge_ratio": 0.0,
+            "inconsistent_winding_edge_ratio": 0.0,
+            "open_boundary_edge_count": 0,
             "degenerate_triangle_count": 0,
             "radial_outward_normal_score": 1.0,
             "unbeveled_sharp_edge_ratio": 0.0,
@@ -624,9 +649,10 @@ def _trace_upstream_image_and_channel(
     link = socket.links[0]
     from_node = link.from_node
     from_sock = link.from_socket
-    if id(from_node) in visited:
+    node_ptr = from_node.as_pointer()
+    if node_ptr in visited:
         return None, None
-    visited.add(id(from_node))
+    visited.add(node_ptr)
 
     if from_node.type == "TEX_IMAGE" and getattr(from_node, "image", None):
         return from_node.image, None
@@ -661,25 +687,27 @@ def _image_to_numpy_rgba(img: bpy.types.Image, max_dim: int = 512) -> np.ndarray
     return arr[::stride_y, ::stride_x, :]
 
 
+def _is_srgb_byte_image(img: bpy.types.Image) -> bool:
+    return (not img.is_float) and ("srgb" in img.colorspace_settings.name.lower())
+
+
 def inspect_pbr_materials_and_baked_ao(
     mesh_objs: list[bpy.types.Object],
     bm_welded: bmesh.types.BMesh,
     diag_m: float,
 ) -> tuple[list[PbrSlotMetric], float]:
     """Inspect Principled BSDF textures and measure concavity-to-dark-albedo mud correlation."""
-    seen_mats: dict[str, bpy.types.Material] = {}
-    first_base_img: bpy.types.Image | None = None
-    first_metal_img: bpy.types.Image | None = None
-    first_metal_ch: int = 2
+    seen_mats: dict[int, bpy.types.Material] = {}
+    mat_textures: dict[int, tuple[bpy.types.Image, bpy.types.Image | None, int]] = {}
 
     for obj in mesh_objs:
         for slot in obj.material_slots:
-            if slot.material and slot.material.name not in seen_mats:
-                seen_mats[slot.material.name] = slot.material
+            if slot.material and slot.material.as_pointer() not in seen_mats:
+                seen_mats[slot.material.as_pointer()] = slot.material
 
     slot_metrics: list[PbrSlotMetric] = []
-    for mat_name, mat in seen_mats.items():
-        m = PbrSlotMetric(material_name=mat_name)
+    for mat_ptr, mat in seen_mats.items():
+        m = PbrSlotMetric(material_name=mat.name)
         nt = mat.node_tree
         bsdf = next((n for n in nt.nodes if n.type == "BSDF_PRINCIPLED"), None) if nt else None
         if bsdf:
@@ -688,19 +716,18 @@ def inspect_pbr_materials_and_baked_ao(
             metal_img, metal_ch = _trace_upstream_image_and_channel(bsdf.inputs.get("Metallic"))
             norm_img, _ = _trace_upstream_image_and_channel(bsdf.inputs.get("Normal"))
 
-            if metal_img is not None and first_metal_img is None:
-                first_metal_img = metal_img
-                first_metal_ch = metal_ch if metal_ch is not None else (2 if metal_img == rough_img else 0)
+            resolved_metal_ch = metal_ch if metal_ch is not None else (2 if metal_img == rough_img else 0)
 
             if base_img is not None:
                 m.has_base_color_tex = True
-                if first_base_img is None:
-                    first_base_img = base_img
+                mat_textures[mat_ptr] = (base_img, metal_img, resolved_metal_ch)
                 rgba = _image_to_numpy_rgba(base_img)
                 if rgba is not None:
                     mask = rgba[:, :, 3] > 0.05
                     rgb = rgba[mask, :3] if np.any(mask) else rgba[:, :, :3].reshape(-1, 3)
-                    # Blender `img.pixels` for sRGB textures returns scene-linear floats in 5.x
+                    # Blender `img.pixels` for 8-bit sRGB textures returns raw sRGB [0..1]; linearize before luminance
+                    if _is_srgb_byte_image(base_img):
+                        rgb = optics_draw.srgb_to_linear(rgb)
                     lum = 0.2126 * rgb[:, 0] + 0.7152 * rgb[:, 1] + 0.0722 * rgb[:, 2]
                     m.base_color_mean_lum = round(float(np.mean(lum)), 4)
                     m.dark_albedo_ratio = round(float(np.mean(lum < 0.025)), 4)
@@ -735,11 +762,11 @@ def inspect_pbr_materials_and_baked_ao(
 
         slot_metrics.append(m)
 
-    # Baked-AO shadow mud correlation on UV-mapped vertices (stratified by metallic vs dielectric when a metallic map exists)
+    # Baked-AO shadow mud correlation on UV-mapped vertices (stratified per part, material, and metallic tier)
     mud_corr = 0.0
-    if first_base_img is not None and len(bm_welded.faces) > 0:
+    if mat_textures and len(bm_welded.faces) > 0:
         mud_corr = _estimate_baked_ao_albedo_correlation(
-            mesh_objs, first_base_img, bm_welded, diag_m, first_metal_img, first_metal_ch
+            mesh_objs, mat_textures, bm_welded, diag_m
         )
 
     return slot_metrics, round(mud_corr, 4)
@@ -747,31 +774,43 @@ def inspect_pbr_materials_and_baked_ao(
 
 def _estimate_baked_ao_albedo_correlation(
     mesh_objs: list[bpy.types.Object],
-    base_img: bpy.types.Image,
+    mat_textures: dict[int, tuple[bpy.types.Image, bpy.types.Image | None, int]],
     bm_welded: bmesh.types.BMesh,
     diag_m: float,
-    metal_img: bpy.types.Image | None = None,
-    metal_ch: int = 2,
 ) -> float:
     """
     Cast short hemisphere AO rays from sampled UV-mapped surface points; positive correlation
     between geometric occlusion and dark BaseColor proves baked shadow 'mud' in albedo.
     """
-    w, h = base_img.size[0], base_img.size[1]
-    if w <= 0 or h <= 0:
+    img_cache: dict[int, np.ndarray | None] = {}
+
+    def _get_full_rgba(img: bpy.types.Image | None) -> np.ndarray | None:
+        if img is None:
+            return None
+        ptr = img.as_pointer()
+        if ptr in img_cache:
+            return img_cache[ptr]
+        iw, ih = img.size[0], img.size[1]
+        if iw <= 0 or ih <= 0:
+            img_cache[ptr] = None
+            return None
+        raw = np.empty(iw * ih * 4, dtype=np.float32)
+        img.pixels.foreach_get(raw)
+        arr = raw.reshape((ih, iw, 4))
+        img_cache[ptr] = arr
+        return arr
+
+    # Per-material lookup: mat_ptr -> (base_arr, base_is_srgb_byte, met_arr, metal_ch, mat_id)
+    mat_arrs: dict[int, tuple[np.ndarray, bool, np.ndarray | None, int, int]] = {}
+    for mat_id, (mat_ptr, (base_img, metal_img, metal_ch)) in enumerate(mat_textures.items()):
+        base_arr = _get_full_rgba(base_img)
+        if base_arr is None:
+            continue
+        met_arr = _get_full_rgba(metal_img)
+        mat_arrs[mat_ptr] = (base_arr, _is_srgb_byte_image(base_img), met_arr, metal_ch, mat_id)
+
+    if not mat_arrs:
         return 0.0
-
-    raw = np.empty(w * h * 4, dtype=np.float32)
-    base_img.pixels.foreach_get(raw)
-    img_arr = raw.reshape((h, w, 4))
-
-    met_arr: np.ndarray | None = None
-    mw_sz, mh_sz = 0, 0
-    if metal_img is not None and metal_img.size[0] > 0 and metal_img.size[1] > 0:
-        mw_sz, mh_sz = metal_img.size[0], metal_img.size[1]
-        m_raw = np.empty(mw_sz * mh_sz * 4, dtype=np.float32)
-        metal_img.pixels.foreach_get(m_raw)
-        met_arr = m_raw.reshape((mh_sz, mw_sz, 4))
 
     bvh = BVHTree.FromBMesh(bm_welded, epsilon=1e-5)
     depsgraph = bpy.context.evaluated_depsgraph_get()
@@ -787,11 +826,16 @@ def _estimate_baked_ao_albedo_correlation(
 
     occlusions: list[float] = []
     darknesses: list[float] = []
-    stratum_keys: list[tuple[int, int]] = []
+    stratum_keys: list[tuple[int, int, int]] = []
     ray_dist = max(diag_m * 0.18, 0.05)
     eps_offset = max(diag_m * 0.0025, 0.0008)
     global_comp_offset = 0
-    total_mesh_tris = sum(len(o.data.polygons) for o in mesh_objs if getattr(o, "data", None))
+    total_mesh_tris = sum(
+        len(o.data.polygons)
+        for o in mesh_objs
+        if getattr(o, "data", None)
+        and any(s.material is not None and s.material.as_pointer() in mat_arrs for s in o.material_slots)
+    )
     target_total_samples = 600
 
     for obj in mesh_objs:
@@ -800,6 +844,15 @@ def _estimate_baked_ao_albedo_correlation(
         if not me or not me.uv_layers.active:
             if me:
                 eval_obj.to_mesh_clear()
+            continue
+
+        slots = eval_obj.material_slots if len(eval_obj.material_slots) else obj.material_slots
+        slot_lookup = [
+            mat_arrs.get(slot.material.as_pointer()) if slot.material is not None else None
+            for slot in slots
+        ]
+        if not any(slot_lookup):
+            eval_obj.to_mesh_clear()
             continue
 
         # Identify 3D connected vertex components so separate parts in a 1-drawcall atlas
@@ -838,6 +891,15 @@ def _estimate_baked_ao_albedo_correlation(
 
         for t_idx in range(0, len(tris), step):
             tri = tris[t_idx]
+            mat_idx = tri.material_index
+            if mat_idx < 0 or mat_idx >= len(slot_lookup):
+                continue
+            mat_entry = slot_lookup[mat_idx]
+            if mat_entry is None:
+                continue
+            base_arr, base_is_srgb, met_arr, metal_ch, mat_id = mat_entry
+            h, w = base_arr.shape[0], base_arr.shape[1]
+
             v0 = mw @ me.vertices[tri.vertices[0]].co
             v1 = mw @ me.vertices[tri.vertices[1]].co
             v2 = mw @ me.vertices[tri.vertices[2]].co
@@ -850,9 +912,13 @@ def _estimate_baked_ao_albedo_correlation(
             uv1 = uv_data[tri.loops[1]].uv
             uv2 = uv_data[tri.loops[2]].uv
             uv_c = (uv0 + uv1 + uv2) / 3.0
-            px = int((uv_c.x % 1.0) * (w - 1))
-            py = int((uv_c.y % 1.0) * (h - 1))
-            rgb = img_arr[py, px, :3]
+            if not (math.isfinite(uv_c.x) and math.isfinite(uv_c.y)):
+                continue
+            px = min(w - 1, max(0, int((uv_c.x % 1.0) * (w - 1))))
+            py = min(h - 1, max(0, int((uv_c.y % 1.0) * (h - 1))))
+            rgb = base_arr[py, px, :3]
+            if base_is_srgb:
+                rgb = optics_draw.srgb_to_linear(rgb)
             lum = float(0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2])
 
             # Build orthonormal tangent frame around n_world
@@ -872,13 +938,14 @@ def _estimate_baked_ao_albedo_correlation(
             darknesses.append(1.0 - min(1.0, lum))
             comp_id = v_comp[tri.vertices[0]] if n_verts > 0 else 0
             if met_arr is not None:
-                mpx = int((uv_c.x % 1.0) * (mw_sz - 1))
-                mpy = int((uv_c.y % 1.0) * (mh_sz - 1))
+                mh_sz, mw_sz = met_arr.shape[0], met_arr.shape[1]
+                mpx = min(mw_sz - 1, max(0, int((uv_c.x % 1.0) * (mw_sz - 1))))
+                mpy = min(mh_sz - 1, max(0, int((uv_c.y % 1.0) * (mh_sz - 1))))
                 mval = float(met_arr[mpy, mpx, min(3, max(0, metal_ch))])
                 mtier = 2 if mval >= 0.72 else (1 if mval >= 0.32 else 0)
             else:
                 mtier = 0
-            stratum_keys.append((comp_id, mtier))
+            stratum_keys.append((comp_id, mat_id, mtier))
 
         eval_obj.to_mesh_clear()
 
@@ -887,10 +954,10 @@ def _estimate_baked_ao_albedo_correlation(
     occ_arr = np.array(occlusions, dtype=np.float32)
     drk_arr = np.array(darknesses, dtype=np.float32)
 
-    # Pooled within-stratum (3D connected part x PBR metallic tier) correlation:
+    # Pooled within-stratum (3D connected part x material x PBR metallic tier) correlation:
     # Eliminates multi-part / smart-material Simpson's paradox (silver blade vs bronze hilt vs dielectric cavity dirt)
     # while preserving 100% of continuous baked-shadow lighting gradients across single-mesh AI characters/props.
-    groups: dict[tuple[int, int], list[int]] = {}
+    groups: dict[tuple[int, int, int], list[int]] = {}
     for idx, sk in enumerate(stratum_keys):
         groups.setdefault(sk, []).append(idx)
 
@@ -1933,7 +2000,7 @@ def evaluate_qa_rules(report: MeshQAReport) -> None:
             flags.append(f"BIPED_METRIC_SCALE_OUT_OF_RANGE (height {sz:.2f} m; expected ~1.5-2.2 m)")
         if report.width_to_depth_ratio < 1.30:
             flags.append(
-                f"BIPED_NOT_FACING_Y_OR_NOT_APOSE (size_X/size_Y = {report.width_to_depth_ratio:.2f} < 1.30; check 90-deg sideways rotation)"
+                f"BIPED_NOT_FACING_Y_OR_NOT_APOSE (width/depth = {report.width_to_depth_ratio:.2f} < 1.30; check 90-deg sideways rotation or --front-axis)"
             )
         if report.bilateral_x_symmetry_ratio < 0.72:
             warns.append(f"BIPED_X_ASYMMETRY (symmetry ratio {report.bilateral_x_symmetry_ratio:.2f})")
@@ -1967,6 +2034,12 @@ def evaluate_qa_rules(report: MeshQAReport) -> None:
         if report.bilateral_x_symmetry_ratio < 0.72:
             warns.append(f"GARMENT_X_ASYMMETRY (symmetry ratio {report.bilateral_x_symmetry_ratio:.2f})")
 
+    elif report.resolved_mode == "hard_surface":
+        if report.unbeveled_sharp_edge_ratio > 0.30:
+            warns.append(
+                f"UNBEVELED_RAZOR_90DEG_EDGES ({report.unbeveled_sharp_edge_ratio * 100:.1f}% sharp edges lack bevel chamfer catchlights)"
+            )
+
     # Two-sided garment fit optics (--ref-body): support-zone hover, rim gaps, poke-through, drape sanity
     if report.garment_fit:
         flags.extend(report.garment_fit.get("flags", []))
@@ -1992,12 +2065,6 @@ def evaluate_qa_rules(report: MeshQAReport) -> None:
                 warns.append(f"{token} ({key} {val:.2f}{unit} > {t['warn']:.2f}{unit})")
     elif report.resolved_mode == "biped" and report.character_roi and not report.character_roi.get("has_head", True):
         warns.append("FACE_ROI_HEAD_NOT_FOUND (no head region located; face optics skipped)")
-
-    elif report.resolved_mode == "hard_surface":
-        if report.unbeveled_sharp_edge_ratio > 0.30:
-            warns.append(
-                f"UNBEVELED_RAZOR_90DEG_EDGES ({report.unbeveled_sharp_edge_ratio * 100:.1f}% sharp edges lack bevel chamfer catchlights)"
-            )
 
     # PBR De-Muddying & Convention Checks
     if report.baked_ao_mud_correlation >= 0.42:
@@ -2048,6 +2115,24 @@ def evaluate_qa_rules(report: MeshQAReport) -> None:
 def parse_cli_args() -> argparse.Namespace:
     argv = sys.argv
     script_args = argv[argv.index("--") + 1 :] if "--" in argv else argv[1:]
+    # Pre-normalize `--front-axis -Y/-X/+Y/+X` so argparse does not mistake leading `-` for a flag
+    normalized_args: list[str] = []
+    i = 0
+    while i < len(script_args):
+        tok = script_args[i]
+        if tok == "--front-axis" and i + 1 < len(script_args) and script_args[i + 1].upper() in ("-Y", "+Y", "-X", "+X"):
+            normalized_args.append(f"--front-axis={script_args[i + 1].upper()}")
+            i += 2
+            continue
+        if tok.startswith("--front-axis="):
+            val = tok.split("=", 1)[1]
+            if val.upper() in ("-Y", "+Y", "-X", "+X"):
+                normalized_args.append(f"--front-axis={val.upper()}")
+                i += 1
+                continue
+        normalized_args.append(tok)
+        i += 1
+    script_args = normalized_args
     parser = argparse.ArgumentParser(description="Gate 1 Headless Blender 5.3 3D Mesh & PBR QA Inspector")
     parser.add_argument("--input", required=True, help="Path to .glb, .gltf, .fbx, .obj, or .blend asset")
     parser.add_argument(
@@ -2118,16 +2203,39 @@ def main() -> int:
     body_objs: list[bpy.types.Object] = []
     body_arm = None
     ref_body_path: Path | None = None
+    body_landmarks_path: Path | None = None
+    if args.body_landmarks:
+        body_landmarks_path = Path(args.body_landmarks).resolve()
+        if not body_landmarks_path.is_file():
+            sys.stderr.write(f"ERROR: --body-landmarks not found: {body_landmarks_path}\n")
+            return 2
     if args.ref_body:
         ref_body_path = Path(args.ref_body).resolve()
         if not ref_body_path.is_file():
             sys.stderr.write(f"ERROR: --ref-body not found: {ref_body_path}\n")
             return 2
-        before = set(bpy.context.scene.objects)
-        import_asset(ref_body_path)
-        new_objs = [o for o in bpy.context.scene.objects if o not in before]
-        body_objs = [o for o in new_objs if o.type == "MESH"]
-        body_arm = next((o for o in new_objs if o.type == "ARMATURE"), None)
+        if ref_body_path.suffix.lower() == ".blend":
+            new_objs = append_blend_asset(ref_body_path)
+        else:
+            before = set(bpy.context.scene.objects)
+            import_asset(ref_body_path)
+            new_objs = [o for o in bpy.context.scene.objects if o not in before]
+        body_arms = [o for o in new_objs if o.type == "ARMATURE"]
+        body_bone_shapes = {
+            pb.custom_shape for a in body_arms for pb in a.pose.bones if pb.custom_shape is not None
+        }
+        body_objs = [
+            o for o in new_objs
+            if o.type == "MESH"
+            and not o.hide_get()
+            and o.visible_get()
+            and o not in body_bone_shapes
+            and not any(c.name == "glTF_not_exported" for c in o.users_collection)
+        ]
+        if not body_objs:
+            sys.stderr.write(f"ERROR: --ref-body imported 0 visible mesh objects: {ref_body_path}\n")
+            return 2
+        body_arm = body_arms[0] if body_arms else None
         for o in new_objs:
             o.hide_render = True  # keep AOV / reference renders garment-only
 
@@ -2135,13 +2243,17 @@ def main() -> int:
     v_count = len(bm_raw.verts)
     t_count = len(bm_raw.faces)
 
+    facing_x = args.front_axis.upper() in ("+X", "-X")
+    lat_idx = 1 if facing_x else 0
+    depth_idx = 0 if facing_x else 1
+
     if v_count > 0:
         coords = np.array([[v.co.x, v.co.y, v.co.z] for v in bm_raw.verts], dtype=np.float64)
         bmin_arr = coords.min(axis=0)
         bmax_arr = coords.max(axis=0)
-        neg_x_span = abs(min(0.0, float(bmin_arr[0])))
-        pos_x_span = abs(max(0.0, float(bmax_arr[0])))
-        sym_x = min(neg_x_span, pos_x_span) / max(neg_x_span, pos_x_span, 1e-6)
+        neg_lat_span = abs(min(0.0, float(bmin_arr[lat_idx])))
+        pos_lat_span = abs(max(0.0, float(bmax_arr[lat_idx])))
+        sym_x = min(neg_lat_span, pos_lat_span) / max(neg_lat_span, pos_lat_span, 1e-6)
     else:
         bmin_arr = np.zeros(3)
         bmax_arr = np.zeros(3)
@@ -2151,6 +2263,8 @@ def main() -> int:
     bmax = Vector(bmax_arr.tolist())
     size_vec = bmax - bmin
     diag_m = max(size_vec.length, 1e-4)
+    width_m = float(size_vec[lat_idx])
+    depth_m = float(size_vec[depth_idx])
 
     resolved_mode = args.mode
     if resolved_mode == "auto" and body_objs:
@@ -2160,7 +2274,7 @@ def main() -> int:
             size_vec.z >= 1.25
             and size_vec.z <= 2.60
             and size_vec.z > max(size_vec.x, size_vec.y) * 1.15
-            and size_vec.x > size_vec.y * 1.15
+            and width_m > depth_m * 1.15
         )
         resolved_mode = "biped" if (bone_count >= 15 or is_humanoid_proportions) else "prop"
 
@@ -2172,7 +2286,7 @@ def main() -> int:
     pbr_slots, mud_corr = inspect_pbr_materials_and_baked_ao(mesh_objs, bm_welded, diag_m)
 
     center_xy_mm = math.hypot(0.5 * (bmin.x + bmax.x), 0.5 * (bmin.y + bmax.y)) * 1000.0
-    w_to_d = float(size_vec.x) / max(float(size_vec.y), 1e-5)
+    w_to_d = width_m / max(depth_m, 1e-5)
 
     report = MeshQAReport(
         status="PASS",
@@ -2235,8 +2349,8 @@ def main() -> int:
     # Two-sided garment fit optics against the reference body (Phase 2 / Milestone 2)
     if body_objs and len(mesh_objs) > 0 and t_count > 0:
         lm_json = None
-        if args.body_landmarks:
-            lm_json = json.loads(Path(args.body_landmarks).read_text(encoding="utf-8"))
+        if body_landmarks_path is not None:
+            lm_json = json.loads(body_landmarks_path.read_text(encoding="utf-8"))
         fit = garment_fit_optics.run_garment_fit_optics(
             garment_objs=mesh_objs,
             body_objs=body_objs,

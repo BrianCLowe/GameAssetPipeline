@@ -7,25 +7,31 @@ garment fitting and FLUX.3 A-pose concept turnarounds match exact MetaHuman
 proportions and joint angles.
 
 Usage (headless UnrealEditor-Cmd.exe):
-  UnrealEditor-Cmd.exe "<Project>.uproject" -NullRHI -NoSound -Unattended -NoSplash ^
-      -run=pythonscript -script="...ue_export_metahuman_ref.py"
+  UnrealEditor-Cmd.exe "<Project>.uproject" -AllowCommandletRendering -NoSound -Unattended -NoSplash ^
+      -ExecutePythonScript="...ue_export_metahuman_ref.py"
+
+Optional env / CLI overrides:
+  MH_REF_OUT_DIR / --out-dir
+  MH_FULLBODY_ASSET / --fullbody-asset
+  MH_TINA_ASSET / --tina-asset (optional secondary comparison body; empty by default)
 """
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
+import sys
 from pathlib import Path
 
 import unreal
 
-DEFAULT_OUT_DIR = Path(
-    r"c:\Users\Brian\Projects\GameAssetPipeline\output\medieval_noble_dress\ref"
-)
+REPO_ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_OUT_DIR = REPO_ROOT / "output" / "metahuman_ref"
 DEFAULT_FULLBODY_ASSET = (
     "/Game/Fab/MetaHuman_Casual_Shorts_01/OA_ARCJ_SHORTS/BINDING/NewMetaHumanCharacter_FullBody"
 )
-DEFAULT_TINA_ASSET = "/Game/Tina/Unpacked/TinaAssembled/Body/SKM_MC_Tina_BodyMesh"
+DEFAULT_TINA_ASSET = ""
 
 LANDMARK_BONES = [
     "root",
@@ -86,11 +92,20 @@ def export_skm_fbx(asset_path: str, out_fbx: Path) -> unreal.SkeletalMesh:
 
 
 def extract_bone_landmarks(mesh: unreal.SkeletalMesh) -> dict:
-    # Spawn a transient SkeletalMeshComponent via Preview/World or read RefSkeleton via PoseableMesh
-    world = unreal.EditorLevelLibrary.get_editor_world()
-    actor = unreal.EditorLevelLibrary.spawn_actor_from_class(
-        unreal.SkeletalMeshActor, unreal.Vector(0, 0, 0), unreal.Rotator(0, 0, 0)
+    # Spawn a transient SkeletalMeshActor via EditorActorSubsystem so the level is never dirtied
+    eas = unreal.get_editor_subsystem(unreal.EditorActorSubsystem)
+    if eas is None:
+        raise RuntimeError(
+            "EditorActorSubsystem is unavailable. Invoke via -ExecutePythonScript= or a live Editor session."
+        )
+    actor = eas.spawn_actor_from_class(
+        unreal.SkeletalMeshActor,
+        unreal.Vector(0.0, 0.0, 0.0),
+        unreal.Rotator(roll=0.0, pitch=0.0, yaw=0.0),
+        transient=True,
     )
+    if actor is None:
+        raise RuntimeError(f"Failed to spawn transient SkeletalMeshActor for {mesh.get_path_name()}")
     try:
         comp = actor.skeletal_mesh_component
         comp.set_skinned_asset_and_update(mesh, False)
@@ -125,25 +140,57 @@ def extract_bone_landmarks(mesh: unreal.SkeletalMesh) -> dict:
             "bones_cm": bones,
         }
     finally:
-        unreal.EditorLevelLibrary.destroy_actor(actor)
+        if actor is not None:
+            eas.destroy_actor(actor)
+
+
+def parse_args() -> argparse.Namespace:
+    ap = argparse.ArgumentParser(description="Export MetaHuman reference SkeletalMesh FBX and bone landmarks JSON.")
+    ap.add_argument(
+        "--out-dir",
+        default=os.environ.get("MH_REF_OUT_DIR", str(DEFAULT_OUT_DIR)),
+        help="Output directory for FBX and mh_landmarks.json (env: MH_REF_OUT_DIR).",
+    )
+    ap.add_argument(
+        "--fullbody-asset",
+        default=os.environ.get("MH_FULLBODY_ASSET", DEFAULT_FULLBODY_ASSET),
+        help="UE asset path for the combined MetaHuman Body+Head SkeletalMesh (env: MH_FULLBODY_ASSET).",
+    )
+    ap.add_argument(
+        "--tina-asset",
+        "--secondary-asset",
+        dest="tina_asset",
+        default=os.environ.get("MH_TINA_ASSET", DEFAULT_TINA_ASSET),
+        help="Optional secondary body SkeletalMesh asset path for comparison (env: MH_TINA_ASSET).",
+    )
+    args, _ = ap.parse_known_args(sys.argv[1:])
+    return args
 
 
 def main() -> None:
-    out_dir = Path(os.environ.get("MH_REF_OUT_DIR", str(DEFAULT_OUT_DIR)))
-    fullbody_asset = os.environ.get("MH_FULLBODY_ASSET", DEFAULT_FULLBODY_ASSET)
-    tina_asset = os.environ.get("MH_TINA_ASSET", DEFAULT_TINA_ASSET)
+    args = parse_args()
+    out_dir = Path(args.out_dir)
+    fullbody_asset = args.fullbody_asset
+    tina_asset = args.tina_asset
 
     out_dir.mkdir(parents=True, exist_ok=True)
     fullbody_mesh = export_skm_fbx(fullbody_asset, out_dir / "mh_female_fullbody.fbx")
     landmarks = extract_bone_landmarks(fullbody_mesh)
 
     if tina_asset:
-        tina_mesh = export_skm_fbx(tina_asset, out_dir / "tina_body.fbx")
-        landmarks["tina_comparison"] = extract_bone_landmarks(tina_mesh)
+        try:
+            tina_mesh = export_skm_fbx(tina_asset, out_dir / "tina_body.fbx")
+            landmarks["tina_comparison"] = extract_bone_landmarks(tina_mesh)
+        except Exception as exc:
+            unreal.log_warning(
+                f"[MH_REF] Optional secondary comparison body '{tina_asset}' unavailable ({exc}); "
+                "continuing to write mh_landmarks.json."
+            )
 
     lm_path = out_dir / "mh_landmarks.json"
     lm_path.write_text(json.dumps(landmarks, indent=2), encoding="utf-8")
     unreal.log(f"[MH_REF] Wrote landmarks -> {lm_path}")
 
 
-main()
+if __name__ == "__main__":
+    main()

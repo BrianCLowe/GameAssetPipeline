@@ -39,6 +39,8 @@ def _outward_only_clearance(
     sleeve_clearance_mm: float,
     iters: int = 8,
     smooth_topology: bool = True,
+    fit_style: str = "tunic",
+    **_extra,
 ) -> dict:
     """Pre-1fdc955 behaviour: push penetrating verts OUT, never pull hovering collar/shoulders IN."""
     bvh_real = pmg._bvh_from_object_data(real_body_obj)
@@ -95,8 +97,16 @@ def main() -> None:
     variant = "current"
     if "--variant" in argv:
         i = argv.index("--variant")
+        if i + 1 >= len(argv) or argv[i + 1].startswith("-"):
+            raise SystemExit("ERROR: --variant requires a value (floating_v2 | current)")
         variant = argv[i + 1]
         del argv[i : i + 2]
+    else:
+        for idx, tok in enumerate(argv):
+            if tok.startswith("--variant="):
+                variant = tok.split("=", 1)[1]
+                del argv[idx]
+                break
     if variant == "floating_v2":
         pmg.conform_collar_and_enforce_clearance = _outward_only_clearance
         print("[CALIB_REGEN] variant=floating_v2 -> inward collar conform DISABLED (outward-only clearance)")

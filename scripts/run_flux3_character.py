@@ -26,36 +26,81 @@ from typing import Any
 import httpx
 
 COMFY_URL_DEFAULT = "http://127.0.0.1:8188"
-COMFY_ROOT = Path(r"C:\ComfyUI\ComfyUI")
+COMFY_ROOT = Path(os.environ.get("COMFYUI_ROOT", r"C:\ComfyUI\ComfyUI"))
 COMFY_INPUT = COMFY_ROOT / "input"
 
 
-def wait_for_comfy(base_url: str, timeout_s: float = 90.0) -> dict[str, Any]:
+def wait_for_comfy(
+    base_url: str,
+    timeout_s: float = 90.0,
+    client: httpx.Client | None = None,
+) -> dict[str, Any]:
+    base_url = base_url.rstrip("/")
+    own_client = client is None
+    http = client if client is not None else httpx.Client()
     t0 = time.time()
-    while True:
-        try:
-            r = httpx.get(f"{base_url}/system_stats", timeout=5.0)
-            if r.status_code == 200:
-                return r.json()
-        except Exception:
-            pass
-        if time.time() - t0 > timeout_s:
-            raise RuntimeError(f"ComfyUI at {base_url} did not respond within {timeout_s}s")
-        time.sleep(1.5)
+    try:
+        while True:
+            try:
+                r = http.get(f"{base_url}/system_stats", timeout=5.0)
+                if r.status_code == 200:
+                    return r.json()
+            except Exception:
+                pass
+            if time.time() - t0 > timeout_s:
+                raise RuntimeError(f"ComfyUI at {base_url} did not respond within {timeout_s}s")
+            time.sleep(1.5)
+    finally:
+        if own_client:
+            http.close()
 
 
-def pick_installed_model(subdir: str, candidates: list[str]) -> str:
-    d = COMFY_ROOT / "models" / subdir
+def pick_installed_model(
+    subdir: str,
+    candidates: list[str],
+    comfy_root: Path | None = None,
+    base_url: str | None = None,
+    client: httpx.Client | None = None,
+) -> str:
+    root = comfy_root if comfy_root is not None else COMFY_ROOT
+    d = root / "models" / subdir
     for c in candidates:
         if (d / c).exists():
             return c
+    node_field = {
+        "diffusion_models": ("UNETLoader", "unet_name"),
+        "text_encoders": ("CLIPLoader", "clip_name"),
+        "vae": ("VAELoader", "vae_name"),
+    }.get(subdir)
+    if base_url and node_field:
+        try:
+            schema = get_node_schema(base_url, node_field[0], client=client)
+            spec = schema.get("input", {}).get("required", {}).get(node_field[1])
+            if isinstance(spec, list) and spec and isinstance(spec[0], list):
+                available = set(spec[0])
+                for c in candidates:
+                    if c in available:
+                        return c
+        except Exception:
+            pass
     raise FileNotFoundError(f"None of {candidates} found in {d}")
 
 
-def get_node_schema(base_url: str, node_type: str) -> dict[str, Any]:
-    r = httpx.get(f"{base_url}/object_info/{node_type}", timeout=10.0)
-    r.raise_for_status()
-    return r.json().get(node_type, {})
+def get_node_schema(
+    base_url: str,
+    node_type: str,
+    client: httpx.Client | None = None,
+) -> dict[str, Any]:
+    base_url = base_url.rstrip("/")
+    own_client = client is None
+    http = client if client is not None else httpx.Client()
+    try:
+        r = http.get(f"{base_url}/object_info/{node_type}", timeout=10.0)
+        r.raise_for_status()
+        return r.json().get(node_type, {})
+    finally:
+        if own_client:
+            http.close()
 
 
 def build_flux3_prompt_graph(
@@ -163,49 +208,80 @@ def build_flux3_prompt_graph(
     return graph
 
 
-def queue_and_wait(base_url: str, graph: dict[str, Any], out_path: Path, timeout_s: float = 300.0) -> Path:
-    r = httpx.post(f"{base_url}/prompt", json={"prompt": graph}, timeout=30.0)
-    if r.status_code != 200:
-        raise RuntimeError(f"ComfyUI /prompt error {r.status_code}: {r.text}")
-    pid = r.json()["prompt_id"]
-    print(f"  Queued prompt_id={pid} ...", flush=True)
+def queue_and_wait(
+    base_url: str,
+    graph: dict[str, Any],
+    out_path: Path,
+    timeout_s: float = 300.0,
+    client: httpx.Client | None = None,
+) -> Path:
+    base_url = base_url.rstrip("/")
+    own_client = client is None
+    http = client if client is not None else httpx.Client()
+    try:
+        r = http.post(f"{base_url}/prompt", json={"prompt": graph}, timeout=30.0)
+        if r.status_code != 200:
+            raise RuntimeError(f"ComfyUI /prompt error {r.status_code}: {r.text}")
+        pid = r.json()["prompt_id"]
+        print(f"  Queued prompt_id={pid} ...", flush=True)
 
-    t0 = time.time()
-    while True:
-        hr = httpx.get(f"{base_url}/history/{pid}", timeout=15.0)
-        hr.raise_for_status()
-        hist = hr.json()
-        if pid in hist:
-            entry = hist[pid]
-            status = entry.get("status", {})
-            if status.get("status_str") == "error":
-                raise RuntimeError(f"ComfyUI execution error: {json.dumps(status, indent=2)}")
-            outputs = entry.get("outputs", {})
-            for node_out in outputs.values():
-                imgs = node_out.get("images") or []
-                if imgs:
-                    img_info = imgs[0]
-                    fn = img_info["filename"]
-                    sub = img_info.get("subfolder", "")
-                    itype = img_info.get("type", "output")
-                    vr = httpx.get(
-                        f"{base_url}/view",
-                        params={"filename": fn, "subfolder": sub, "type": itype},
-                        timeout=30.0,
-                    )
-                    vr.raise_for_status()
-                    out_path.parent.mkdir(parents=True, exist_ok=True)
-                    out_path.write_bytes(vr.content)
-                    print(f"  Saved {out_path} ({len(vr.content)/1024:.0f} KB) in {time.time()-t0:.1f}s", flush=True)
-                    return out_path
-        if time.time() - t0 > timeout_s:
-            raise TimeoutError(f"Timed out waiting for prompt_id={pid}")
-        time.sleep(1.0)
+        t0 = time.time()
+        transient_errors = 0
+        while True:
+            try:
+                hr = http.get(f"{base_url}/history/{pid}", timeout=15.0)
+                hr.raise_for_status()
+                hist = hr.json()
+                transient_errors = 0
+            except httpx.RequestError as exc:
+                transient_errors += 1
+                if time.time() - t0 > timeout_s or transient_errors >= 10:
+                    raise RuntimeError(
+                        f"ComfyUI /history/{pid} polling failed after {transient_errors} transient errors: {exc}"
+                    ) from exc
+                time.sleep(1.5)
+                continue
+
+            if pid in hist:
+                entry = hist[pid]
+                status = entry.get("status", {})
+                status_str = status.get("status_str")
+                if status_str == "error":
+                    raise RuntimeError(f"ComfyUI execution error: {json.dumps(status, indent=2)}")
+                outputs = entry.get("outputs", {})
+                for node_out in outputs.values():
+                    imgs = node_out.get("images") or []
+                    if imgs:
+                        img_info = imgs[0]
+                        fn = img_info["filename"]
+                        sub = img_info.get("subfolder", "")
+                        itype = img_info.get("type", "output")
+                        vr = http.get(
+                            f"{base_url}/view",
+                            params={"filename": fn, "subfolder": sub, "type": itype},
+                            timeout=30.0,
+                        )
+                        vr.raise_for_status()
+                        out_path.parent.mkdir(parents=True, exist_ok=True)
+                        out_path.write_bytes(vr.content)
+                        print(f"  Saved {out_path} ({len(vr.content)/1024:.0f} KB) in {time.time()-t0:.1f}s", flush=True)
+                        return out_path
+                raise RuntimeError(
+                    f"ComfyUI prompt_id={pid} finished (status={status_str!r}, completed={status.get('completed')}) "
+                    f"with no output images (outputs={list(outputs.keys())})"
+                )
+            if time.time() - t0 > timeout_s:
+                raise TimeoutError(f"Timed out waiting for prompt_id={pid}")
+            time.sleep(1.0)
+    finally:
+        if own_client:
+            http.close()
 
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="FLUX.3 Image Klein T2I & Reference Edit runner for ComfyUI")
     ap.add_argument("--url", default=COMFY_URL_DEFAULT)
+    ap.add_argument("--comfy-root", default=str(COMFY_ROOT), help="Local ComfyUI root directory (default: COMFYUI_ROOT env or C:\\ComfyUI\\ComfyUI)")
     ap.add_argument("--prompt", required=True)
     ap.add_argument("--negative", default="", help="Negative prompt (used when cfg > 1.0, e.g. --variant base)")
     ap.add_argument("--variant", choices=["distilled", "base"], default="distilled", help="Klein checkpoint variant")
@@ -220,51 +296,71 @@ def main() -> None:
     ap.add_argument("--prefix", default="flux3_blight")
     args = ap.parse_args()
 
-    wait_for_comfy(args.url)
-    if args.variant == "base":
-        unet_candidates = ["flux3-image-klein-base-bf16.safetensors", "flux3-image-klein-base-int8-convrot.safetensors"]
-        steps = args.steps if args.steps is not None else 50
-        cfg = args.cfg if args.cfg is not None else 4.0
-    else:
-        unet_candidates = ["flux3-image-klein-bf16.safetensors", "flux3-image-klein-int8-convrot.safetensors"]
-        steps = args.steps if args.steps is not None else 16
-        cfg = args.cfg if args.cfg is not None else 1.0
+    base_url = args.url.rstrip("/")
+    comfy_root = Path(args.comfy_root)
+    comfy_input = comfy_root / "input"
 
-    unet = pick_installed_model("diffusion_models", unet_candidates)
-    clip = pick_installed_model(
-        "text_encoders",
-        ["qwen3vl_4b_int8_convrot.safetensors", "qwen3vl_4b_bf16.safetensors"],
-    )
-    vae = pick_installed_model("vae", ["flux2-vae.safetensors"])
+    with httpx.Client() as client:
+        wait_for_comfy(base_url, client=client)
+        if args.variant == "base":
+            unet_candidates = ["flux3-image-klein-base-bf16.safetensors", "flux3-image-klein-base-int8-convrot.safetensors"]
+            steps = args.steps if args.steps is not None else 50
+            cfg = args.cfg if args.cfg is not None else 4.0
+        else:
+            unet_candidates = ["flux3-image-klein-bf16.safetensors", "flux3-image-klein-int8-convrot.safetensors"]
+            steps = args.steps if args.steps is not None else 16
+            cfg = args.cfg if args.cfg is not None else 1.0
 
-    ref_names: list[str] = []
-    if args.ref:
-        COMFY_INPUT.mkdir(parents=True, exist_ok=True)
-        for rp in args.ref:
-            src = Path(rp)
-            dest_in = COMFY_INPUT / src.name
-            shutil.copy2(src, dest_in)
-            ref_names.append(src.name)
+        unet = pick_installed_model("diffusion_models", unet_candidates, comfy_root=comfy_root, base_url=base_url, client=client)
+        clip = pick_installed_model(
+            "text_encoders",
+            ["qwen3vl_4b_int8_convrot.safetensors", "qwen3vl_4b_bf16.safetensors"],
+            comfy_root=comfy_root,
+            base_url=base_url,
+            client=client,
+        )
+        vae = pick_installed_model("vae", ["flux2-vae.safetensors"], comfy_root=comfy_root, base_url=base_url, client=client)
 
-    seed = args.seed if args.seed is not None else random.randint(1, 2**31 - 1)
-    print(f"Running FLUX.3 Klein [{args.variant}] ({unet} + {clip}) {args.width}x{args.height} steps={steps} cfg={cfg} seed={seed} refs={ref_names}")
-    graph = build_flux3_prompt_graph(
-        base_url=args.url,
-        prompt_text=args.prompt,
-        negative_text=args.negative,
-        width=args.width,
-        height=args.height,
-        seed=seed,
-        steps=steps,
-        cfg=cfg,
-        alpha=args.alpha,
-        unet_name=unet,
-        clip_name=clip,
-        vae_name=vae,
-        ref_image_names=ref_names or None,
-        filename_prefix=args.prefix,
-    )
-    queue_and_wait(args.url, graph, Path(args.out))
+        ref_names: list[str] = []
+        staged_paths: list[Path] = []
+        try:
+            if args.ref:
+                comfy_input.mkdir(parents=True, exist_ok=True)
+                for idx, rp in enumerate(args.ref):
+                    src = Path(rp).resolve()
+                    if not src.is_file():
+                        raise FileNotFoundError(f"Reference image not found: {src}")
+                    unique_name = f"flux3_{os.getpid()}_{idx}_{int(time.time() * 1000)}_{src.name}"
+                    dest_in = comfy_input / unique_name
+                    shutil.copy2(src, dest_in)
+                    staged_paths.append(dest_in)
+                    ref_names.append(unique_name)
+
+            seed = args.seed if args.seed is not None else random.randint(1, 2**31 - 1)
+            print(f"Running FLUX.3 Klein [{args.variant}] ({unet} + {clip}) {args.width}x{args.height} steps={steps} cfg={cfg} seed={seed} refs={ref_names}")
+            graph = build_flux3_prompt_graph(
+                base_url=base_url,
+                prompt_text=args.prompt,
+                negative_text=args.negative,
+                width=args.width,
+                height=args.height,
+                seed=seed,
+                steps=steps,
+                cfg=cfg,
+                alpha=args.alpha,
+                unet_name=unet,
+                clip_name=clip,
+                vae_name=vae,
+                ref_image_names=ref_names or None,
+                filename_prefix=args.prefix,
+            )
+            queue_and_wait(base_url, graph, Path(args.out), client=client)
+        finally:
+            for sp in staged_paths:
+                try:
+                    sp.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
 
 if __name__ == "__main__":

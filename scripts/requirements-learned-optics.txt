@@ -9,13 +9,14 @@
 #   2. everything below from PyPI.
 #   3. insightface + mediapipe pull CPU `onnxruntime` and `opencv-python` / `opencv-contrib-python` as deps;
 #      these SHADOW onnxruntime-gpu / opencv-python-headless (same import names). The setup script uninstalls
-#      them and force-reinstalls onnxruntime-gpu + opencv-python-headless with --no-deps.
+#      them and installs either `onnxruntime-gpu==1.32.0` (GPU mode) or `onnxruntime==1.32.0` (-Cpu mode)
+#      plus `opencv-python-headless==5.1.0.95` with --no-deps so -Cpu never downloads onnxruntime-gpu.
 #
-# --- torch (CUDA 13.0 index) ---
+# --- torch (CUDA 13.0 or CPU index; setup_learned_optics.ps1 pins +cu130 or +cpu explicitly) ---
 torch==2.14.1
 torchvision==0.29.1
 # --- inference runtimes / models ---
-onnxruntime-gpu==1.32.0
+# NOTE: onnxruntime-gpu==1.32.0 (GPU) vs onnxruntime==1.32.0 (-Cpu) is installed by setup_learned_optics.ps1
 insightface==2.2
 timm==1.0.32
 lpips==0.1.4

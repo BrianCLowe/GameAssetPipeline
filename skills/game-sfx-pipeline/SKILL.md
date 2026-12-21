@@ -28,10 +28,14 @@ Generate **2–3 takes** per slot and master every take through `scripts/sfx_qa_
 - Trims leading dead silence to `< 10 ms` onset with click-free raised-cosine micro-fades (`3 ms` in, `18–45 ms` out).
 - Removes DC offset + applies `30 Hz` sub-sonic high-pass.
 - Detects `2.5–6.0 kHz` ear-fatigue harshness (`> 34%` energy share) and attenuates smoothly.
-- Normalizes **Active RMS** by gameplay role with soft-knee peak limiting:
-  - **`ui` / `subtle`** (select, swap, click, drop, invalid): **`-20.0 dBFS`** active RMS, peak ≤ `-2.0 dBFS`
-  - **`match` / `gameplay`** (clear, hit, pickup, chute): **`-17.0 dBFS`** active RMS, peak ≤ `-1.5 dBFS`
-  - **`fanfare` / `hero`** (combo, objective clear, win, stampede): **`-15.0 dBFS`** active RMS, peak ≤ `-1.0 dBFS`
+- Normalizes **Active RMS** by gameplay role (`--role` CLI choices: `ui`, `subtle`, `match` / `gameplay`, `fanfare` / `hero`) with soft-knee peak limiting:
+  - **`--role ui`** / **`--role subtle`** (select, swap, click, drop, invalid): **`-20.0 dBFS`** active RMS, peak ≤ `-2.0 dBFS`
+  - **`--role match`** / **`--role gameplay`** (clear, hit, pickup, chute): **`-17.0 dBFS`** active RMS, peak ≤ `-1.5 dBFS`
+  - **`--role fanfare`** / **`--role hero`** (combo, objective clear, win, stampede): **`-15.0 dBFS`** active RMS, peak ≤ `-1.0 dBFS`
+  ```powershell
+  python scripts\sfx_qa_master.py --master raw_take.wav mastered.wav --role gameplay
+  python scripts\sfx_qa_master.py --audit Content\Audio\SFX
+  ```
 
 ## 4. Mandatory Direct Listening Audit
 - **Always listen to every candidate `.wav`** directly (`read_file`) before promoting to `Content/` or importing into Unreal Engine.

@@ -46,7 +46,17 @@ ROLE_TARGETS: dict[str, dict[str, float]] = {
         "peak_db": -1.5,
         "max_dur_s": 1.8,
     },
+    "gameplay": {
+        "rms_db": -17.0,
+        "peak_db": -1.5,
+        "max_dur_s": 1.8,
+    },
     "fanfare": {
+        "rms_db": -15.0,
+        "peak_db": -1.0,
+        "max_dur_s": 4.0,
+    },
+    "hero": {
         "rms_db": -15.0,
         "peak_db": -1.0,
         "max_dur_s": 4.0,
@@ -116,10 +126,13 @@ def read_wav_float(path: str | Path) -> tuple[np.ndarray, int]:
 
 def write_wav_pcm16(path: str | Path, audio: np.ndarray, sr: int) -> None:
     """Write float array (N,) or (N, C) in [-1, 1] to 16-bit PCM WAV."""
+    if sr <= 0:
+        raise ValueError(f"Sample rate must be > 0, got {sr}")
     Path(path).parent.mkdir(parents=True, exist_ok=True)
     if audio.ndim == 1:
         audio = audio[:, None]
-    clipped = np.clip(audio, -0.999969, 0.999969)
+    clean = np.nan_to_num(audio.astype(np.float64), nan=0.0, posinf=1.0, neginf=-1.0)
+    clipped = np.clip(clean, -0.999969, 0.999969)
     pcm = np.round(clipped * 32767.0).astype(np.int16)
     with wave.open(str(path), "wb") as wf:
         wf.setnchannels(audio.shape[1])
@@ -143,29 +156,55 @@ def pcm_bytes_to_wav(raw_pcm: bytes, out_path: str | Path, sr: int = 44100, chan
 
 def analyze_audio(audio: np.ndarray, sr: int, path_label: str = "") -> AudioMetrics:
     """Compute acoustic QA telemetry for a sound effect."""
+    if sr <= 0:
+        raise ValueError(f"Sample rate must be > 0, got {sr}")
     if audio.ndim == 1:
         audio = audio[:, None]
+    audio = np.asarray(audio, dtype=np.float64)
     n_samples, nch = audio.shape
-    dur_s = n_samples / float(sr) if sr > 0 else 0.0
-    mono = audio.mean(axis=1)
+    dur_s = n_samples / float(sr)
 
-    dc = float(np.mean(mono)) if n_samples > 0 else 0.0
-    abs_mono = np.abs(mono)
-    peak = float(np.max(np.abs(audio))) if n_samples > 0 else 0.0
+    if n_samples == 0 or nch == 0:
+        return AudioMetrics(
+            path=path_label,
+            sample_rate=sr,
+            channels=nch,
+            duration_s=0.0,
+            onset_ms=0.0,
+            active_rms_db=-120.0,
+            overall_rms_db=-120.0,
+            peak_db=-120.0,
+            crest_db=0.0,
+            centroid_hz=0.0,
+            harsh_ratio=0.0,
+            screech_peak_hz=0.0,
+            screech_ratio=1.0,
+            dc_offset=0.0,
+            clipped_samples=0,
+            flags=["SILENT"],
+        )
+
+    # Max-magnitude per-channel DC offset (avoids L/R cancellation)
+    ch_means = np.mean(audio, axis=0)
+    dc = float(ch_means[int(np.argmax(np.abs(ch_means)))])
+
+    abs_env = np.max(np.abs(audio), axis=1)
+    peak = float(np.max(abs_env))
     peak_db = lin_to_db(peak)
     clipped = int(np.sum(np.abs(audio) >= 0.995))
 
-    overall_rms = float(np.sqrt(np.mean(mono ** 2))) if n_samples > 0 else 0.0
+    # Multi-channel RMS directly over audio ** 2 across (samples, channels)
+    overall_rms = float(np.sqrt(np.mean(audio ** 2)))
     overall_rms_db = lin_to_db(overall_rms)
 
-    # Frame-based RMS (10 ms windows, 5 ms hop) for active RMS & onset
+    # Frame-based multi-channel RMS (10 ms windows, 5 ms hop) for active RMS
     win = max(64, int(sr * 0.010))
     hop = max(32, int(sr * 0.005))
     if n_samples >= win:
         n_frames = 1 + (n_samples - win) // hop
         idx = np.arange(win)[None, :] + (np.arange(n_frames) * hop)[:, None]
-        frames = mono[idx]
-        frame_rms = np.sqrt(np.mean(frames ** 2, axis=1))
+        sample_pow = np.mean(audio ** 2, axis=1)
+        frame_rms = np.sqrt(np.mean(sample_pow[idx], axis=1))
         max_frame_rms = float(np.max(frame_rms))
         # Active frames: within 24 dB of peak frame AND above -50 dBFS
         thresh = max(db_to_lin(-50.0), max_frame_rms * db_to_lin(-24.0))
@@ -176,14 +215,19 @@ def analyze_audio(audio: np.ndarray, sr: int, path_label: str = "") -> AudioMetr
     active_rms_db = lin_to_db(active_rms)
     crest_db = peak_db - active_rms_db
 
-    # Onset latency: first sample exceeding max(-42 dBFS, peak - 28 dB)
+    # Onset latency: first sample exceeding max(-42 dBFS, peak - 28 dB) on max-abs channel envelope
     onset_thresh = max(db_to_lin(-42.0), peak * db_to_lin(-28.0))
-    above = np.where(abs_mono >= onset_thresh)[0]
+    above = np.where(abs_env >= onset_thresh)[0]
     onset_ms = (float(above[0]) / sr * 1000.0) if len(above) > 0 else dur_s * 1000.0
 
-    # Spectral analysis via Welch PSD (resistant to clip length variance)
-    nperseg = min(4096, max(256, n_samples))
-    freqs, psd = signal.welch(mono, fs=sr, nperseg=nperseg, scaling="spectrum")
+    # Spectral analysis via mean of per-channel Welch PSDs (no out-of-phase cancellation or short-clip warning)
+    nperseg = min(4096, n_samples)
+    if nperseg >= 2:
+        freqs, psd_ch = signal.welch(audio, fs=sr, nperseg=nperseg, scaling="spectrum", axis=0)
+        psd = np.mean(psd_ch, axis=1)
+    else:
+        freqs = np.array([0.0], dtype=np.float64)
+        psd = np.array([0.0], dtype=np.float64)
     total_energy = float(np.sum(psd)) + 1e-18
     centroid_hz = float(np.sum(freqs * psd) / total_energy)
 
@@ -245,6 +289,8 @@ def analyze_audio(audio: np.ndarray, sr: int, path_label: str = "") -> AudioMetr
 
 def _peaking_eq_biquad(sr: int, center_hz: float, q: float, gain_db: float) -> tuple[np.ndarray, np.ndarray]:
     """Audio EQ Cookbook peaking bell filter."""
+    if sr <= 0 or not (0.0 < center_hz < 0.45 * sr):
+        raise ValueError(f"Peaking EQ center_hz={center_hz} out of safe range (0, {0.45 * sr}) for sr={sr}")
     A = 10.0 ** (gain_db / 40.0)
     w0 = 2.0 * math.pi * center_hz / sr
     alpha = math.sin(w0) / (2.0 * q)
@@ -264,6 +310,8 @@ def _peaking_eq_biquad(sr: int, center_hz: float, q: float, gain_db: float) -> t
 
 def _high_shelf_biquad(sr: int, freq_hz: float, gain_db: float, slope: float = 0.8) -> tuple[np.ndarray, np.ndarray]:
     """Audio EQ Cookbook high-shelf filter."""
+    if sr <= 0 or not (0.0 < freq_hz < 0.45 * sr):
+        raise ValueError(f"High-shelf freq_hz={freq_hz} out of safe range (0, {0.45 * sr}) for sr={sr}")
     A = 10.0 ** (gain_db / 40.0)
     w0 = 2.0 * math.pi * freq_hz / sr
     cos_w0 = math.cos(w0)
@@ -315,15 +363,24 @@ def master_audio(
       6. Click-free raised-cosine micro-fades
     """
     notes: list[str] = []
+    if sr <= 0:
+        raise ValueError(f"Input sample rate must be > 0, got {sr}")
+    if target_sr <= 0:
+        raise ValueError(f"Target sample rate must be > 0, got {target_sr}")
     if role not in ROLE_TARGETS:
         raise ValueError(f"Unknown role '{role}'. Choose from {list(ROLE_TARGETS.keys())}")
     cfg = ROLE_TARGETS[role]
     if max_duration_s is None:
         max_duration_s = cfg["max_dur_s"]
+    if not math.isfinite(max_duration_s) or max_duration_s <= 0.0:
+        raise ValueError(f"max_duration_s must be finite and > 0, got {max_duration_s}")
 
     if audio.ndim == 1:
         audio = audio[:, None]
-    x = audio.astype(np.float64).copy()
+    x = np.nan_to_num(audio.astype(np.float64), nan=0.0, posinf=1.0, neginf=-1.0).copy()
+    if x.shape[0] == 0 or x.shape[1] == 0:
+        notes.append("REJECT_EMPTY")
+        return x, target_sr, notes
 
     # 1. Resample to 44.1 kHz if needed
     if sr != target_sr:
@@ -334,8 +391,8 @@ def master_audio(
 
     # 2. Remove DC offset + gentle 30 Hz high-pass
     x -= np.mean(x, axis=0, keepdims=True)
-    sos_hp = signal.butter(2, 30.0, btype="highpass", fs=sr, output="sos")
-    if x.shape[0] > 64:
+    if 30.0 < 0.45 * sr and x.shape[0] > 64:
+        sos_hp = signal.butter(2, 30.0, btype="highpass", fs=sr, output="sos")
         x = signal.sosfiltfilt(sos_hp, x, axis=0)
 
     # Check if silent
@@ -346,8 +403,8 @@ def master_audio(
 
     # 3. Trim leading & trailing silence
     mono_abs = np.max(np.abs(x), axis=1)
-    # Onset threshold: max(-42 dBFS, peak - 28 dB)
-    onset_thresh = max(db_to_lin(-42.0), peak * db_to_lin(-28.0))
+    # Onset threshold: max(-42 dBFS, peak - 28 dB), capped at peak * 0.5 for quiet recordings
+    onset_thresh = min(peak * 0.5, max(db_to_lin(-42.0), peak * db_to_lin(-28.0)))
     above_onset = np.where(mono_abs >= onset_thresh)[0]
     if len(above_onset) > 0:
         pre_roll = int(sr * 0.004)  # 4 ms pre-roll
@@ -355,8 +412,8 @@ def master_audio(
     else:
         start_idx = 0
 
-    # Tail threshold: max(-54 dBFS, peak - 44 dB)
-    tail_thresh = max(db_to_lin(-54.0), peak * db_to_lin(-44.0))
+    # Tail threshold: max(-54 dBFS, peak - 44 dB), capped at peak * 0.25 for quiet tails
+    tail_thresh = min(peak * 0.25, max(db_to_lin(-54.0), peak * db_to_lin(-44.0)))
     above_tail = np.where(mono_abs >= tail_thresh)[0]
     if len(above_tail) > 0:
         tail_pad = int(sr * 0.090)  # 90 ms natural decay cushion
@@ -364,29 +421,34 @@ def master_audio(
     else:
         end_idx = x.shape[0]
 
-    if end_idx > start_idx + int(sr * 0.04):
+    if end_idx > start_idx + max(1, int(sr * 0.005)):
         x = x[start_idx:end_idx]
 
     # Cap excessive trailing duration cleanly
-    max_samples = int(sr * max_duration_s)
+    max_samples = max(1, int(sr * max_duration_s))
     if x.shape[0] > max_samples:
         x = x[:max_samples]
         notes.append(f"capped {max_duration_s:.2f}s")
 
-    # 4. Adaptive de-harshing if 2.5-6 kHz energy is excessive or screechy
+    # 4. Adaptive de-harshing if 2.5-6 kHz energy is excessive or screechy (single-pass causal lfilter: accurate gain, zero pre-ringing)
     if deharsh and x.shape[0] > 256:
         pre_m = analyze_audio(x, sr)
         if pre_m.harsh_ratio > 0.34 or (pre_m.screech_ratio > 70.0 and pre_m.harsh_ratio > 0.20):
             # Target the dominant harsh frequency (clamped to 2.6-5.5 kHz)
             center = min(5500.0, max(2600.0, pre_m.screech_peak_hz if pre_m.screech_peak_hz > 0 else 3800.0))
             cut_db = -5.0 if pre_m.harsh_ratio > 0.45 else -3.5
-            b, a = _peaking_eq_biquad(sr, center_hz=center, q=1.3, gain_db=cut_db)
-            x = signal.filtfilt(b, a, x, axis=0)
+            applied_eq = False
+            if center < 0.45 * sr:
+                b, a = _peaking_eq_biquad(sr, center_hz=center, q=1.3, gain_db=cut_db)
+                x = signal.lfilter(b, a, x, axis=0)
+                applied_eq = True
             # Add a subtle warm high-shelf roll-off if still bright above 7 kHz
-            if pre_m.centroid_hz > 4200.0:
+            if pre_m.centroid_hz > 4200.0 and 6800.0 < 0.45 * sr:
                 bh, ah = _high_shelf_biquad(sr, freq_hz=6800.0, gain_db=-2.5)
-                x = signal.filtfilt(bh, ah, x, axis=0)
-            notes.append(f"de-harshed({center:.0f}Hz {cut_db:+.1f}dB)")
+                x = signal.lfilter(bh, ah, x, axis=0)
+                applied_eq = True
+            if applied_eq:
+                notes.append(f"de-harshed({center:.0f}Hz {cut_db:+.1f}dB)")
 
     # 5. Role-based active RMS loudness normalization + transparent soft-knee limiting
     m = analyze_audio(x, sr)
@@ -445,7 +507,7 @@ def format_metrics_table(rows: list[AudioMetrics]) -> str:
 
 def audit_directory(directory: str | Path) -> list[AudioMetrics]:
     d = Path(directory)
-    wavs = sorted(d.glob("*.wav"))
+    wavs = sorted(d.rglob("*.wav"))
     results: list[AudioMetrics] = []
     for w in wavs:
         audio, sr = read_wav_float(w)
@@ -455,7 +517,8 @@ def audit_directory(directory: str | Path) -> list[AudioMetrics]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Game SFX Acoustic QA & Role-Based Mastering")
-    parser.add_argument("--audit", type=str, help="Audit all .wav files in a directory")
+    parser.add_argument("--audit", type=str, help="Audit all .wav files in a directory (recursively)")
+    parser.add_argument("--strict", action="store_true", help="Exit with code 1 in --audit if any audited file has QA flags")
     parser.add_argument("--master", nargs=2, metavar=("IN_WAV", "OUT_WAV"), help="Master a single WAV file")
     parser.add_argument("--role", type=str, default="ui", choices=list(ROLE_TARGETS.keys()))
     parser.add_argument("--max-dur", type=float, default=None)
@@ -468,15 +531,26 @@ def main() -> int:
             print(f"No .wav files found in {args.audit}")
             return 1
         print(format_metrics_table(rows))
+        if args.strict and any(m.flags for m in rows):
+            return 1
         return 0
 
     if args.master:
         in_p, out_p = args.master
         audio, sr = read_wav_float(in_p)
         before = analyze_audio(audio, sr, in_p)
-        mastered, out_sr, notes = master_audio(
-            audio, sr, role=args.role, max_duration_s=args.max_dur, deharsh=not args.no_deharsh
-        )
+        try:
+            mastered, out_sr, notes = master_audio(
+                audio, sr, role=args.role, max_duration_s=args.max_dur, deharsh=not args.no_deharsh
+            )
+        except ValueError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
+        if "REJECT_SILENT" in notes or "REJECT_EMPTY" in notes:
+            print("BEFORE:")
+            print(format_metrics_table([before]))
+            print("REJECTED:", ", ".join(notes), file=sys.stderr)
+            return 1
         write_wav_pcm16(out_p, mastered, out_sr)
         after = analyze_audio(mastered, out_sr, out_p)
         print("BEFORE:")

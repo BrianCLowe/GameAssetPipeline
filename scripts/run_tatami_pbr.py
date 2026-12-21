@@ -95,6 +95,7 @@ def _http_post_json(url: str, payload: dict[str, Any], timeout: float = 30.0) ->
 
 
 def is_comfy_alive(base_url: str) -> bool:
+    base_url = base_url.rstrip("/")
     try:
         st, _ = _http_get_bytes(f"{base_url}/system_stats", timeout=3.0)
         return st == 200
@@ -102,9 +103,18 @@ def is_comfy_alive(base_url: str) -> bool:
         return False
 
 
-def wait_for_comfy(base_url: str, timeout_s: float = 120.0) -> dict[str, Any]:
+def wait_for_comfy(
+    base_url: str,
+    timeout_s: float = 120.0,
+    proc: subprocess.Popen[Any] | None = None,
+) -> dict[str, Any]:
+    base_url = base_url.rstrip("/")
     t0 = time.time()
     while True:
+        if proc is not None:
+            rc = proc.poll()
+            if rc is not None:
+                raise RuntimeError(f"Headless ComfyUI exited prematurely during startup (returncode={rc})")
         try:
             st, data = _http_get_json(f"{base_url}/system_stats", timeout=5.0)
             if st == 200:
@@ -117,6 +127,7 @@ def wait_for_comfy(base_url: str, timeout_s: float = 120.0) -> dict[str, Any]:
 
 
 def start_headless_comfy(base_url: str, log_path: Path) -> subprocess.Popen[Any]:
+    base_url = base_url.rstrip("/")
     parsed = urlparse(base_url)
     host = parsed.hostname or "127.0.0.1"
     port = parsed.port or 8188
@@ -135,9 +146,17 @@ def start_headless_comfy(base_url: str, log_path: Path) -> subprocess.Popen[Any]
         str(port),
     ]
     print(f"[tatami] Starting headless ComfyUI on {base_url} (log: {log_path})", flush=True)
-    proc = subprocess.Popen(cmd, cwd=str(COMFY_ROOT), stdout=lf, stderr=subprocess.STDOUT)
+    try:
+        proc = subprocess.Popen(cmd, cwd=str(COMFY_ROOT), stdout=lf, stderr=subprocess.STDOUT)
+    except BaseException:
+        lf.close()
+        raise
     proc._log_handle = lf  # type: ignore[attr-defined]
-    wait_for_comfy(base_url, timeout_s=120.0)
+    try:
+        wait_for_comfy(base_url, timeout_s=120.0, proc=proc)
+    except BaseException:
+        stop_headless_comfy(proc)
+        raise
     return proc
 
 
@@ -162,6 +181,7 @@ def stop_headless_comfy(proc: subprocess.Popen[Any] | None) -> None:
 
 def free_comfy_vram(base_url: str) -> None:
     """Unload cached models & clear CUDA cache between Stage A (T2I) and Stage B (Tatami)."""
+    base_url = base_url.rstrip("/")
     try:
         st, _ = _http_post_json(f"{base_url}/free", {"unload_models": True, "free_memory": True}, timeout=15.0)
         if st == 200:
@@ -193,6 +213,7 @@ def queue_and_collect(
     node_to_dest: dict[str, Path],
     timeout_s: float = 600.0,
 ) -> dict[str, Path]:
+    base_url = base_url.rstrip("/")
     st, body = _http_post_json(f"{base_url}/prompt", {"prompt": graph}, timeout=30.0)
     if st != 200:
         raise RuntimeError(f"ComfyUI /prompt error {st}: {body.decode('utf-8', errors='replace')}")
@@ -200,8 +221,20 @@ def queue_and_collect(
     print(f"  Queued prompt_id={pid} ...", flush=True)
 
     t0 = time.time()
+    transient_errors = 0
     while True:
-        _, hist = _http_get_json(f"{base_url}/history/{pid}", timeout=15.0)
+        try:
+            _, hist = _http_get_json(f"{base_url}/history/{pid}", timeout=15.0)
+            transient_errors = 0
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            transient_errors += 1
+            if time.time() - t0 > timeout_s or transient_errors >= 10:
+                raise RuntimeError(
+                    f"ComfyUI /history/{pid} polling failed after {transient_errors} transient errors: {exc}"
+                ) from exc
+            time.sleep(1.5)
+            continue
+
         if pid in hist:
             entry = hist[pid]
             status = entry.get("status", {})
@@ -219,7 +252,16 @@ def queue_and_collect(
                     "subfolder": info.get("subfolder", ""),
                     "type": info.get("type", "output"),
                 })
-                _, img_bytes = _http_get_bytes(f"{base_url}/view?{qs}", timeout=60.0)
+                img_bytes: bytes | None = None
+                for attempt in range(3):
+                    try:
+                        _, img_bytes = _http_get_bytes(f"{base_url}/view?{qs}", timeout=60.0)
+                        break
+                    except (urllib.error.URLError, TimeoutError, OSError):
+                        if attempt == 2:
+                            raise
+                        time.sleep(1.0)
+                assert img_bytes is not None
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 dest.write_bytes(img_bytes)
                 saved[nid] = dest
@@ -457,12 +499,13 @@ def detect_normal_handedness(normal_path: Path, height_path: Path) -> dict[str, 
           * OpenGL (+Y up): Ny > 0  -> corr(Ny, +dH/dy) > 0
           * DirectX (-Y down): Ny < 0 -> corr(Ny, +dH/dy) < 0
     """
-    n_arr = np.asarray(Image.open(normal_path).convert("RGB"), dtype=np.float32) / 255.0
-    h_im = Image.open(height_path)
-    h_raw = np.asarray(h_im, dtype=np.float32)
+    with Image.open(normal_path) as n_im:
+        n_arr = np.asarray(n_im.convert("RGB"), dtype=np.float32) / 255.0
+    with Image.open(height_path) as h_im:
+        h_raw = np.asarray(h_im, dtype=np.float32)
     if h_raw.ndim == 3:
         h_raw = h_raw.mean(axis=-1)
-    h_norm = h_raw / (65535.0 if h_raw.max() > 255.0 else 255.0)
+    h_norm = h_raw / (65535.0 if h_raw.size > 0 and h_raw.max() > 255.0 else 255.0)
     if h_norm.shape != n_arr.shape[:2]:
         h_norm = np.asarray(
             Image.fromarray((np.clip(h_norm, 0, 1) * 255).astype(np.uint8)).resize(
@@ -484,7 +527,12 @@ def detect_normal_handedness(normal_path: Path, height_path: Path) -> dict[str, 
 
     corr_x = _corr(nx, -dh_dx)
     corr_y_opengl = _corr(ny, dh_dy)
-    convention = "opengl_plus_y" if corr_y_opengl >= 0.0 else "directx_minus_y"
+    if abs(corr_y_opengl) < 0.10:
+        convention = "ambiguous"
+    elif corr_y_opengl > 0.0:
+        convention = "opengl_plus_y"
+    else:
+        convention = "directx_minus_y"
     return {
         "detected_convention": convention,
         "corr_nx_vs_neg_dhdx": round(corr_x, 4),
@@ -493,14 +541,27 @@ def detect_normal_handedness(normal_path: Path, height_path: Path) -> dict[str, 
 
 
 def flip_normal_green_channel(normal_path: Path, dst_path: Path) -> None:
-    arr = np.asarray(Image.open(normal_path).convert("RGB"), dtype=np.uint8).copy()
+    with Image.open(normal_path) as im:
+        arr = np.asarray(im.convert("RGB"), dtype=np.uint8).copy()
     arr[:, :, 1] = 255 - arr[:, :, 1]
-    Image.fromarray(arr, mode="RGB").save(dst_path)
+    dst_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = dst_path.with_name(f"{dst_path.stem}.tmp.{os.getpid()}{dst_path.suffix}")
+    try:
+        Image.fromarray(arr, mode="RGB").save(tmp_path, format="PNG")
+        os.replace(tmp_path, dst_path)
+    except BaseException:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def pack_ue5_orm(ao_path: Path, rough_path: Path, out_path: Path, metallic_scalar: float = 0.0) -> None:
-    ao = np.asarray(Image.open(ao_path).convert("L"), dtype=np.uint8)
-    rough = np.asarray(Image.open(rough_path).convert("L").resize((ao.shape[1], ao.shape[0])), dtype=np.uint8)
+    with Image.open(ao_path) as ao_im:
+        ao = np.asarray(ao_im.convert("L"), dtype=np.uint8)
+    with Image.open(rough_path) as r_im:
+        rough = np.asarray(r_im.convert("L").resize((ao.shape[1], ao.shape[0])), dtype=np.uint8)
     metal = np.full_like(ao, int(round(max(0.0, min(1.0, metallic_scalar)) * 255.0)))
     orm = np.stack([ao, rough, metal], axis=-1)
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -576,17 +637,19 @@ def main() -> int:
     pbr_dir.mkdir(parents=True, exist_ok=True)
     src_dir.mkdir(parents=True, exist_ok=True)
 
+    base_url = args.url.rstrip("/")
     tile_x = not args.no_tile_x
     tile_y = not args.no_tile_y
 
     comfy_proc: subprocess.Popen[Any] | None = None
+    staged_comfy_input: Path | None = None
     try:
-        if not is_comfy_alive(args.url):
+        if not is_comfy_alive(base_url):
             if not args.auto_start_comfy:
-                raise RuntimeError(f"ComfyUI is not running at {args.url}; start it or pass --auto-start-comfy.")
-            comfy_proc = start_headless_comfy(args.url, out_dir / "comfyui_headless.log")
+                raise RuntimeError(f"ComfyUI is not running at {base_url}; start it or pass --auto-start-comfy.")
+            comfy_proc = start_headless_comfy(base_url, out_dir / "comfyui_headless.log")
         else:
-            print(f"[tatami] Using running ComfyUI at {args.url}", flush=True)
+            print(f"[tatami] Using running ComfyUI at {base_url}", flush=True)
 
         t_total = time.time()
         seed = args.seed if args.seed is not None else random.randint(1, 2**31 - 1)
@@ -622,20 +685,23 @@ def main() -> int:
                 offset_check=True,
                 filename_prefix=f"tatami_src_{args.slug}",
             )
-            queue_and_collect(args.url, t2i_graph, {"13": source_swatch}, timeout_s=360.0)
+            queue_and_collect(base_url, t2i_graph, {"13": source_swatch}, timeout_s=360.0)
             # Release FLUX.3 weights before loading 20.5 GB Qwen-Image-Edit-2509 + 5 Tatami LoRAs on 24 GB GPU
             print("[tatami] Freeing ComfyUI VRAM before Stage B (Comfy Tatami)...", flush=True)
-            free_comfy_vram(args.url)
+            free_comfy_vram(base_url)
         else:
             in_p = Path(args.image).resolve()
             if not in_p.is_file():
                 raise FileNotFoundError(f"Input swatch not found: {in_p}")
-            shutil.copy2(in_p, source_swatch)
+            if in_p != source_swatch.resolve():
+                with Image.open(in_p) as im:
+                    im.convert("RGB").save(source_swatch, "PNG")
 
-        # Stage input swatch into ComfyUI/input/
+        # Stage input swatch into ComfyUI/input/ under a unique per-run filename
         COMFY_INPUT.mkdir(parents=True, exist_ok=True)
-        comfy_in_name = f"tatami_in_{args.slug}{source_swatch.suffix.lower()}"
-        shutil.copy2(source_swatch, COMFY_INPUT / comfy_in_name)
+        comfy_in_name = f"tatami_in_{os.getpid()}_{int(time.time() * 1000)}_{args.slug}.png"
+        staged_comfy_input = COMFY_INPUT / comfy_in_name
+        shutil.copy2(source_swatch, staged_comfy_input)
 
         # ---- Stage B: Comfy Tatami 5-LoRA 1-step PBR estimation ----
         print(f"[tatami] Stage B: Comfy Tatami 5-LoRA PBR estimation (tile_x={tile_x}, tile_y={tile_y})...", flush=True)
@@ -652,12 +718,20 @@ def main() -> int:
             "45": pbr_dir / f"{args.slug}_height.png",
             "59": pbr_dir / f"{args.slug}_normal.png",
         }
-        queue_and_collect(args.url, i2mat_graph, pbr_targets, timeout_s=600.0)
+        queue_and_collect(base_url, i2mat_graph, pbr_targets, timeout_s=600.0)
 
         # Empirical Normal green-channel handedness check against 16-bit Height
         norm_info = detect_normal_handedness(pbr_targets["59"], pbr_targets["45"])
         norm_flipped = False
-        if args.normal_convention == "directx" and norm_info["detected_convention"] == "opengl_plus_y":
+        if norm_info["detected_convention"] == "ambiguous":
+            if args.normal_convention != "native":
+                print(
+                    f"[tatami] WARNING: Normal handedness correlation is ambiguous "
+                    f"(corr_y_gl={norm_info['corr_ny_vs_dhdy_opengl_sign']}); skipping green-channel flip.",
+                    file=sys.stderr,
+                    flush=True,
+                )
+        elif args.normal_convention == "directx" and norm_info["detected_convention"] == "opengl_plus_y":
             flip_normal_green_channel(pbr_targets["59"], pbr_targets["59"])
             norm_flipped = True
         elif args.normal_convention == "opengl" and norm_info["detected_convention"] == "directx_minus_y":
@@ -687,8 +761,12 @@ def main() -> int:
 
         # ---- Stage C: Data Optics material QA ----
         optics_rc = 0
+        optics_crashed = False
         optics_report: dict[str, Any] | None = None
         if not args.skip_optics:
+            rep_file = optics_dir / "artcraft_optics_report.json"
+            if rep_file.exists():
+                rep_file.unlink()
             qa_cmd = [
                 sys.executable,
                 str(PIPELINE_ROOT / "scripts" / "artcraft_qa_inspect.py"),
@@ -707,9 +785,15 @@ def main() -> int:
             print(qa_proc.stdout.strip(), flush=True)
             if qa_proc.stderr.strip():
                 print(qa_proc.stderr.strip(), file=sys.stderr, flush=True)
-            rep_file = optics_dir / "artcraft_optics_report.json"
             if rep_file.is_file():
                 optics_report = json.loads(rep_file.read_text(encoding="utf-8"))
+            if optics_rc not in (0, 1) or optics_report is None:
+                optics_crashed = True
+                print(
+                    f"[tatami] ERROR: Stage C Data Optics crashed or produced no report (rc={optics_rc}, report_exists={optics_report is not None})",
+                    file=sys.stderr,
+                    flush=True,
+                )
 
         manifest = {
             "slug": args.slug,
@@ -740,8 +824,15 @@ def main() -> int:
         man_path = out_dir / "tatami_manifest.json"
         man_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
         print(f"[tatami] DONE in {manifest['elapsed_sec']}s -> {man_path}", flush=True)
+        if optics_crashed:
+            return optics_rc if optics_rc != 0 else 2
         return optics_rc if args.strict else 0
     finally:
+        if staged_comfy_input is not None:
+            try:
+                staged_comfy_input.unlink(missing_ok=True)
+            except OSError:
+                pass
         stop_headless_comfy(comfy_proc)
 
 

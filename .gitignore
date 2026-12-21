@@ -25,6 +25,7 @@ __pycache__/
 dist/
 build/
 .venv/
+.venv-*/
 venv/
 env/
 .env
@@ -62,6 +63,7 @@ unet/
 *.pth
 *.bin
 *.onnx
+*.task
 
 # --- Tier-2 Learned Optics sidecar (scripts/setup_learned_optics.ps1) ---
 # Dedicated GPU venv + downloaded model weights (insightface / torch hub / HF / mediapipe)
@@ -97,6 +99,8 @@ exports/
 
 # --- Blender ---
 *.blend@
+optix7cache.db
+OptixCache/
 __pycache__/
 
 # --- Unreal / Unity (if nested later) ---

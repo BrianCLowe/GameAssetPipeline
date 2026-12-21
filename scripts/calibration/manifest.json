@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "description": "Agent Data Optics calibration corpus (Milestone 1). Paths are relative to the GameAssetPipeline repo root. expected_verdict = what the AUTOMATED lens for this category must return (FAIL vs non-FAIL); human_verdict = Brian's own judgement when one exists. label_source explains where every label comes from — synthetic/construction labels are known by construction; 'needs_brian_confirm' labels are agent proposals awaiting a human.",
+  "description": "Agent Data Optics calibration corpus (Milestone 1). Paths are relative to the GameAssetPipeline repo root. expected_verdict = what the AUTOMATED lens for this category must return (PASS = non-FAIL, WARN = exact WARN, FAIL = exact FAIL); human_verdict = Brian's own judgement when one exists. label_source explains where every label comes from — synthetic/construction labels are known by construction; 'needs_brian_confirm' labels are agent proposals awaiting a human.",
   "label_sources": {
     "human_quote": "Brian explicitly judged this asset (quote in evidence)",
     "human_quote_regenerated": "Brian judged the original build; this file is a faithful regeneration (original was overwritten)",

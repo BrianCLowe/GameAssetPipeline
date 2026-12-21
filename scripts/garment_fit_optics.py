@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import math
 import re
+import shutil
 from pathlib import Path
 from typing import Any
 
@@ -146,8 +147,11 @@ def world_mesh_arrays(objs: list[bpy.types.Object]) -> tuple[np.ndarray, np.ndar
         nt = len(me.loop_triangles)
         tri = np.empty(nt * 3, dtype=np.int64)
         me.loop_triangles.foreach_get("vertices", tri)
+        tri = tri.reshape(nt, 3)
+        if np.linalg.det(mw[:3, :3]) < 0.0:
+            tri = tri[:, [0, 2, 1]]
         v_parts.append(co)
-        t_parts.append(tri.reshape(nt, 3) + offset)
+        t_parts.append(tri + offset)
         offset += nv
         eo.to_mesh_clear()
     if not v_parts:
@@ -216,12 +220,18 @@ class BodyField:
         self.v, self.t, _ = weld(verts, tris, tol=0.0001)
         self.vn = vertex_normals(self.v, self.t)
         self.bvh = BVHTree.FromPolygons(self.v.tolist(), self.t.tolist(), all_triangles=True)
-        self.bmin = self.v.min(axis=0)
-        self.bmax = self.v.max(axis=0)
+        self.bmin = self.v.min(axis=0) if len(self.v) else np.zeros(3, dtype=np.float64)
+        self.bmax = self.v.max(axis=0) if len(self.v) else np.zeros(3, dtype=np.float64)
 
     def query(self, pts: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Returns (signed clearance mm (N,), nearest body point (N,3), smooth body normal (N,3))."""
         n = len(pts)
+        if n == 0 or len(self.t) == 0:
+            return (
+                np.full(n, np.nan, dtype=np.float64),
+                np.full((n, 3), np.nan, dtype=np.float64),
+                np.full((n, 3), np.nan, dtype=np.float64),
+            )
         loc = np.zeros((n, 3))
         fidx = np.zeros(n, dtype=np.int64)
         ok = np.zeros(n, dtype=bool)
@@ -332,7 +342,8 @@ def compute_landmarks(
             for c in cands:
                 if c in bc:
                     b = bc[c]
-                    bones[key] = np.array([b["x"], b["y"], b["z"]], dtype=np.float64) * 0.01
+                    # UE left-handed cm (x, y, z) maps to Blender right-handed meters (x, -y, z) * 0.01
+                    bones[key] = np.array([b["x"], -b["y"], b["z"]], dtype=np.float64) * 0.01
                     break
         if bones:
             lm["source"] = "landmarks_json"
@@ -556,14 +567,18 @@ def run_garment_fit_optics(
     gv0, gt0 = world_mesh_arrays(garment_objs)
     bv0, bt0 = world_mesh_arrays(collect_body_meshes(body_objs))
     report: dict[str, Any] = {"garment_style": style, "flags": [], "warnings": []}
-    if len(gv0) == 0 or len(bv0) == 0:
-        report["flags"].append("GARMENT_FIT_EMPTY_INPUT (garment or reference body has 0 vertices)")
+    if len(gv0) == 0 or len(bv0) == 0 or len(bt0) == 0:
+        report["flags"].append("GARMENT_FIT_EMPTY_INPUT (garment or reference body has 0 vertices or body has 0 triangles)")
         report["status"] = "FAIL"
         return report
 
     gv, gt, _ = weld(gv0, gt0)
     gn = vertex_normals(gv, gt)
     body = BodyField(bv0, bt0)
+    if len(body.t) == 0:
+        report["flags"].append("GARMENT_FIT_EMPTY_INPUT (reference body has 0 non-degenerate triangles after welding)")
+        report["status"] = "FAIL"
+        return report
     lm = compute_landmarks(body.v, armature_obj, landmarks_json)
     report["landmark_source"] = lm["source"]
     report["landmarks_m"] = {k: (round(v, 4) if isinstance(v, float) else v) for k, v in lm.items() if not k.startswith("_") and k not in ("arm_l", "arm_r")}
@@ -596,9 +611,22 @@ def run_garment_fit_optics(
     zones = classify_zones(gv, bnrm, lm, rims)
     zones[~have] = "unsampled"
 
-    far_frac = float(np.mean(np.abs(clear[have]) > 150.0))
+    far_frac = float(np.mean(np.abs(clear[have]) > 150.0)) if have.any() else 1.0
+    non_drape = have & ~np.isin(zones, DRAPE_ZONES)
+    far_frac_eval = float(np.mean(np.abs(clear[non_drape]) > 150.0)) if non_drape.any() else far_frac
     report["alignment"]["fraction_verts_beyond_150mm"] = round(far_frac, 4)
-    misaligned = abs(dx) > 0.05 or overlap_z < 0.30 * (g_max[2] - g_min[2]) or far_frac > 0.35
+
+    far_fail = far_frac_eval > 0.35
+    if far_fail and style in ("cape", "robe") and abs(dx) <= 0.05:
+        sup_mask = have & np.isin(zones, SUPPORT_ZONES)
+        if (
+            int(sup_mask.sum()) >= 3
+            and float(np.median(np.abs(clear[sup_mask]))) <= 50.0
+            and float(np.mean(np.abs(clear[sup_mask]) > 150.0)) <= 0.35
+        ):
+            far_fail = False
+
+    misaligned = abs(dx) > 0.05 or overlap_z < 0.30 * (g_max[2] - g_min[2]) or far_fail
     report["aligned"] = not misaligned
     if misaligned:
         report["flags"].append(
@@ -720,6 +748,7 @@ def run_garment_fit_optics(
             report["strip_path"] = str(strip)
         except Exception as exc:  # never let a diagnostic render kill the metrics
             report["warnings"].append(f"GARMENT_FIT_STRIP_RENDER_ERROR ({type(exc).__name__}: {exc})")
+        report["status"] = "FAIL" if report["flags"] else ("WARN" if report["warnings"] else "PASS")
     return report
 
 
@@ -830,14 +859,22 @@ def _draw_section_panel(
     panel[:, :, :3] = 0.085
     bp0, bp1, _, _ = plane_section(body.v, body.t, origin, normal)
     gp0, gp1, ga0, ga1 = plane_section(gv, gt, origin, normal, gattrs)
+    if len(bp0) + len(gp0) == 0:
+        od.draw_text(panel, title, 8, 6, (0.90, 0.92, 0.96), scale=2)
+        return
     if window is None:
-        allp = np.concatenate([bp0, bp1, gp0, gp1]) if len(bp0) + len(gp0) else np.zeros((1, 3))
+        allp = np.concatenate([bp0, bp1, gp0, gp1])
         uu = (allp - origin) @ u_axis
         vv = (allp - origin) @ v_axis
-        window = (uu.min(), uu.max(), vv.min(), vv.max())
+        window = (float(uu.min()), float(uu.max()), float(vv.min()), float(vv.max()))
     umin, umax, vmin, vmax = window
+    span_u = float(umax - umin)
+    span_v = float(vmax - vmin)
+    if not (math.isfinite(span_u) and math.isfinite(span_v)) or max(span_u, span_v) < 1e-4:
+        od.draw_text(panel, title, 8, 6, (0.90, 0.92, 0.96), scale=2)
+        return
     pad = 26
-    sc = min((pw - 2 * pad) / max(umax - umin, 1e-6), (ph - 2 * pad - 18) / max(vmax - vmin, 1e-6))
+    sc = min((pw - 2 * pad) / max(span_u, 1e-6), (ph - 2 * pad - 18) / max(span_v, 1e-6))
     ucen, vcen = 0.5 * (umin + umax), 0.5 * (vmin + vmax)
 
     def to_px(p: np.ndarray) -> np.ndarray:
@@ -854,18 +891,23 @@ def _draw_section_panel(
     if len(gp0):
         gseg = np.stack([to_px(gp0), to_px(gp1)], axis=1)
         cmid = 0.5 * (ga0[:, 0] + ga1[:, 0])
-        zone_mid = ga0[:, 1]  # support flag (0/1) carried as attr
+        if ga0.shape[1] >= 7:
+            valid_mid = np.minimum(ga0[:, 6], ga1[:, 6])
+            cmid = np.where(valid_mid >= 0.999, cmid, np.nan)
+        zone_mid = np.maximum(ga0[:, 1], ga1[:, 1])  # support flag (0/1) carried as attr
         over_mid = np.maximum(ga0[:, 2], ga1[:, 2]) > 0.5
         zfake = np.where(zone_mid > 0.5, "shoulders", "skirt_drape").astype(object)
         cols = clearance_colors(cmid, zfake, over_mid)
         od.draw_segments(panel, gseg, cols, thickness=2)
-        sup = zone_mid > 0.5
+        finite_c = np.isfinite(cmid)
+        sup = finite_c & (zone_mid > 0.5)
         if sup.any():
             k = int(np.argmax(np.where(sup, cmid, -np.inf)))
             if cmid[k] > 12.0:
                 worst_hover = k
-        if (cmid < 0).any():
-            worst_poke = int(np.argmin(cmid))
+        poke = finite_c & (cmid < 0.0)
+        if poke.any():
+            worst_poke = int(np.argmin(np.where(poke, cmid, np.inf)))
         for k, col, tag in ((worst_hover, COL_HOVER, "+"), (worst_poke, COL_POKE, "")):
             if k is None:
                 continue
@@ -879,12 +921,17 @@ def _draw_section_panel(
     od.draw_text(panel, title, 8, 6, (0.90, 0.92, 0.96), scale=2)
     ppm = sc / 1000.0
     bar_px = 50.0 * ppm  # 5 cm scale bar
-    od.draw_line(panel, (10, ph - 14), (10 + bar_px, ph - 14), (0.85, 0.85, 0.85), 2)
-    od.draw_text(panel, "5CM", int(16 + bar_px), ph - 21, (0.85, 0.85, 0.85), scale=1)
+    max_bar = float(max(1, pw - 60))
+    if math.isfinite(bar_px) and bar_px >= 1.0:
+        bar_draw = min(bar_px, max_bar)
+        bar_lab = "5CM" if bar_px <= max_bar else f"{bar_draw / max(ppm, 1e-9) / 10.0:.1f}CM"
+        od.draw_line(panel, (10, ph - 14), (10 + bar_draw, ph - 14), (0.85, 0.85, 0.85), 2)
+        od.draw_text(panel, bar_lab, int(16 + bar_draw), ph - 21, (0.85, 0.85, 0.85), scale=1)
 
 
 def _render_heatmap_tiles(gv, gt, gcol, body: BodyField, tile_w: int, tile_h: int, out_dir: Path, marks: list) -> list[np.ndarray]:
     scene = bpy.context.scene
+    sh = scene.display.shading
     prev_engine = scene.render.engine
     prev_hidden = {o.name: o.hide_render for o in scene.objects}
     prev_cam = scene.camera
@@ -892,9 +939,12 @@ def _render_heatmap_tiles(gv, gt, gcol, body: BodyField, tile_w: int, tile_h: in
         "rx": scene.render.resolution_x, "ry": scene.render.resolution_y, "pct": scene.render.resolution_percentage,
         "transp": scene.render.film_transparent, "fmt": scene.render.image_settings.file_format,
         "cm": scene.render.image_settings.color_mode, "vt": scene.view_settings.view_transform, "fp": scene.render.filepath,
+        "sh_light": sh.light, "sh_col": sh.color_type, "sh_shad": sh.show_shadows, "sh_cav": sh.show_cavity,
     }
-    for o in scene.objects:
-        o.hide_render = True
+    g_obj = None
+    b_obj = None
+    cam = None
+    tmp: Path | None = None
 
     def make_obj(name, v, t, rgb):
         me = bpy.data.meshes.new(name)
@@ -912,110 +962,128 @@ def _render_heatmap_tiles(gv, gt, gcol, body: BodyField, tile_w: int, tile_h: in
         scene.collection.objects.link(ob)
         return ob
 
-    g_obj = make_obj("_QA_FitGarment", gv, gt, gcol)
-    b_obj = make_obj("_QA_FitBody", body.v, body.t, np.tile(np.array([[0.46, 0.45, 0.44]]), (len(body.v), 1)))
-    cam_data = bpy.data.cameras.new("_QA_FitCam")
-    cam_data.type = "ORTHO"
-    cam = bpy.data.objects.new("_QA_FitCam", cam_data)
-    scene.collection.objects.link(cam)
-    scene.camera = cam
-
-    scene.render.engine = "BLENDER_WORKBENCH"
-    sh = scene.display.shading
-    sh.light = "STUDIO"
-    sh.color_type = "VERTEX"
-    sh.show_shadows = False
-    sh.show_cavity = False
-    scene.render.resolution_x = tile_w
-    scene.render.resolution_y = tile_h
-    scene.render.resolution_percentage = 100
-    scene.render.film_transparent = True
-    scene.render.image_settings.file_format = "PNG"
-    scene.render.image_settings.color_mode = "RGBA"
-    scene.view_settings.view_transform = "Standard"
-
-    allv = np.concatenate([gv, body.v[body.v[:, 2] >= gv[:, 2].min() - 0.05]])
-    lo, hi = allv.min(axis=0), allv.max(axis=0)
-    c = 0.5 * (lo + hi)
-    ext = hi - lo
-    views = [
-        ("FRONT", np.array([0.0, -1.0, 0.0]), np.array([0.0, 0.0, 1.0])),
-        ("LEFT SIDE", np.array([1.0, 0.0, 0.0]), np.array([0.0, 0.0, 1.0])),
-        ("BACK", np.array([0.0, 1.0, 0.0]), np.array([0.0, 0.0, 1.0])),
-        ("OVERHEAD", np.array([0.0, 0.0, 1.0]), np.array([0.0, 1.0, 0.0])),
-    ]
-    tiles = []
-    tmp = out_dir / "_fit_tiles_tmp"
-    tmp.mkdir(parents=True, exist_ok=True)
-    for idx, (label, back_dir, up) in enumerate(views):
-        if label == "OVERHEAD":
-            span = max(ext[0] * tile_h / tile_w, ext[1]) * 1.10
-        else:
-            horiz = ext[0] if label != "LEFT SIDE" else ext[1]
-            span = max(ext[2], horiz * tile_h / tile_w) * 1.06
-        cam_data.ortho_scale = span
-        cam_data.clip_start = 0.01
-        cam_data.clip_end = 20.0
-        cam_pos = c + back_dir * 5.0
-        cam.location = Vector(cam_pos)
-        if label == "OVERHEAD":
-            # Identity rotation = camera looks straight down -Z with +Y (garment back) at the top of the frame
-            cam.rotation_euler = (0.0, 0.0, 0.0)
-        else:
-            cam.rotation_euler = Vector(-back_dir).to_track_quat("-Z", "Y").to_euler()
-        fp = tmp / f"heat_{idx}.png"
-        scene.render.filepath = str(fp)
-        bpy.ops.render.render(write_still=True)
-        img = bpy.data.images.load(str(fp), check_existing=False)
-        raw = np.empty(tile_w * tile_h * 4, dtype=np.float32)
-        img.pixels.foreach_get(raw)
-        is_f = bool(img.is_float)
-        bpy.data.images.remove(img)
-        try:
-            fp.unlink()
-        except OSError:
-            pass
-        rgba = raw.reshape(tile_h, tile_w, 4)[::-1].copy()
-        rgb = od.linear_to_srgb(rgba[:, :, :3]) if is_f else np.clip(rgba[:, :, :3], 0, 1)
-        a = rgba[:, :, 3:4]
-        bg = np.linspace(0.17, 0.10, tile_h, dtype=np.float32)[:, None, None]
-        tile = rgb * a + bg * (1.0 - a)
-        # Project worst markers (orthographic): right = up x back
-        right = np.cross(up, back_dir) if label != "OVERHEAD" else np.array([1.0, 0.0, 0.0])
-        cam_up = up if label != "OVERHEAD" else np.array([0.0, 1.0, 0.0])
-        for pt, col in marks:
-            rel = np.asarray(pt) - c
-            px = tile_w * 0.5 + (rel @ right) / span * max(tile_w, tile_h)
-            py = tile_h * 0.5 - (rel @ cam_up) / span * max(tile_w, tile_h)
-            od.draw_ring(tile, px, py, 9, col, 3)
-        od.draw_text(tile, label, 10, 8, (0.88, 0.91, 0.96), scale=2)
-        tiles.append(tile.astype(np.float32))
     try:
-        tmp.rmdir()
-    except OSError:
-        pass
+        for o in scene.objects:
+            o.hide_render = True
 
-    for ob in (g_obj, b_obj, cam):
-        data = ob.data
-        bpy.data.objects.remove(ob, do_unlink=True)
-        if isinstance(data, bpy.types.Mesh):
-            bpy.data.meshes.remove(data)
-        elif isinstance(data, bpy.types.Camera):
-            bpy.data.cameras.remove(data)
-    for o in scene.objects:
-        if o.name in prev_hidden:
-            o.hide_render = prev_hidden[o.name]
-    scene.camera = prev_cam
-    scene.render.engine = prev_engine
-    scene.render.resolution_x = prev["rx"]
-    scene.render.resolution_y = prev["ry"]
-    scene.render.resolution_percentage = prev["pct"]
-    scene.render.film_transparent = prev["transp"]
-    scene.render.image_settings.file_format = prev["fmt"]
-    scene.render.image_settings.color_mode = prev["cm"]
-    scene.view_settings.view_transform = prev["vt"]
-    scene.render.filepath = prev["fp"]
-    return tiles
+        g_obj = make_obj("_QA_FitGarment", gv, gt, gcol)
+        b_obj = make_obj("_QA_FitBody", body.v, body.t, np.tile(np.array([[0.46, 0.45, 0.44]]), (len(body.v), 1)))
+        cam_data = bpy.data.cameras.new("_QA_FitCam")
+        cam_data.type = "ORTHO"
+        cam = bpy.data.objects.new("_QA_FitCam", cam_data)
+        scene.collection.objects.link(cam)
+        scene.camera = cam
+
+        scene.render.engine = "BLENDER_WORKBENCH"
+        sh.light = "STUDIO"
+        sh.color_type = "VERTEX"
+        sh.show_shadows = False
+        sh.show_cavity = False
+        scene.render.resolution_x = tile_w
+        scene.render.resolution_y = tile_h
+        scene.render.resolution_percentage = 100
+        scene.render.film_transparent = True
+        scene.render.image_settings.file_format = "PNG"
+        scene.render.image_settings.color_mode = "RGBA"
+        scene.view_settings.view_transform = "Standard"
+
+        allv = np.concatenate([gv, body.v[body.v[:, 2] >= gv[:, 2].min() - 0.05]])
+        lo, hi = allv.min(axis=0), allv.max(axis=0)
+        c = 0.5 * (lo + hi)
+        ext = hi - lo
+        views = [
+            ("FRONT", np.array([0.0, -1.0, 0.0]), np.array([0.0, 0.0, 1.0])),
+            ("LEFT SIDE", np.array([1.0, 0.0, 0.0]), np.array([0.0, 0.0, 1.0])),
+            ("BACK", np.array([0.0, 1.0, 0.0]), np.array([0.0, 0.0, 1.0])),
+            ("OVERHEAD", np.array([0.0, 0.0, 1.0]), np.array([0.0, 1.0, 0.0])),
+        ]
+        tiles = []
+        tmp = out_dir / "_fit_tiles_tmp"
+        tmp.mkdir(parents=True, exist_ok=True)
+        for idx, (label, back_dir, up) in enumerate(views):
+            if label == "OVERHEAD":
+                span = max(ext[0] * tile_h / tile_w, ext[1]) * 1.10
+            else:
+                horiz = ext[0] if label != "LEFT SIDE" else ext[1]
+                span = max(ext[2], horiz * tile_h / tile_w) * 1.06
+            cam_data.ortho_scale = span
+            cam_data.clip_start = 0.01
+            cam_data.clip_end = 20.0
+            cam_pos = c + back_dir * 5.0
+            cam.location = Vector(cam_pos)
+            if label == "OVERHEAD":
+                # Identity rotation = camera looks straight down -Z with +Y (garment back) at the top of the frame
+                cam.rotation_euler = (0.0, 0.0, 0.0)
+            else:
+                cam.rotation_euler = Vector(-back_dir).to_track_quat("-Z", "Y").to_euler()
+            fp = tmp / f"heat_{idx}.png"
+            scene.render.filepath = str(fp)
+            bpy.ops.render.render(write_still=True)
+            img = bpy.data.images.load(str(fp), check_existing=False)
+            try:
+                raw = np.empty(tile_w * tile_h * 4, dtype=np.float32)
+                img.pixels.foreach_get(raw)
+                is_f = bool(img.is_float)
+            finally:
+                bpy.data.images.remove(img)
+            try:
+                fp.unlink()
+            except OSError:
+                pass
+            rgba = raw.reshape(tile_h, tile_w, 4)[::-1].copy()
+            rgb = od.linear_to_srgb(rgba[:, :, :3]) if is_f else np.clip(rgba[:, :, :3], 0, 1)
+            a = rgba[:, :, 3:4]
+            bg = np.linspace(0.17, 0.10, tile_h, dtype=np.float32)[:, None, None]
+            tile = rgb * a + bg * (1.0 - a)
+            # Project worst markers (orthographic): right = up x back
+            right = np.cross(up, back_dir) if label != "OVERHEAD" else np.array([1.0, 0.0, 0.0])
+            cam_up = up if label != "OVERHEAD" else np.array([0.0, 1.0, 0.0])
+            for pt, col in marks:
+                rel = np.asarray(pt) - c
+                px = tile_w * 0.5 + (rel @ right) / span * max(tile_w, tile_h)
+                py = tile_h * 0.5 - (rel @ cam_up) / span * max(tile_w, tile_h)
+                od.draw_ring(tile, px, py, 9, col, 3)
+            od.draw_text(tile, label, 10, 8, (0.88, 0.91, 0.96), scale=2)
+            tiles.append(tile.astype(np.float32))
+        return tiles
+    finally:
+        if tmp is not None and tmp.exists():
+            shutil.rmtree(tmp, ignore_errors=True)
+        for ob in (g_obj, b_obj, cam):
+            if ob is None:
+                continue
+            data = ob.data
+            try:
+                bpy.data.objects.remove(ob, do_unlink=True)
+            except ReferenceError:
+                pass
+            if isinstance(data, bpy.types.Mesh):
+                try:
+                    bpy.data.meshes.remove(data)
+                except ReferenceError:
+                    pass
+            elif isinstance(data, bpy.types.Camera):
+                try:
+                    bpy.data.cameras.remove(data)
+                except ReferenceError:
+                    pass
+        for o in scene.objects:
+            if o.name in prev_hidden:
+                o.hide_render = prev_hidden[o.name]
+        scene.camera = prev_cam
+        scene.render.engine = prev_engine
+        sh.light = prev["sh_light"]
+        sh.color_type = prev["sh_col"]
+        sh.show_shadows = prev["sh_shad"]
+        sh.show_cavity = prev["sh_cav"]
+        scene.render.resolution_x = prev["rx"]
+        scene.render.resolution_y = prev["ry"]
+        scene.render.resolution_percentage = prev["pct"]
+        scene.render.film_transparent = prev["transp"]
+        scene.render.image_settings.file_format = prev["fmt"]
+        scene.render.image_settings.color_mode = prev["cm"]
+        scene.view_settings.view_transform = prev["vt"]
+        scene.render.filepath = prev["fp"]
 
 
 def render_garment_fit_strip(
@@ -1030,7 +1098,9 @@ def render_garment_fit_strip(
     canvas[:] = 0.06
 
     support = np.isin(zones, SUPPORT_ZONES).astype(np.float64)
-    attrs = np.concatenate([np.nan_to_num(clear, nan=999.0)[:, None], support[:, None], over_bound.astype(np.float64)[:, None], near], axis=1)
+    valid = np.isfinite(clear).astype(np.float64)
+    clear_clean = np.where(np.isfinite(clear), clear, 0.0)
+    attrs = np.concatenate([clear_clean[:, None], support[:, None], over_bound.astype(np.float64)[:, None], near, valid[:, None]], axis=1)
 
     st = report.get("status", "?")
     sc = (0.22, 0.88, 0.42) if st == "PASS" else ((0.96, 0.76, 0.20) if st == "WARN" else (0.96, 0.28, 0.28))

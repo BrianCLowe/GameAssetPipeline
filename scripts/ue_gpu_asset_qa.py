@@ -243,6 +243,94 @@ def _check_running_interactive_editor() -> bool:
         return False
 
 
+def _build_ue_command(
+    ue_cmd: str,
+    uproject: Path,
+    dpcvars: str,
+    script_path: Path,
+    *,
+    is_windows: bool | None = None,
+) -> str | list[str]:
+    """
+    Build the UnrealEditor-Cmd.exe invocation with clean -ExecutePythonScript="<path>" quoting.
+    Per UE 5.9 EditorPythonExecuter.cpp:211-223, FCommandLine must see '"' immediately after '='
+    so paths containing spaces are parsed via FParse::QuotedString instead of truncated by FParse::Token.
+    """
+    script_posix = script_path.resolve().as_posix()
+    base_cmd = [
+        ue_cmd,
+        str(uproject),
+        "-AllowCommandletRendering",
+        "-Unattended",
+        "-NoSplash",
+        "-NoLoadingScreen",
+        "-NoSound",
+        "-ini:Engine:[DevOptions.Shaders]:bAllowAsynchronousShaderCompiling=False",
+        f"-DPCVars={dpcvars}",
+    ]
+    use_win = (os.name == "nt") if is_windows is None else is_windows
+    if use_win:
+        # On Windows, subprocess.run(str) passes the exact string to CreateProcessW without
+        # list2cmdline escaping the inner quotes around script_posix.
+        return f'{subprocess.list2cmdline(base_cmd)} -ExecutePythonScript="{script_posix}"'
+    return [*base_cmd, f'-ExecutePythonScript="{script_posix}"']
+
+
+def _detect_signed_gbuffer_normals(norm_samples: list[Any], fg_mask: list[bool]) -> bool:
+    """
+    Detect once per frame whether an SCS_Normal buffer stores signed [-1, +1] world normals
+    versus [0, 1]-encoded normals. Any foreground component < -0.01 (or > 1.01) immediately
+    proves signed encoding; if all foreground pixels happen to fall in the positive octant,
+    compare mean unit-length error of raw (r, g, b) vs remapped (2r-1, 2g-1, 2b-1).
+    """
+    signed_err = 0.0
+    unorm_err = 0.0
+    count = 0
+    for idx, is_fg in enumerate(fg_mask):
+        if not is_fg:
+            continue
+        nc = norm_samples[idx]
+        r, g, b = float(nc.r), float(nc.g), float(nc.b)
+        if r < -0.01 or g < -0.01 or b < -0.01 or r > 1.01 or g > 1.01 or b > 1.01:
+            return True
+        raw_len = math.sqrt(r * r + g * g + b * b)
+        ur, ug, ub = r * 2.0 - 1.0, g * 2.0 - 1.0, b * 2.0 - 1.0
+        u_len = math.sqrt(ur * ur + ug * ug + ub * ub)
+        signed_err += abs(raw_len - 1.0)
+        unorm_err += abs(u_len - 1.0)
+        count += 1
+    if count == 0:
+        return True
+    return signed_err <= unorm_err
+
+
+def _decode_gbuffer_normals(
+    norm_samples: list[Any],
+    fg_mask: list[bool],
+) -> tuple[list[tuple[float, float, float]], list[tuple[float, float, float]], bool]:
+    """
+    Uniformly decode all foreground SCS_Normal pixels using frame-wide encoding detection
+    (eliminating the per-pixel positive-octant bug that rotated (+,+,+) world normals by 55-90 deg).
+    Returns (decoded_normals_full_frame, valid_fg_norm_vecs, is_signed).
+    """
+    is_signed = _detect_signed_gbuffer_normals(norm_samples, fg_mask)
+    decoded_normals: list[tuple[float, float, float]] = [(0.0, 0.0, 1.0)] * len(fg_mask)
+    norm_vecs: list[tuple[float, float, float]] = []
+    for idx, is_fg in enumerate(fg_mask):
+        if not is_fg:
+            continue
+        nc = norm_samples[idx]
+        nx, ny, nz = float(nc.r), float(nc.g), float(nc.b)
+        if not is_signed:
+            nx, ny, nz = nx * 2.0 - 1.0, ny * 2.0 - 1.0, nz * 2.0 - 1.0
+        nlen = math.sqrt(nx * nx + ny * ny + nz * nz)
+        if nlen > 1e-4:
+            unit_n = (nx / nlen, ny / nlen, nz / nlen)
+            decoded_normals[idx] = unit_n
+            norm_vecs.append(unit_n)
+    return decoded_normals, norm_vecs, is_signed
+
+
 def _run_host_cli() -> int:
     parser = argparse.ArgumentParser(description="Gate 2 UE 5.9 Headless GPU G-Buffer & Motion QA Validator")
     parser.add_argument("--uproject", required=True, help="Path to target .uproject file")
@@ -297,29 +385,29 @@ def _run_host_cli() -> int:
         "r.vt.FeedbackLatency=1",
         "r.VT.AsyncPageRequestTask=0",
     ])
-    script_path = str(Path(__file__).resolve())
-    cmd = [
-        ue_cmd,
-        str(uproject),
-        "-AllowCommandletRendering",
-        "-Unattended",
-        "-NoSplash",
-        "-NoLoadingScreen",
-        "-NoSound",
-        "-ini:Engine:[DevOptions.Shaders]:bAllowAsynchronousShaderCompiling=False",
-        f"-DPCVars={dpcvars}",
-        f"-ExecutePythonScript={script_path}",
-    ]
+    report_file = out_dir / "ue_gpu_qa_report.json"
+    if report_file.exists():
+        report_file.unlink()
+
+    cmd = _build_ue_command(ue_cmd, uproject, dpcvars, Path(__file__))
     print(f"[Gate 2 UE 5.9 GPU QA] Launching headless UE 5.9 for {args.asset} ...", flush=True)
     proc = subprocess.run(cmd, env=env)
-    report_file = out_dir / "ue_gpu_qa_report.json"
     if not report_file.is_file():
-        sys.stderr.write("ERROR: Headless UE 5.9 run exited without producing ue_gpu_qa_report.json.\n")
-        return proc.returncode or 1
+        sys.stderr.write(
+            f"ERROR: Headless UE 5.9 run exited (code={proc.returncode}) without producing ue_gpu_qa_report.json.\n"
+        )
+        return proc.returncode if proc.returncode != 0 else 1
 
     data = json.loads(report_file.read_text(encoding="utf-8"))
     print("\n=== GATE 2 UE 5.9 GPU QA REPORT ===")
     print(json.dumps(data, indent=2))
+    if proc.returncode != 0:
+        if args.strict and data.get("status") == "FAIL" and proc.returncode == 1:
+            return 1
+        sys.stderr.write(
+            f"ERROR: Headless UE 5.9 exited with non-zero code {proc.returncode} (crash or unhandled error).\n"
+        )
+        return proc.returncode
     if args.strict and data.get("status") == "FAIL":
         return 1
     return 0
@@ -557,9 +645,31 @@ def inspect_ue_asset(
 
         elif isinstance(asset, unreal.Blueprint):
             gen_cls = asset.generated_class()
+            if gen_cls is None:
+                rep = UEGpuAssetQAReport(
+                    status="FAIL",
+                    asset_path=asset_path,
+                    asset_class=asset_cls,
+                    material_slot_count=0,
+                    flags=[f"BLUEPRINT_NO_GENERATED_CLASS ({asset_path})"],
+                )
+                (out_path / "ue_gpu_qa_report.json").write_text(json.dumps(asdict(rep), indent=2), encoding="utf-8")
+                return rep
             target_actor = actor_sub.spawn_actor_from_class(
                 gen_cls, stage_origin, unreal.Rotator(0.0, 0.0, 0.0), transient=True
             )
+            if target_actor is None:
+                rep = UEGpuAssetQAReport(
+                    status="FAIL",
+                    asset_path=asset_path,
+                    asset_class=asset_cls,
+                    material_slot_count=0,
+                    flags=[
+                        f"BLUEPRINT_ACTOR_SPAWN_FAILED ({asset_path}: {gen_cls.get_name()} could not be spawned as Actor)"
+                    ],
+                )
+                (out_path / "ue_gpu_qa_report.json").write_text(json.dumps(asdict(rep), indent=2), encoding="utf-8")
+                return rep
             spawned_actors.append(target_actor)
             for comp in target_actor.get_components_by_class(unreal.MeshComponent):
                 if isinstance(comp, unreal.SkeletalMeshComponent) and target_skel_comp is None:
@@ -569,6 +679,17 @@ def inspect_ue_asset(
                     mat_interfaces.append((f"{comp.get_name()}[{idx}]", comp.get_material(idx)))
         else:
             raise ValueError(f"Unsupported UE asset type for GPU QA: {asset_cls}")
+
+        if target_actor is None:
+            rep = UEGpuAssetQAReport(
+                status="FAIL",
+                asset_path=asset_path,
+                asset_class=asset_cls,
+                material_slot_count=0,
+                flags=[f"ACTOR_SPAWN_FAILED ({asset_path})"],
+            )
+            (out_path / "ue_gpu_qa_report.json").write_text(json.dumps(asdict(rep), indent=2), encoding="utf-8")
+            return rep
 
         # Audit material slots for WorldGridMaterial fallback & BLEND_Masked cutouts (hair cards, lace, chainmail)
         fallback_slots: list[str] = []
@@ -745,17 +866,7 @@ def inspect_ue_asset(
             depth_floats = [float(d.r) for d in depth_samples]
             fg_mask = [0.05 < dv < fg_max_depth_cm for dv in depth_floats]
             fg_count = sum(fg_mask)
-            decoded_normals: list[tuple[float, float, float]] = [(0.0, 0.0, 1.0)] * total_px
-            for idx, is_fg in enumerate(fg_mask):
-                if not is_fg:
-                    continue
-                nc = norm_samples[idx]
-                nx, ny, nz = float(nc.r), float(nc.g), float(nc.b)
-                if 0.0 <= nx <= 1.0 and 0.0 <= ny <= 1.0 and 0.0 <= nz <= 1.0 and (nx + ny + nz) > 0.2:
-                    nx, ny, nz = nx * 2.0 - 1.0, ny * 2.0 - 1.0, nz * 2.0 - 1.0
-                nlen = math.sqrt(nx * nx + ny * ny + nz * nz)
-                if nlen > 1e-4:
-                    decoded_normals[idx] = (nx / nlen, ny / nlen, nz / nlen)
+            decoded_normals, norm_vecs, norm_is_signed = _decode_gbuffer_normals(norm_samples, fg_mask)
             pinholes, needles, _, pinhole_mask = _analyze_depth_mask(
                 fg_mask, depth_floats, res, res, coplanar_tol, normals_xyz=decoded_normals
             )
@@ -765,7 +876,6 @@ def inspect_ue_asset(
             bc_sats: list[float] = []
             hdr_lums: list[float] = []
             fin_lums: list[float] = []
-            norm_vecs: list[tuple[float, float, float]] = []
 
             for idx, is_fg in enumerate(fg_mask):
                 if not is_fg:
@@ -782,15 +892,6 @@ def inspect_ue_asset(
 
                 fc = final_samples[idx]
                 fin_lums.append(0.2126 * float(fc.r) + 0.7152 * float(fc.g) + 0.0722 * float(fc.b))
-
-                nc = norm_samples[idx]
-                # UE SCS_Normal outputs world normal either in [-1,1] or [0,1]; normalize after centering if needed
-                nx, ny, nz = float(nc.r), float(nc.g), float(nc.b)
-                if 0.0 <= nx <= 1.0 and 0.0 <= ny <= 1.0 and 0.0 <= nz <= 1.0 and (nx + ny + nz) > 0.2:
-                    nx, ny, nz = nx * 2.0 - 1.0, ny * 2.0 - 1.0, nz * 2.0 - 1.0
-                nlen = math.sqrt(nx * nx + ny * ny + nz * nz)
-                if nlen > 1e-4:
-                    norm_vecs.append((nx / nlen, ny / nlen, nz / nlen))
 
             n_fg = max(1, len(bc_lums))
             bc_mean = sum(bc_lums) / n_fg if bc_lums else 0.0
@@ -875,14 +976,24 @@ def inspect_ue_asset(
                     "pinhole_mask": pinhole_mask,
                     "base": base_samples,
                     "norm": norm_samples,
+                    "norm_is_signed": norm_is_signed,
+                    "decoded_normals": decoded_normals,
                     "depth": depth_samples,
                 }
 
         # 4. Optional Multi-Frame GPU Motion & Skinning-Spike Proof (SkeletalMesh + AnimSequence)
         motion_metric: MotionGpuMetric | None = None
-        if anim_path and target_skel_comp is not None:
+        anim_missing = False
+        anim_no_skel_warning = ""
+        if anim_path:
             anim_asset = unreal.load_asset(anim_path)
-            if anim_asset:
+            if not anim_asset:
+                anim_missing = True
+            elif target_skel_comp is None:
+                anim_no_skel_warning = (
+                    f"ANIM_IGNORED_NO_SKELETAL_COMPONENT ({anim_path}: asset {asset_cls} has no SkeletalMeshComponent)"
+                )
+            else:
                 _aim_camera(38.0, elev_deg=8.0)
                 try:
                     play_len = float(anim_asset.get_play_length())
@@ -937,6 +1048,7 @@ def inspect_ue_asset(
         # 5. Optional Automatic AgentDataOptics / PhysicsDirector C++ VRAM & Modular Seam Hook (Zero-Plugin Safe!)
         ado_stamp: dict[str, Any] | None = None
         seam_audit: dict[str, Any] | None = None
+        optics_warnings: list[str] = []
         optics_sub = None
         optics_provider = None
         for sub_name in ("AgentDataOpticsSubsystem", "PhysicsDirectorAgentSubsystem", "PhysicsPainterAgentSubsystem"):
@@ -947,8 +1059,8 @@ def inspect_ue_asset(
                         optics_sub = cand_sub
                         optics_provider = sub_name
                         break
-                except Exception:
-                    pass
+                except Exception as exc:
+                    optics_warnings.append(f"OPTICS_SUBSYSTEM_LOAD_ERROR ({sub_name}: {type(exc).__name__}: {exc})")
 
         target_prim_comp = target_skel_comp
         if target_prim_comp is None and target_actor is not None:
@@ -974,15 +1086,23 @@ def inspect_ue_asset(
                         radius_cm,
                     )
                 if v_res is not None:
+                    folded_tris = int(
+                        getattr(
+                            v_res,
+                            "gpu_folded_or_degenerate_triangle_count",
+                            getattr(v_res, "gpu_folded_or_inverted_triangle_count", 0),
+                        )
+                    )
                     ado_stamp = {
                         "provider": optics_provider,
                         "read_gpu_skincache_vram": bool(getattr(v_res, "read_actual_gpu_skin_cache_vram", False)),
-                        "folded_or_inverted_tris": int(getattr(v_res, "gpu_folded_or_inverted_triangle_count", 0)),
+                        "folded_or_inverted_tris": folded_tris,
                         "max_edge_stretch_ratio": round(float(getattr(v_res, "gpu_max_edge_stretch_ratio", 1.0)), 4),
                         "gbuffer_pinholes": int(getattr(v_res, "gbuffer_background_pinhole_pixel_count", 0)),
                     }
-            except Exception:
+            except Exception as exc:
                 ado_stamp = None
+                optics_warnings.append(f"DATA_OPTICS_VRAM_ERROR ({optics_provider}: {type(exc).__name__}: {exc})")
 
             # Optional modular Body <-> Face multi-LOD seam differential check for MetaHuman / modular Blueprints
             if target_actor is not None and hasattr(optics_sub, "run_modular_seam_differential_optics"):
@@ -1009,8 +1129,9 @@ def inspect_ue_asset(
                             "contact_shadow_contrib_p95": round(float(getattr(s_res, "contact_shadow_contribution_p95", 0.0)), 4),
                             "diagnostic_strip_png": seam_png,
                         }
-                except Exception:
+                except Exception as exc:
                     seam_audit = None
+                    optics_warnings.append(f"MODULAR_SEAM_AUDIT_ERROR ({optics_provider}: {type(exc).__name__}: {exc})")
 
         # 6. Evaluate Pass / Warn / Fail Rules
         rep = UEGpuAssetQAReport(
@@ -1031,6 +1152,12 @@ def inspect_ue_asset(
 
         if fallback_slots:
             rep.flags.append(f"WORLD_GRID_FALLBACK_MATERIAL ({', '.join(fallback_slots)})")
+        if anim_missing:
+            rep.flags.append(f"ANIM_ASSET_NOT_FOUND ({anim_path})")
+        if anim_no_skel_warning:
+            rep.warnings.append(anim_no_skel_warning)
+        if optics_warnings:
+            rep.warnings.extend(optics_warnings)
 
         for vm in view_metrics:
             if vm.foreground_pixels < max(32, int(res * res * 0.005)):
@@ -1081,12 +1208,17 @@ def inspect_ue_asset(
             rep.warnings.append(f"VRAM_FOLDED_TRIANGLES ({ado_stamp['folded_or_inverted_tris']})")
 
         if seam_audit and not seam_audit.get("passed", True):
-            rep.warnings.append(
+            seam_codes = [str(c) for c in (seam_audit.get("failure_codes") or []) if str(c).strip()]
+            codes_suffix = f" codes=[{', '.join(seam_codes)}]" if seam_codes else ""
+            rep.flags.append(
                 f"MODULAR_SEAM_DEFECT ({seam_audit.get('primary_seam_cause', 'UNKNOWN')}: "
                 f"gapP95={seam_audit.get('vram_position_gap_p95_mm', 0.0):.2f}mm, "
                 f"worstLodNormP95={seam_audit.get('worst_lod_normal_divergence_p95_deg', 0.0):.1f}deg, "
-                f"cracks={seam_audit.get('background_crack_pixels', 0)})"
+                f"cracks={seam_audit.get('background_crack_pixels', 0)}){codes_suffix}"
             )
+            for code in seam_codes:
+                if code not in ("NONE", "OK", "PASS") and code not in rep.flags:
+                    rep.flags.append(code)
 
         rep.status = "FAIL" if rep.flags else ("WARN" if rep.warnings else "PASS")
 
@@ -1097,6 +1229,7 @@ def inspect_ue_asset(
             ph_m = front_buffers["pinhole_mask"]
             base_s = front_buffers["base"]
             norm_s = front_buffers["norm"]
+            norm_signed_frame = bool(front_buffers.get("norm_is_signed", True))
             dep_s = front_buffers["depth"]
 
             bc_tile = bytearray(res * res * 3)
@@ -1116,11 +1249,11 @@ def inspect_ue_asset(
 
                     nc = norm_s[idx]
                     nx, ny, nz = float(nc.r), float(nc.g), float(nc.b)
-                    if nx < -0.001 or ny < -0.001 or nz < -0.001:
+                    if norm_signed_frame:
                         nx, ny, nz = nx * 0.5 + 0.5, ny * 0.5 + 0.5, nz * 0.5 + 0.5
-                    nm_tile[idx * 3] = max(0, min(255, int(nx * 255.0)))
-                    nm_tile[idx * 3 + 1] = max(0, min(255, int(ny * 255.0)))
-                    nm_tile[idx * 3 + 2] = max(0, min(255, int(nz * 255.0)))
+                    nm_tile[idx * 3] = max(0, min(255, int(nx * 255.0 + 0.5)))
+                    nm_tile[idx * 3 + 1] = max(0, min(255, int(ny * 255.0 + 0.5)))
+                    nm_tile[idx * 3 + 2] = max(0, min(255, int(nz * 255.0 + 0.5)))
 
                     dn = 1.0 - max(0.0, min(1.0, (float(dep_s[idx].r) - d_min) / d_span))
                     db = int(55 + dn * 190)

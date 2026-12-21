@@ -38,6 +38,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -195,10 +196,14 @@ _TYPE_CHECKS = {
     "object": lambda v: isinstance(v, dict),
     "array": lambda v: isinstance(v, list),
     "string": lambda v: isinstance(v, str),
-    "number": lambda v: isinstance(v, (int, float)) and not isinstance(v, bool),
+    "number": lambda v: isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v),
     "integer": lambda v: isinstance(v, int) and not isinstance(v, bool),
     "boolean": lambda v: isinstance(v, bool),
 }
+
+
+def _reject_nan_constant(tok: str) -> Any:
+    raise ValueError(f"non-finite JSON constant not allowed: {tok!r}")
 
 
 def schema_validate(value: Any, schema: dict[str, Any], path: str = "$") -> list[str]:
@@ -297,18 +302,62 @@ def validate_verdict(verdict: Any, panel_names: Iterable[str] | None = None) -> 
 
 
 def extract_json_object(text: str) -> Any:
-    """Parse a critic reply that may be wrapped in markdown fences or prose."""
+    """Parse a critic reply that may be wrapped in markdown fences or prose (rejects NaN/Infinity)."""
     text = text.strip()
-    fence = re.search(r"```(?:json)?\s*(\{.*\})\s*```", text, re.DOTALL)
-    if fence:
-        text = fence.group(1)
+    dec = json.JSONDecoder(parse_constant=_reject_nan_constant)
+    last_err: Exception | None = None
+
+    # 1. Scan non-greedy fenced code blocks first (handles multi-block replies)
+    fenced_objs: list[dict[str, Any]] = []
+    for m in re.finditer(r"```(?:json)?\s*(.*?)\s*```", text, re.DOTALL | re.IGNORECASE):
+        block = m.group(1).strip()
+        if not block.startswith("{"):
+            continue
+        try:
+            val = json.loads(block, parse_constant=_reject_nan_constant)
+            if isinstance(val, dict):
+                fenced_objs.append(val)
+        except (json.JSONDecodeError, ValueError) as e:
+            last_err = e
+    if fenced_objs:
+        for obj in fenced_objs:
+            if "player_ship_verdict" in obj:
+                return obj
+        return fenced_objs[0]
+
+    # 2. Try parsing the entire reply directly
     try:
-        return json.loads(text)
-    except json.JSONDecodeError:
-        start, end = text.find("{"), text.rfind("}")
-        if start < 0 or end <= start:
-            raise
-        return json.loads(text[start:end + 1])
+        val = json.loads(text, parse_constant=_reject_nan_constant)
+        if isinstance(val, dict):
+            return val
+    except (json.JSONDecodeError, ValueError) as e:
+        last_err = e
+
+    # 3. Fallback: scan '{' offsets with JSONDecoder.raw_decode
+    decoded_objs: list[dict[str, Any]] = []
+    pos = 0
+    while True:
+        idx = text.find("{", pos)
+        if idx < 0:
+            break
+        try:
+            obj, end = dec.raw_decode(text, idx)
+            if isinstance(obj, dict):
+                decoded_objs.append(obj)
+                pos = max(end, idx + 1)
+                continue
+        except (json.JSONDecodeError, ValueError) as e:
+            last_err = e
+        pos = idx + 1
+    if decoded_objs:
+        for obj in decoded_objs:
+            if "player_ship_verdict" in obj:
+                return obj
+        return decoded_objs[0]
+
+    if last_err is not None:
+        raise last_err
+    raise json.JSONDecodeError("No JSON object found in critic reply", text, 0)
 
 
 # ---------------------------------------------------------------------------------------------
@@ -331,8 +380,9 @@ _UP_HARD = [
 ]
 _FACE_CAMO = re.compile(r"(^|_)FACE_(NORMAL_RELIEF_CAMOUFLAGE|MULTIVIEW_NORMAL_COLLAPSE)$")
 _FACE_GEOM = re.compile(
-    r"FACE_.*(LAPLACIAN|LUMP|SKIN_ROUGHNESS|ASYMMETRY|SYMMETRY|MELT)|FACE_LANDMARK_ASYMMETRY|FACE_DINO_STRUCTURE_MISMATCH|BODY_STRUCTURE_MISMATCH"
+    r"FACE_.*(LAPLACIAN|LUMP|SKIN_ROUGHNESS|ASYMMETRY|SYMMETRY|MELT)|FACE_LANDMARK_ASYMMETRY|FACE_DINO_STRUCTURE_MISMATCH"
 )
+_BODY_STRUCTURE = re.compile(r"(^|_)BODY_STRUCTURE_MISMATCH$")
 _ANATOMY_SUSPECT = re.compile(r"WEBBED_UPPER_THIGHS|WEBBED_ARMPITS|FUSED_|HAND_.*(WARN|SUSPECT|MITTEN)")
 _DOWNSTREAM = [
     (re.compile(r"WORLD_?GRID|CHECKERBOARD_FALLBACK|UNCOMPILED"), "material fallback (WorldGrid / uncompiled shader)"),
@@ -359,6 +409,8 @@ def _classify(token: str) -> tuple[str, str]:
         return "face_camo", "3D face relief disagrees with 2D portrait (texture camouflaging flat/lumpy geometry)"
     if _FACE_GEOM.search(token):
         return "face_geom", "face geometry lumpiness / asymmetry"
+    if _BODY_STRUCTURE.search(token):
+        return "body_structure", "full-body 3D silhouette/structure mismatches 2D concept"
     if _ANATOMY_SUSPECT.search(token):
         return "anatomy_suspect", "fused / webbed anatomy"
     for rx, why in _DOWNSTREAM:
@@ -399,14 +451,18 @@ def route_failures(
             elif cls == "face_camo":
                 camo_any = True
                 camo_fail = camo_fail or level == "FAIL"
-                suspects.append(tag)
+                (up_hard if level == "FAIL" else suspects).append(tag)
             elif cls == "face_geom":
                 face_geom_any.append(tok)
                 if level == "FAIL":
                     face_geom_fails.add(tok)
-                suspects.append(tag)
+                    up_hard.append(tag)
+                else:
+                    suspects.append(tag)
+            elif cls == "body_structure":
+                (up_hard if level == "FAIL" else suspects).append(tag)
             elif cls == "anatomy_suspect":
-                suspects.append(tag)
+                (up_hard if level == "FAIL" else suspects).append(tag)
             elif level == "FAIL":
                 downstream.append(tag)
 
@@ -500,22 +556,30 @@ def apply_fix_iteration_gate(
     state: dict[str, Any] = {"downstream_fix_iterations": 0, "history": []}
     if state_path.is_file():
         try:
-            loaded = json.loads(state_path.read_text(encoding="utf-8"))
+            loaded = json.loads(state_path.read_text(encoding="utf-8"), parse_constant=_reject_nan_constant)
             if isinstance(loaded, dict):
                 state.update(loaded)
         except Exception:
             pass
-    prev_iters = int(state.get("downstream_fix_iterations", 0))
+    raw_prev = state.get("downstream_fix_iterations", 0)
+    try:
+        prev_iters = max(0, int(raw_prev)) if not isinstance(raw_prev, bool) else 0
+    except (TypeError, ValueError):
+        prev_iters = 0
+    state["downstream_fix_iterations"] = prev_iters
+    if not isinstance(state.get("history"), list):
+        state["history"] = []
     route = decision["route"]
     if route == ROUTE_DOWN:
         cur_iters = prev_iters + 1
         state["downstream_fix_iterations"] = cur_iters
-        state.setdefault("history", []).append({"iteration": cur_iters, "downstream": list(decision.get("downstream", []))})
+        state["history"].append({"iteration": cur_iters, "downstream": list(decision.get("downstream", []))})
         decision["fix_iteration"] = cur_iters
         decision["max_fix_iterations"] = max_fix_iterations
         if cur_iters > max_fix_iterations:
             decision["route"] = ROUTE_UP
             decision["final"] = True
+            decision["needs_blind_critic"] = False
             decision["reasons"] = [
                 f"MAX FIX ITERATIONS EXCEEDED ({cur_iters} > {max_fix_iterations}): "
                 "Stop Polishing Garbage gate tripped - escalate upstream instead of another downstream patch."
@@ -530,7 +594,7 @@ def apply_fix_iteration_gate(
         decision["fix_iteration"] = prev_iters
         decision["max_fix_iterations"] = max_fix_iterations
     state_path.parent.mkdir(parents=True, exist_ok=True)
-    state_path.write_text(json.dumps(state, indent=2), encoding="utf-8")
+    state_path.write_text(json.dumps(state, indent=2, allow_nan=False), encoding="utf-8")
     return decision
 
 
@@ -553,6 +617,17 @@ def collect_report_flags(report: Any) -> tuple[list[str], list[str]]:
                     tok = leading_token(v)
                     if tok and tok not in ("NONE", "OK", "PASS"):
                         fails.append(tok)
+                elif kl in ("failure_codes", "failurecodes") and isinstance(v, list):
+                    for e in v:
+                        if isinstance(e, str) and e.strip():
+                            tok = leading_token(e)
+                            if tok and tok not in ("NONE", "OK", "PASS"):
+                                fails.append(tok)
+                        elif isinstance(e, dict):
+                            tok = leading_token(e)
+                            if tok and tok not in ("NONE", "OK", "PASS"):
+                                sev = str(e.get("severity", "FAIL")).upper()
+                                (warns if sev.startswith("WARN") else fails).append(tok)
                 else:
                     walk(v)
         elif isinstance(o, list):
@@ -607,11 +682,17 @@ def build_optics_digest(reports: list[Any]) -> dict[str, Any]:
         for k, v in rep.items():
             if not isinstance(k, str) or not _safe_key(k):
                 continue
-            if isinstance(v, (int, float)) and not isinstance(v, bool):
+            if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v):
                 metrics.setdefault(k, round(float(v), 4))
             elif isinstance(v, dict):
                 for k2, v2 in v.items():
-                    if isinstance(k2, str) and _safe_key(k2) and isinstance(v2, (int, float)) and not isinstance(v2, bool):
+                    if (
+                        isinstance(k2, str)
+                        and _safe_key(k2)
+                        and isinstance(v2, (int, float))
+                        and not isinstance(v2, bool)
+                        and math.isfinite(v2)
+                    ):
                         metrics.setdefault(f"{k}.{k2}", round(float(v2), 4))
     worst = "FAIL" if "FAIL" in statuses else ("WARN" if "WARN" in statuses else ("PASS" if statuses else "UNKNOWN"))
     return {"overall_status": worst, "fail_flags": sorted(fails), "warn_flags": sorted(warns),
@@ -668,13 +749,94 @@ def detect_status_header_px(arr: np.ndarray, max_frac: float = 0.12) -> int:
 
 
 def _mask_learned_face_verdict_badge(arr: np.ndarray, src: Path) -> bool:
-    """Mask the bottom-right 'LEARNED OPTICS: PASS/WARN/FAIL' verdict box on 1536x512 learned face strips."""
+    """Dynamically mask top score headers and bottom verdict/flag overlays on 3-panel learned face strips.
+
+    Works regardless of filename (detects 3:1 aspect ratio + 2px grey panel dividers) and regardless of how
+    many FAIL/WARN rows stack upward from the bottom of Panel 3. Clean unannotated strips are left untouched.
+    """
     h, w = arr.shape[:2]
-    if "learned_face" not in src.name.lower() or w != 1536 or h != 512:
+    if w != 3 * h or h < 256:
         return False
-    # Bottom of panel 3 (x in [1024..1536], y in [448..512]) holds ONLY the automated verdict + flag badge, below the chin
-    arr[448:, 1024:] = arr[440, 1028]
-    return True
+    pw = h
+    div1 = float(np.mean(np.abs(arr[:, pw - 1:pw + 1].astype(int) - 90).max(axis=-1) <= 3))
+    div2 = float(np.mean(np.abs(arr[:, 2 * pw - 1:2 * pw + 1].astype(int) - 90).max(axis=-1) <= 3))
+    if not ((div1 >= 0.90 and div2 >= 0.90) or ("learned_face" in src.name.lower())):
+        return False
+
+    s = h / 512.0
+    x_l0, x_l1 = max(0, int(3 * s)), max(1, int(7 * s))
+    x_b0, x_b1 = x_l1, max(x_l1 + 1, int(10 * s))
+    x_t0, x_t1 = max(x_b1, int(10 * s)), min(pw, int(120 * s))
+    gap_tol = max(12, int(round(14 * s)))
+    pad = max(4, int(round(6 * s)))
+    neutral = (32, 32, 32)
+    masked = False
+
+    for pi in range(3):
+        px0 = pi * pw
+        px1 = (pi + 1) * pw
+        # Keep the 2px vertical dividers between panels intact when painting neutral grey
+        fill_x0 = px0 + (1 if pi > 0 else 0)
+        fill_x1 = px1 - (1 if pi < 2 else 0)
+        pan = arr[:, px0:px1]
+        lum = pan.astype(np.float32).mean(axis=-1)
+        left_lum = lum[:, x_l0:x_l1].mean(axis=1)
+        box_lum = lum[:, x_b0:x_b1].mean(axis=1)
+        box_edge = (left_lum > 15.0) & (box_lum / np.maximum(left_lum, 1.0) < 0.55)
+
+        # Top score / header overlay rows (y in 0..135*s)
+        top_cap = min(h, int(round(135 * s)))
+        tz = pan[:top_cap, x_t0:min(pw, int(65 * s))]
+        bright_txt = (
+            (tz[:, :, 0] > 165) & (tz[:, :, 1] > 165) & (tz[:, :, 2] > 165)
+            & ((tz.max(axis=-1).astype(int) - tz.min(axis=-1).astype(int)) <= 35)
+        ).any(axis=1)
+        top_hit = box_edge[:top_cap] | ((box_lum[:top_cap] <= 25.0) & bright_txt)
+        first_top = np.where(top_hit[:min(top_cap, int(round(28 * s)))])[0]
+        top_y1 = 0
+        if len(first_top):
+            last_y = int(first_top[0])
+            gap = 0
+            for y in range(last_y, top_cap):
+                if top_hit[y]:
+                    last_y = y
+                    gap = 0
+                else:
+                    gap += 1
+                    if gap > gap_tol:
+                        break
+            top_y1 = min(h, last_y + pad)
+            arr[:top_y1, fill_x0:fill_x1] = neutral
+            masked = True
+
+        # Bottom verdict + dynamic FAIL/WARN list block in Panel 3
+        if pi == 2:
+            bot_min_cap = max(top_y1, int(round(150 * s)))
+            bz = pan[bot_min_cap:, x_t0:x_t1]
+            red = (bz[:, :, 0] > 180) & (bz[:, :, 1] < 95) & (bz[:, :, 2] < 95)
+            yel = (bz[:, :, 0] > 180) & (bz[:, :, 1] > 140) & (bz[:, :, 2] < 45)
+            grn = (bz[:, :, 0] > 45) & (bz[:, :, 0] < 115) & (bz[:, :, 1] > 170) & (bz[:, :, 2] > 45) & (bz[:, :, 2] < 115)
+            col_txt = (red | yel | grn).any(axis=1)
+            bot_hit = box_edge[bot_min_cap:] | ((box_lum[bot_min_cap:] <= 30.0) & col_txt)
+            n_b = len(bot_hit)
+            tail_start = max(0, n_b - int(round(45 * s)))
+            tail = np.where(bot_hit[tail_start:])[0]
+            if len(tail):
+                start_idx = tail_start + int(tail[-1])
+                first_idx = start_idx
+                gap = 0
+                for idx in range(start_idx, -1, -1):
+                    if bot_hit[idx]:
+                        first_idx = idx
+                        gap = 0
+                    else:
+                        gap += 1
+                        if gap > gap_tol:
+                            break
+                bot_y0 = max(top_y1, bot_min_cap + first_idx - pad)
+                arr[bot_y0:, fill_x0:fill_x1] = neutral
+                masked = True
+    return masked
 
 
 def sanitize_image(src: Path, dst: Path, crop_header: bool) -> dict[str, Any]:
@@ -717,36 +879,95 @@ def _png_has_text_chunks(path: Path) -> list[str]:
     return found
 
 
+_GENERIC_STEMS = frozenset({
+    "front", "side", "back", "face", "hand", "hands", "body", "head", "ref", "concept",
+    "panel", "strip", "mesh", "garment", "left", "right", "render", "view", "views",
+    "image", "images", "input", "output", "clean", "model", "asset", "sheet", "color",
+    "normal", "clay", "matcap", "skin", "dress", "shirt", "outfit", "skirt", "collar",
+    "report", "summary", "verdict", "brief", "prompt", "schema", "manifest", "digest",
+})
+
+
 def forbidden_terms_for(paths: list[Path], shared_root: Path | None = None) -> set[str]:
     """Original stems + slug-like parent folders (+ generator names). Folders that are also ancestors of
-    `shared_root` (the chosen out-dir) are excluded - they identify the workspace, not the asset."""
+    `shared_root` (the chosen out-dir) are excluded - they identify the workspace, not the asset.
+    Short (< 4 chars) and generic visual-domain stems are excluded to prevent false-positive leaks."""
     shared = {x.lower() for x in shared_root.resolve().parts} if shared_root else set()
     terms: set[str] = set(GENERATOR_TERMS) | {"qa_"}
     for p in paths:
-        terms.add(p.stem.lower())
+        stem = p.stem.lower()
+        if len(stem) >= 4 and stem not in _GENERIC_STEMS:
+            terms.add(stem)
         for part in p.resolve().parent.parts[-4:]:
             pl = part.lower()
-            if pl not in shared and re.search(r"[_\d]", pl) and len(pl) >= 4:
+            if pl not in shared and pl not in _GENERIC_STEMS and re.search(r"[_\d]", pl) and len(pl) >= 4:
                 terms.add(pl)
     return {t for t in terms if t}
+
+
+def _static_prompt_lines() -> set[str]:
+    lines: set[str] = set()
+    for inc in (False, True):
+        for ln in render_prompt("", [], inc).splitlines():
+            lines.add(ln)
+    lines.discard('- **Art brief:** ""')
+    return lines
+
+
+def _dynamic_scan_text(f: Path, raw_text: str, static_prompt: set[str]) -> str:
+    """Return only dynamic packet text to scan against forbidden terms, avoiding static schema/prompt boilerplate."""
+    name = f.name
+    if name == "verdict_schema.json":
+        try:
+            if json.loads(raw_text, parse_constant=_reject_nan_constant) == VERDICT_SCHEMA:
+                return ""
+        except Exception:
+            pass
+        return raw_text
+    if name == "prompt.md":
+        dyn = [ln for ln in raw_text.splitlines() if ln not in static_prompt]
+        return "\n".join(dyn)
+    if name == "packet_manifest.json":
+        try:
+            obj = json.loads(raw_text, parse_constant=_reject_nan_constant)
+            if isinstance(obj, dict):
+                return "\n".join(s for _, s in _iter_strings(obj))
+        except Exception:
+            pass
+        return raw_text
+    if name == "optics_digest.json":
+        try:
+            obj = json.loads(raw_text, parse_constant=_reject_nan_constant)
+            if isinstance(obj, dict):
+                parts = [s for _, s in _iter_strings(obj)]
+                if isinstance(obj.get("metrics"), dict):
+                    parts.extend(str(k) for k in obj["metrics"].keys())
+                return "\n".join(parts)
+        except Exception:
+            pass
+        return raw_text
+    return raw_text
 
 
 def scan_packet_for_leaks(packet: Path, forbidden: set[str]) -> list[str]:
     leaks: list[str] = []
     path_rx = re.compile(r"(?<![A-Za-z])[A-Za-z]:[\\/]|\\\\|(?<![\w])/(?:Users|home|Game|tmp)/", re.I)
+    date_rx = re.compile(r"\b(19|20)\d{2}[-/]\d{1,2}[-/]\d{1,2}\b")
+    static_prompt = _static_prompt_lines()
     for f in sorted(packet.iterdir()):
         if f.suffix.lower() == ".png":
             for chunk in _png_has_text_chunks(f):
                 leaks.append(f"{f.name}: PNG metadata chunk {chunk}")
             continue
         text = f.read_text(encoding="utf-8", errors="replace")
-        low = text.lower()
+        dyn_text = _dynamic_scan_text(f, text, static_prompt)
+        low = dyn_text.lower()
         for t in sorted(forbidden):
             if t in low:
                 leaks.append(f"{f.name}: contains forbidden term '{t}'")
-        if path_rx.search(text):
+        if path_rx.search(dyn_text):
             leaks.append(f"{f.name}: contains a filesystem path")
-        if re.search(r"\b(19|20)\d{2}-\d{2}-\d{2}", text):
+        if date_rx.search(dyn_text):
             leaks.append(f"{f.name}: contains a date")
     for f in packet.iterdir():
         if not re.fullmatch(r"(ref_concept|panel_[A-D])\.png|prompt\.md|brief\.txt|verdict_schema\.json|"
@@ -830,6 +1051,10 @@ def build_packet(args: argparse.Namespace) -> int:
     brief = args.brief.strip()
     ref = Path(args.ref_image)
     strips = [Path(s) for s in (args.strip or [])]
+    if len(strips) < 1:
+        print("ERROR: at least 1 --strip panel is required (refusing to build/bill a packet with 0 render strips).",
+              file=sys.stderr)
+        return 2
     if len(strips) > MAX_PANELS:
         print(f"ERROR: {len(strips)} strips given; max {MAX_PANELS} focused panels (never a shrunken mega-grid).",
               file=sys.stderr)
@@ -846,58 +1071,82 @@ def build_packet(args: argparse.Namespace) -> int:
             print(f"ERROR (--strict): {msg}", file=sys.stderr)
             return 2
         print(f"WARNING: {msg}", file=sys.stderr)
+    for i, pd_text in enumerate(descs):
+        if pd_text and pd_text.strip():
+            leaks_pd = brief_leaks(pd_text)
+            if leaks_pd:
+                msg = f"--panel-desc[{i}] contains context leaks: {leaks_pd}"
+                if args.strict:
+                    print(f"ERROR (--strict): {msg}", file=sys.stderr)
+                    return 2
+                print(f"WARNING: {msg}", file=sys.stderr)
 
-    out_dir = Path(args.out_dir) if args.out_dir else Path(tempfile.mkdtemp(prefix="critic_"))
-    packet = out_dir / PACKET_DIRNAME
-    if packet.exists():
-        stale = [f for f in packet.iterdir() if not re.fullmatch(
-            r"(ref_concept|panel_[A-D])\.png|prompt\.md|brief\.txt|verdict_schema\.json|packet_manifest\.json|"
-            r"optics_digest\.json", f.name)]
-        if stale:
-            print(f"ERROR: {packet} contains non-packet files {[f.name for f in stale]}; refusing to clear.",
-                  file=sys.stderr)
-            return 2
-        shutil.rmtree(packet)
-    packet.mkdir(parents=True)
+    try:
+        out_dir = Path(args.out_dir) if args.out_dir else Path(tempfile.mkdtemp(prefix="critic_"))
+        packet = out_dir / PACKET_DIRNAME
+        if packet.exists():
+            stale = [f for f in packet.iterdir() if not re.fullmatch(
+                r"(ref_concept|panel_[A-D])\.png|prompt\.md|brief\.txt|verdict_schema\.json|packet_manifest\.json|"
+                r"optics_digest\.json", f.name)]
+            if stale:
+                print(f"ERROR: {packet} contains non-packet files {[f.name for f in stale]}; refusing to clear.",
+                      file=sys.stderr)
+                return 2
+            shutil.rmtree(packet)
+        packet.mkdir(parents=True)
 
-    crop = not args.keep_headers
-    provenance: dict[str, Any] = {"created_utc": datetime.now(timezone.utc).isoformat(), "brief": brief,
-                                  "ref_image": str(ref.resolve()), "panels": []}
-    ref_info = sanitize_image(ref, packet / "ref_concept.png", crop_header=False)
-    provenance["ref_info"] = ref_info
-    panels: list[dict[str, Any]] = []
-    hasher = hashlib.sha256((packet / "ref_concept.png").read_bytes())
-    warnings: list[str] = []
-    for i, sp in enumerate(strips):
-        name = f"panel_{PANEL_LETTERS[i]}.png"
-        info = sanitize_image(sp, packet / name, crop_header=crop)
-        desc = descs[i] if i < len(descs) and descs[i].strip() else describe_panel(sp.name)
-        hasher.update((packet / name).read_bytes())
-        if info["downscale"] < 0.5:
-            w = (f"{name}: source {info['source_size']} downscaled x{info['downscale']} - fine detail is starved; "
-                 "crop to a focused ROI strip instead")
-            warnings.append(w)
-        panels.append({"file": name, "description": desc, "size": info["size"]})
-        provenance["panels"].append({"neutral": name, "source": str(sp.resolve()), **info})
-    packet_id = hasher.hexdigest()[:12]
+        crop = not args.keep_headers
+        provenance: dict[str, Any] = {"created_utc": datetime.now(timezone.utc).isoformat(), "brief": brief,
+                                      "ref_image": str(ref.resolve()), "panels": []}
+        ref_info = sanitize_image(ref, packet / "ref_concept.png", crop_header=False)
+        provenance["ref_info"] = ref_info
+        panels: list[dict[str, Any]] = []
+        hasher = hashlib.sha256((packet / "ref_concept.png").read_bytes())
+        warnings: list[str] = []
+        for i, sp in enumerate(strips):
+            name = f"panel_{PANEL_LETTERS[i]}.png"
+            info = sanitize_image(sp, packet / name, crop_header=crop)
+            desc = descs[i] if i < len(descs) and descs[i].strip() else describe_panel(sp.name)
+            hasher.update((packet / name).read_bytes())
+            if info["downscale"] < 0.5:
+                w = (f"{name}: source {info['source_size']} downscaled x{info['downscale']} - fine detail is starved; "
+                     "crop to a focused ROI strip instead")
+                warnings.append(w)
+            panels.append({"file": name, "description": desc, "size": info["size"]})
+            provenance["panels"].append({"neutral": name, "source": str(sp.resolve()), **info})
+        packet_id = hasher.hexdigest()[:12]
 
-    include_digest = bool(args.include_optics_digest and args.optics_summary)
-    if args.optics_summary and not args.include_optics_digest:
-        print("NOTE: --optics-summary given but --include-optics-digest is OFF (default) - critic judges pixels only.")
-    if include_digest:
-        reports = [json.loads(Path(p).read_text(encoding="utf-8")) for p in args.optics_summary]
-        (packet / "optics_digest.json").write_text(json.dumps(build_optics_digest(reports), indent=2), encoding="utf-8")
-        provenance["optics_summaries"] = [str(Path(p).resolve()) for p in args.optics_summary]
+        include_digest = bool(args.include_optics_digest and args.optics_summary)
+        if args.optics_summary and not args.include_optics_digest:
+            print("NOTE: --optics-summary given but --include-optics-digest is OFF (default) - critic judges pixels only.")
+        if include_digest:
+            reports = [
+                json.loads(Path(p).read_text(encoding="utf-8"), parse_constant=_reject_nan_constant)
+                for p in args.optics_summary
+            ]
+            (packet / "optics_digest.json").write_text(
+                json.dumps(build_optics_digest(reports), indent=2, allow_nan=False), encoding="utf-8"
+            )
+            provenance["optics_summaries"] = [str(Path(p).resolve()) for p in args.optics_summary]
 
-    (packet / "brief.txt").write_text(brief + "\n", encoding="utf-8")
-    (packet / "verdict_schema.json").write_text(json.dumps(VERDICT_SCHEMA, indent=2), encoding="utf-8")
-    (packet / "prompt.md").write_text(render_prompt(brief, panels, include_digest), encoding="utf-8")
-    manifest = {"packet_id": packet_id, "images": ["ref_concept.png"] + [p["file"] for p in panels],
-                "panels": panels, "optics_digest": include_digest}
-    (packet / "packet_manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
-    provenance["packet_id"] = packet_id
-    provenance["warnings"] = warnings
-    (out_dir / "blind_critic_provenance.json").write_text(json.dumps(provenance, indent=2), encoding="utf-8")
+        (packet / "brief.txt").write_text(brief + "\n", encoding="utf-8")
+        (packet / "verdict_schema.json").write_text(
+            json.dumps(VERDICT_SCHEMA, indent=2, allow_nan=False), encoding="utf-8"
+        )
+        (packet / "prompt.md").write_text(render_prompt(brief, panels, include_digest), encoding="utf-8")
+        manifest = {"packet_id": packet_id, "images": ["ref_concept.png"] + [p["file"] for p in panels],
+                    "panels": panels, "optics_digest": include_digest}
+        (packet / "packet_manifest.json").write_text(
+            json.dumps(manifest, indent=2, allow_nan=False), encoding="utf-8"
+        )
+        provenance["packet_id"] = packet_id
+        provenance["warnings"] = warnings
+        (out_dir / "blind_critic_provenance.json").write_text(
+            json.dumps(provenance, indent=2, allow_nan=False), encoding="utf-8"
+        )
+    except (OSError, json.JSONDecodeError, ImportError, ValueError) as e:
+        print(f"ERROR: failed to build blind critic packet ({type(e).__name__}: {e})", file=sys.stderr)
+        return 2
 
     forbidden = forbidden_terms_for([ref, *strips] + [Path(p) for p in (args.optics_summary or [])], out_dir)
     leaks = scan_packet_for_leaks(packet, forbidden)
@@ -952,14 +1201,56 @@ def print_subagent_instruction(packet: Path, manifest: dict[str, Any], out_dir: 
 # ---------------------------------------------------------------------------------------------
 # fal.ai stateless backend (optional, paid; dry-run by default)
 # ---------------------------------------------------------------------------------------------
+def _parse_dotenv_fallback(path: Path) -> None:
+    """Minimal stdlib KEY=VALUE parser when python-dotenv is not installed (override=False)."""
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return
+    for raw in lines:
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export ") and len(line) > 7:
+            line = line[7:].strip()
+        if "=" not in line:
+            continue
+        k, _, v = line.partition("=")
+        k = k.strip()
+        if not k or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k):
+            continue
+        v = v.strip()
+        if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
+            v = v[1:-1]
+        elif " #" in v:
+            v = v.split(" #", 1)[0].rstrip()
+        os.environ.setdefault(k, v)
+
+
 def _load_env() -> None:
     try:
         from dotenv import load_dotenv
     except ImportError:
-        return
-    for cand in (Path.cwd() / ".env", Path.cwd() / ".env.local", PIPELINE_ROOT / ".env"):
-        if cand.is_file():
+        load_dotenv = None
+    cands = (
+        Path.cwd() / ".env.local",
+        Path.cwd() / ".env",
+        PIPELINE_ROOT / ".env.local",
+        PIPELINE_ROOT / ".env",
+    )
+    seen: set[Path] = set()
+    for cand in cands:
+        try:
+            rcand = cand.resolve()
+        except OSError:
+            continue
+        if rcand in seen or not cand.is_file():
+            continue
+        seen.add(rcand)
+        if load_dotenv is not None:
             load_dotenv(cand, override=False)
+        else:
+            _parse_dotenv_fallback(cand)
 
 
 def build_fal_request(packet: Path, manifest: dict[str, Any], model: str, image_urls: list[str]) -> dict[str, Any]:
@@ -978,49 +1269,71 @@ def build_fal_request(packet: Path, manifest: dict[str, Any], model: str, image_
 
 
 def run_fal_backend(args: argparse.Namespace, packet: Path, manifest: dict[str, Any], out_dir: Path) -> int:
-    _load_env()
-    has_key = bool(os.getenv("FAL_KEY"))
-    images = [packet / n for n in manifest["images"]]
-    live = bool(args.yes_paid) and not args.dry_run
-    placeholder = [f"<fal-upload:{p.name}>" for p in images]
-    req = build_fal_request(packet, manifest, args.fal_model, placeholder)
-    shown = dict(req, prompt=req["prompt"][:400] + f"... [{len(req['prompt'])} chars]")
-    print(f"\n=== fal.ai stateless critic request ({args.fal_endpoint}) ===")
-    print(f"FAL_KEY: {'Present' if has_key else 'Absent'} | model: {args.fal_model} | images: {len(images)} "
-          "| cost: billed per token via fal/OpenRouter (typically cents)")
-    print(json.dumps(shown, indent=2))
-    if not live:
-        print("DRY RUN: zero network calls made. Re-run with --backend fal --yes-paid (and without --dry-run) to send.")
-        return 0
-    if not has_key:
-        print("ERROR: FAL_KEY is Absent.", file=sys.stderr)
-        return 2
-    import fal_client  # imported lazily so packet mode never needs it
+    try:
+        _load_env()
+        has_key = bool(os.getenv("FAL_KEY"))
+        images = [packet / n for n in manifest["images"]]
+        live = bool(args.yes_paid) and not args.dry_run
+        placeholder = [f"<fal-upload:{p.name}>" for p in images]
+        req = build_fal_request(packet, manifest, args.fal_model, placeholder)
+        shown = dict(req, prompt=req["prompt"][:400] + f"... [{len(req['prompt'])} chars]")
+        print(f"\n=== fal.ai stateless critic request ({args.fal_endpoint}) ===")
+        print(f"FAL_KEY: {'Present' if has_key else 'Absent'} | model: {args.fal_model} | images: {len(images)} "
+              "| cost: billed per token via fal/OpenRouter (typically cents)")
+        print(json.dumps(shown, indent=2, allow_nan=False))
+        if not live:
+            print("DRY RUN: zero network calls made. Re-run with --backend fal --yes-paid (and without --dry-run) to send.")
+            return 0
+        if not has_key:
+            print("ERROR: FAL_KEY is Absent.", file=sys.stderr)
+            return 2
+        import fal_client  # imported lazily so packet mode never needs it
 
-    urls = [fal_client.upload_file(str(p)) for p in images]  # neutral filenames only
-    req = build_fal_request(packet, manifest, args.fal_model, urls)
-    result = fal_client.subscribe(args.fal_endpoint, arguments=req)
-    (out_dir / "fal_critic_raw.json").write_text(json.dumps(result, indent=2, default=str), encoding="utf-8")
-    text = result.get("output") if isinstance(result, dict) else None
-    if not isinstance(text, str):
-        text = json.dumps(result)
-    reply = out_dir / "critic_reply.json"
-    reply.write_text(text, encoding="utf-8")
-    return ingest_verdict(packet, reply, None)
+        urls = [fal_client.upload_file(str(p)) for p in images]  # neutral filenames only
+        req = build_fal_request(packet, manifest, args.fal_model, urls)
+        result = fal_client.subscribe(args.fal_endpoint, arguments=req)
+        (out_dir / "fal_critic_raw.json").write_text(
+            json.dumps(result, indent=2, default=str, allow_nan=False), encoding="utf-8"
+        )
+        text = result.get("output") if isinstance(result, dict) else None
+        if not isinstance(text, str):
+            text = json.dumps(result, default=str, allow_nan=False)
+        reply = out_dir / "critic_reply.json"
+        reply.write_text(text, encoding="utf-8")
+        return ingest_verdict(packet, reply, None)
+    except (OSError, json.JSONDecodeError, ImportError, ValueError) as e:
+        print(f"ERROR: fal backend failed ({type(e).__name__}: {e})", file=sys.stderr)
+        return 2
 
 
 # ---------------------------------------------------------------------------------------------
 # ingest / route CLIs
 # ---------------------------------------------------------------------------------------------
 def ingest_verdict(packet: Path, verdict_path: Path | str, out: Path | None) -> int:
-    raw = sys.stdin.read() if str(verdict_path) == "-" else Path(verdict_path).read_text(encoding="utf-8")
+    if not (packet / "packet_manifest.json").is_file() and (packet / PACKET_DIRNAME / "packet_manifest.json").is_file():
+        packet = packet / PACKET_DIRNAME
+    manifest_path = packet / "packet_manifest.json"
+    if not manifest_path.is_file():
+        print(f"ERROR: packet_manifest.json not found in {packet} (pass --packet <dir>/{PACKET_DIRNAME}).",
+              file=sys.stderr)
+        return 2
+    try:
+        raw = sys.stdin.read() if str(verdict_path) == "-" else Path(verdict_path).read_text(encoding="utf-8")
+    except OSError as e:
+        print(f"ERROR: cannot read verdict '{verdict_path}' ({e})", file=sys.stderr)
+        return 2
     try:
         verdict = extract_json_object(raw)
-    except json.JSONDecodeError as e:
-        print(f"INVALID: reply is not JSON ({e})", file=sys.stderr)
+    except (json.JSONDecodeError, ValueError) as e:
+        print(f"INVALID: reply is not valid JSON ({e})", file=sys.stderr)
         return 2
-    manifest_path = packet / "packet_manifest.json"
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8")) if manifest_path.is_file() else {}
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"), parse_constant=_reject_nan_constant)
+        if not isinstance(manifest, dict):
+            raise ValueError("packet_manifest.json root is not an object")
+    except (OSError, json.JSONDecodeError, ValueError) as e:
+        print(f"ERROR: cannot read packet_manifest.json ({e})", file=sys.stderr)
+        return 2
     errors, warnings = validate_verdict(verdict, manifest.get("images"))
     for w in warnings:
         print(f"WARNING: {w}", file=sys.stderr)
@@ -1032,7 +1345,11 @@ def ingest_verdict(packet: Path, verdict_path: Path | str, out: Path | None) -> 
     verdict["_packet_id"] = manifest.get("packet_id")
     verdict["_validation_warnings"] = warnings
     out = out or packet.parent / "blind_critic_verdict.json"
-    out.write_text(json.dumps(verdict, indent=2), encoding="utf-8")
+    try:
+        out.write_text(json.dumps(verdict, indent=2, allow_nan=False), encoding="utf-8")
+    except (OSError, ValueError) as e:
+        print(f"ERROR: cannot write verdict '{out}' ({e})", file=sys.stderr)
+        return 2
     print(f"VALID verdict -> {out.resolve()}  player_ship_verdict={verdict['player_ship_verdict']} "
           f"confidence={verdict['confidence']}")
     return 0
@@ -1043,27 +1360,32 @@ def route_cli(args: argparse.Namespace) -> int:
     t1w: list[str] = []
     t2f: list[str] = []
     t2w: list[str] = []
-    for p in (args.mesh_report or []) + (args.ue_report or []):
-        f, w = collect_report_flags(json.loads(Path(p).read_text(encoding="utf-8")))
-        t1f += f
-        t1w += w
-    for p in args.learned_report or []:
-        f, w = collect_report_flags(json.loads(Path(p).read_text(encoding="utf-8")))
-        t2f += f
-        t2w += w
-    verdict = None
-    if args.verdict:
-        verdict = extract_json_object(Path(args.verdict).read_text(encoding="utf-8"))
-        errors, _ = validate_verdict(verdict)
-        if errors:
-            print("ERROR: verdict failed validation:\n  " + "\n  ".join(errors), file=sys.stderr)
-            return 2
-    decision = route_failures(t1f, t2f, verdict, t1w, t2w, critic_min_confidence=args.critic_min_confidence)
-    state_path = Path(args.state_file) if getattr(args, "state_file", None) else None
-    decision = apply_fix_iteration_gate(decision, state_path, max_fix_iterations=int(getattr(args, "max_fix_iterations", 2)))
-    print(json.dumps(decision, indent=2))
-    if args.out:
-        Path(args.out).write_text(json.dumps(decision, indent=2), encoding="utf-8")
+    try:
+        for p in (args.mesh_report or []) + (args.ue_report or []):
+            f, w = collect_report_flags(json.loads(Path(p).read_text(encoding="utf-8"), parse_constant=_reject_nan_constant))
+            t1f += f
+            t1w += w
+        for p in args.learned_report or []:
+            f, w = collect_report_flags(json.loads(Path(p).read_text(encoding="utf-8"), parse_constant=_reject_nan_constant))
+            t2f += f
+            t2w += w
+        verdict = None
+        if args.verdict:
+            verdict = extract_json_object(Path(args.verdict).read_text(encoding="utf-8"))
+            errors, _ = validate_verdict(verdict)
+            if errors:
+                print("ERROR: verdict failed validation:\n  " + "\n  ".join(errors), file=sys.stderr)
+                return 2
+        decision = route_failures(t1f, t2f, verdict, t1w, t2w, critic_min_confidence=args.critic_min_confidence)
+        state_path = Path(args.state_file) if getattr(args, "state_file", None) else None
+        decision = apply_fix_iteration_gate(decision, state_path, max_fix_iterations=int(getattr(args, "max_fix_iterations", 2)))
+        rendered = json.dumps(decision, indent=2, allow_nan=False)
+        print(rendered)
+        if args.out:
+            Path(args.out).write_text(rendered, encoding="utf-8")
+    except (OSError, json.JSONDecodeError, ImportError, ValueError) as e:
+        print(f"ERROR: route failed ({type(e).__name__}: {e})", file=sys.stderr)
+        return 2
     if decision["route"] == ROUTE_ESCALATE or (decision["route"] == ROUTE_SHIP and not decision["final"]):
         return EXIT_NOT_FINAL
     return ROUTE_EXIT[decision["route"]]
@@ -1151,29 +1473,47 @@ def selftest() -> int:
          ["FACE_MULTIVIEW_NORMAL_COLLAPSE (l35 33 deg)"], None, (), (), ROUTE_UP, True),
         ("skirt lampshade balloon -> FIX_DOWNSTREAM", ["GARMENT_SKIRT_LAMPSHADE_BALLOON (p90 120 mm)"], [], None, (), (),
          ROUTE_DOWN, True),
+        ("C5: WEBBED_UPPER_THIGHS FAIL beats critic SHIP -> UPSTREAM", ["WEBBED_UPPER_THIGHS"], [], ship_v, (), (),
+         ROUTE_UP, True),
+        ("C5: FACE_NORMAL_RELIEF_CAMOUFLAGE FAIL beats critic SHIP -> UPSTREAM", [], ["FACE_NORMAL_RELIEF_CAMOUFLAGE"],
+         ship_v, (), (), ROUTE_UP, True),
+        ("C5: FACE_SKIN_LUMPINESS FAIL beats critic SHIP -> UPSTREAM", ["FACE_SKIN_LUMPINESS"], [], ship_v, (), (),
+         ROUTE_UP, True),
+        ("C5: BODY_STRUCTURE_MISMATCH FAIL beats critic SHIP -> UPSTREAM", [], ["BODY_STRUCTURE_MISMATCH"], ship_v,
+         (), (), ROUTE_UP, True),
+        ("C5: WEBBED_UPPER_THIGHS WARN cleared by critic SHIP -> SHIP", [], [], ship_v, ["WEBBED_UPPER_THIGHS"], (),
+         ROUTE_SHIP, True),
     ]
     for name, t1, t2, v, w1, w2, want, want_final in cases:
         d = route_failures(t1, t2, v, w1, w2)
         final_ok = d["final"] == want_final or want != ROUTE_SHIP
         check(name, d["route"] == want and final_ok, d)
+    # C5: BODY_STRUCTURE_MISMATCH must NOT falsely log face_laplacian/asymmetry + FACE_NORMAL_RELIEF_CAMOUFLAGE
+    d_bsm = route_failures([], ["BODY_STRUCTURE_MISMATCH"], None, (), ["FACE_NORMAL_RELIEF_CAMOUFLAGE"])
+    check("C5: BODY_STRUCTURE_MISMATCH split out of _FACE_GEOM",
+          d_bsm["route"] == ROUTE_UP and not any("face_laplacian/asymmetry" in r for r in d_bsm["upstream_hard"]),
+          d_bsm["upstream_hard"])
     check("leading token parse", leading_token("GARMENT_COLLAR_FLOATING_GAP (collar_rim p95 18.3 mm)")
           == "GARMENT_COLLAR_FLOATING_GAP")
     check("dict flag parse", leading_token({"flag": "face_detection_collapse", "severity": "FAIL"})
           == "FACE_DETECTION_COLLAPSE")
     f, w = collect_report_flags({"status": "FAIL", "flags": ["A_B (1)"], "warnings": ["C_D"],
-                                 "ue": {"FailureCode": "GARMENT_FLOATING_AND_POKE_THROUGH"},
+                                 "ue": {"FailureCode": "GARMENT_FLOATING_AND_POKE_THROUGH",
+                                        "failure_codes": ["MODULAR_SEAM_CRACK", "NONE", "PASS"]},
                                  "face": {"flags": [{"code": "FACE_IDENTITY_DRIFT", "severity": "WARN"}]}})
-    check("recursive report + UE FailureCode collection",
-          f == ["A_B", "GARMENT_FLOATING_AND_POKE_THROUGH"] and sorted(w) == ["C_D", "FACE_IDENTITY_DRIFT"], (f, w))
+    check("recursive report + UE FailureCode & failure_codes collection",
+          f == ["A_B", "GARMENT_FLOATING_AND_POKE_THROUGH", "MODULAR_SEAM_CRACK"]
+          and sorted(w) == ["C_D", "FACE_IDENTITY_DRIFT"], (f, w))
 
     with tempfile.TemporaryDirectory() as td_iter:
         st_path = Path(td_iter) / "qa_escalation_state.json"
         d1 = apply_fix_iteration_gate(route_failures(["GARMENT_COLLAR_FLOATING_GAP"], [], None), st_path, 2)
         d2 = apply_fix_iteration_gate(route_failures(["GARMENT_COLLAR_FLOATING_GAP"], [], None), st_path, 2)
         d3 = apply_fix_iteration_gate(route_failures(["GARMENT_COLLAR_FLOATING_GAP"], [], None), st_path, 2)
-        check("max-2-iteration gate (1=DOWN, 2=DOWN, 3=UPSTREAM)",
-              d1["route"] == ROUTE_DOWN and d2["route"] == ROUTE_DOWN and d3["route"] == ROUTE_UP and d3.get("iteration_cap_tripped"),
-              (d1["route"], d2["route"], d3["route"]))
+        check("max-2-iteration gate (1=DOWN, 2=DOWN, 3=UPSTREAM, needs_blind_critic=False)",
+              d1["route"] == ROUTE_DOWN and d2["route"] == ROUTE_DOWN and d3["route"] == ROUTE_UP
+              and d3.get("iteration_cap_tripped") and d3.get("needs_blind_critic") is False,
+              (d1["route"], d2["route"], d3["route"], d3.get("needs_blind_critic")))
 
     print("Schema / semantic validation:")
     for name, v, want_valid in [
@@ -1185,6 +1525,8 @@ def selftest() -> int:
          False),
         ("SHIP with REJECT section rejected", _sample_verdict(player_ship_verdict=ROUTE_SHIP), False),
         ("confidence 1.5 rejected", _sample_verdict(confidence=1.5), False),
+        ("confidence NaN rejected", _sample_verdict(confidence=float("nan")), False),
+        ("confidence Inf rejected", _sample_verdict(confidence=float("inf")), False),
         ("missing key rejected", {k: v for k, v in _sample_verdict().items() if k != "reference_fidelity"}, False),
         ("extra key rejected", dict(_sample_verdict(), praise="beautiful"), False),
         ("bad enum rejected", _sample_verdict(player_ship_verdict="MAYBE"), False),
@@ -1195,8 +1537,12 @@ def selftest() -> int:
         errs, _ = validate_verdict(v, ["ref_concept.png", "panel_A.png"])
         check(name, (not errs) == want_valid, errs)
     check("fenced reply extraction", extract_json_object("Sure!\n```json\n{\"a\": 1}\n```") == {"a": 1})
+    check("multi-fence reply extraction",
+          extract_json_object("Notes:\n```text\nhello\n```\nVerdict:\n```json\n{\"a\": 2}\n```") == {"a": 2})
+    check("raw_decode prose fallback", extract_json_object("Here {not json} -> {\"a\": 3} thanks!") == {"a": 3})
     check("schema itself validates sample via file round-trip",
-          not schema_validate(json.loads(json.dumps(_sample_verdict())), json.loads(json.dumps(VERDICT_SCHEMA))))
+          not schema_validate(json.loads(json.dumps(_sample_verdict(), allow_nan=False)),
+                              json.loads(json.dumps(VERDICT_SCHEMA, allow_nan=False))))
 
     print("Sanitizers:")
     dg = build_optics_digest([{"status": "FAIL", "input_path": "C:/x/medieval_v3.glb", "triangle_count": 12,
@@ -1254,6 +1600,19 @@ def selftest() -> int:
         ns5 = argparse.Namespace(**dict(vars(ns), strip=[str(src / "qa_mesh_aov_strip.png")] * 5))
         with contextlib.redirect_stderr(io.StringIO()):
             check("> 4 panels refused", build_packet(ns5) == 2)
+        ns0 = argparse.Namespace(**dict(vars(ns), strip=[]))
+        with contextlib.redirect_stderr(io.StringIO()):
+            check("0 panels refused", build_packet(ns0) == 2)
+        # H13: generic stems (front.png / face.png) must NOT false-positive against static prompt/schema
+        gen_dir = td_p / "generic_test"
+        gen_dir.mkdir()
+        ref_img.save(gen_dir / "front.png")
+        ref_img.save(gen_dir / "face.png")
+        ns_gen = argparse.Namespace(**dict(vars(ns), ref_image=str(gen_dir / "front.png"),
+                                           strip=[str(gen_dir / "face.png")], out_dir=str(td_p / "neutral_gen")))
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc_gen = build_packet(ns_gen)
+        check("H13 generic stems front.png/face.png pass strict leak scan", rc_gen == 0)
 
     print(f"\nSELFTEST {'PASSED' if not failures else 'FAILED'}: {len(failures)} failure(s)")
     return 0 if not failures else 1

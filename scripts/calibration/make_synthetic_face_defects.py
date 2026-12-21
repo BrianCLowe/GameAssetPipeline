@@ -73,9 +73,19 @@ def _sin_noise(p: np.ndarray, wavelength: float, n_waves: int, seed: int) -> np.
 
 def main():
     a = _args()
+    if a.variants.strip().lower() == "all":
+        variants = ALL
+    else:
+        variants = tuple(v.strip() for v in a.variants.split(",") if v.strip())
+        unknown = [v for v in variants if v not in ALL]
+        if not variants or unknown:
+            print(
+                f"ERROR: Unknown --variants {unknown or ['<empty>']}. Valid: {', '.join(ALL)} (or 'all')",
+                file=sys.stderr,
+            )
+            raise SystemExit(2)
     out = Path(a.out_dir)
     out.mkdir(parents=True, exist_ok=True)
-    variants = ALL if a.variants == "all" else tuple(a.variants.split(","))
     bpy.ops.wm.read_factory_settings(use_empty=True)
     if a.body.lower().endswith(".fbx"):
         bpy.ops.import_scene.fbx(filepath=a.body)

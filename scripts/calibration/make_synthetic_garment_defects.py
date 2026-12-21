@@ -76,9 +76,19 @@ def _export_obj(obj: bpy.types.Object, path: Path) -> None:
 
 def main() -> None:
     args = _args()
+    if args.variants.strip().lower() == "all":
+        variants = ALL_VARIANTS
+    else:
+        variants = tuple(v.strip() for v in args.variants.split(",") if v.strip())
+        unknown = [v for v in variants if v not in ALL_VARIANTS]
+        if not variants or unknown:
+            print(
+                f"ERROR: Unknown --variants {unknown or ['<empty>']}. Valid: {', '.join(ALL_VARIANTS)} (or 'all')",
+                file=sys.stderr,
+            )
+            raise SystemExit(2)
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    variants = ALL_VARIANTS if args.variants == "all" else tuple(args.variants.split(","))
 
     bpy.ops.wm.read_factory_settings(use_empty=True)
     body_new = _import(args.ref_body)

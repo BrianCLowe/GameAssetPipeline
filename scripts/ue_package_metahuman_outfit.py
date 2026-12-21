@@ -10,26 +10,42 @@ a dual-wired (Substrate + Classic) TwoSided material, creates:
   5. Verifies with unreal.VerifyMetaHumanOutfitClothing
 
 Usage (headless UnrealEditor-Cmd.exe):
-  UnrealEditor-Cmd.exe "<Project>.uproject" -NullRHI -NoSound -Unattended -NoSplash ^
-      -run=pythonscript -script="...ue_package_metahuman_outfit.py"
+  UnrealEditor-Cmd.exe "<Project>.uproject" -AllowCommandletRendering -NoSound -Unattended -NoSplash ^
+      -ExecutePythonScript="...ue_package_metahuman_outfit.py"
+
+Optional env / CLI overrides:
+  OUTFIT_PREPPED_DIR / --prepped-dir
+  OUTFIT_SLUG / --slug
+  OUTFIT_DEST_ROOT / --dest-root
+  OUTFIT_CLOTH_PRESET / --cloth-preset (default: Dress)
+  MH_SKEL_PATH / --mh-skel
+  MH_REF_FULLBODY_PATH / --mh-ref-fullbody
+  MH_REF_PHYS_PATH / --mh-ref-phys
 """
 
 from __future__ import annotations
 
+import argparse
 import os
+import sys
 from pathlib import Path
 
 import unreal
 
-DEFAULT_PREPPED_DIR = Path(
-    r"c:\Users\Brian\Projects\GameAssetPipeline\output\medieval_tunic_dress\prepped"
-)
+REPO_ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_PREPPED_DIR = REPO_ROOT / "output" / "medieval_tunic_dress" / "prepped"
 DEFAULT_SLUG = "MedievalTunicDress"
 DEFAULT_DEST_ROOT = "/Game/Art/Wardrobe/MedievalTunicDress"
+DEFAULT_CLOTH_PRESET = "Dress"
 
-MH_SKEL_PATH = "/MetaHumanCharacter/Female/Medium/NormalWeight/Body/metahuman_base_skel.metahuman_base_skel"
-MH_REF_FULLBODY_PATH = "/Game/Fab/MetaHuman_Casual_Shorts_01/OA_ARCJ_SHORTS/BINDING/NewMetaHumanCharacter_FullBody"
-MH_REF_PHYS_PATH = "/MetaHumanCharacter/Body/IdentityTemplate/PHYS_Body.PHYS_Body"
+DEFAULT_MH_SKEL_PATH = "/MetaHumanCharacter/Female/Medium/NormalWeight/Body/metahuman_base_skel.metahuman_base_skel"
+DEFAULT_MH_REF_FULLBODY_PATH = "/Game/Fab/MetaHuman_Casual_Shorts_01/OA_ARCJ_SHORTS/BINDING/NewMetaHumanCharacter_FullBody"
+DEFAULT_MH_REF_PHYS_PATH = "/MetaHumanCharacter/Body/IdentityTemplate/PHYS_Body.PHYS_Body"
+
+# Backwards-compatible module constants
+MH_SKEL_PATH = DEFAULT_MH_SKEL_PATH
+MH_REF_FULLBODY_PATH = DEFAULT_MH_REF_FULLBODY_PATH
+MH_REF_PHYS_PATH = DEFAULT_MH_REF_PHYS_PATH
 
 
 def log(msg: str) -> None:
@@ -157,7 +173,13 @@ def create_dual_wired_cloth_material(
         MEL.connect_material_property(s_orm, "R", unreal.MaterialProperty.MP_AMBIENT_OCCLUSION)
         log(f"Substrate MP_FRONT_MATERIAL connected: {ok_front}")
 
-    MEL.recompile_material(mat)
+    try:
+        MEL.recompile_material(mat)
+    except Exception as exc:
+        unreal.log_warning(
+            f"[MH_OUTFIT] MEL.recompile_material({mat.get_name()}) skipped (likely -NullRHI / !CanEverRender): {exc}. "
+            "Re-run with -AllowCommandletRendering -ExecutePythonScript= to compile shaders headlessly."
+        )
     unreal.EditorAssetLibrary.save_loaded_asset(mat)
     log(f"Created Material {mat.get_path_name()}")
     return mat
@@ -179,14 +201,60 @@ def assign_material_to_skm(mesh: unreal.SkeletalMesh, mat: unreal.Material) -> N
     unreal.EditorAssetLibrary.save_loaded_asset(mesh)
 
 
-def main() -> None:
-    prepped_dir = Path(os.environ.get("OUTFIT_PREPPED_DIR", str(DEFAULT_PREPPED_DIR)))
-    slug = os.environ.get("OUTFIT_SLUG", DEFAULT_SLUG)
-    dest_root = os.environ.get("OUTFIT_DEST_ROOT", DEFAULT_DEST_ROOT).rstrip("/")
+def parse_args() -> argparse.Namespace:
+    ap = argparse.ArgumentParser(description="UE 5.9 MetaHuman Option B Outfit Packager")
+    ap.add_argument(
+        "--prepped-dir",
+        default=os.environ.get("OUTFIT_PREPPED_DIR", str(DEFAULT_PREPPED_DIR)),
+        help="Directory containing Blender-prepped SKM/texture files (env: OUTFIT_PREPPED_DIR).",
+    )
+    ap.add_argument(
+        "--slug",
+        default=os.environ.get("OUTFIT_SLUG", DEFAULT_SLUG),
+        help="Outfit asset slug (env: OUTFIT_SLUG).",
+    )
+    ap.add_argument(
+        "--dest-root",
+        default=os.environ.get("OUTFIT_DEST_ROOT", DEFAULT_DEST_ROOT),
+        help="UE destination content folder (env: OUTFIT_DEST_ROOT).",
+    )
+    ap.add_argument(
+        "--cloth-preset",
+        default=os.environ.get("OUTFIT_CLOTH_PRESET", DEFAULT_CLOTH_PRESET),
+        help="PhysicsDirector garment cloth segmentation preset (env: OUTFIT_CLOTH_PRESET).",
+    )
+    ap.add_argument(
+        "--mh-skel",
+        default=os.environ.get("MH_SKEL_PATH", DEFAULT_MH_SKEL_PATH),
+        help="MetaHuman base USkeleton path (env: MH_SKEL_PATH).",
+    )
+    ap.add_argument(
+        "--mh-ref-fullbody",
+        default=os.environ.get("MH_REF_FULLBODY_PATH", DEFAULT_MH_REF_FULLBODY_PATH),
+        help="MetaHuman combined Body+Head reference SkeletalMesh path (env: MH_REF_FULLBODY_PATH).",
+    )
+    ap.add_argument(
+        "--mh-ref-phys",
+        default=os.environ.get("MH_REF_PHYS_PATH", DEFAULT_MH_REF_PHYS_PATH),
+        help="MetaHuman reference UPhysicsAsset path (env: MH_REF_PHYS_PATH).",
+    )
+    args, _ = ap.parse_known_args(sys.argv[1:])
+    return args
 
-    skel = unreal.load_asset(MH_SKEL_PATH)
+
+def main() -> None:
+    args = parse_args()
+    prepped_dir = Path(args.prepped_dir)
+    slug = args.slug
+    dest_root = args.dest_root.rstrip("/")
+    cloth_preset = args.cloth_preset
+    mh_skel_path = args.mh_skel
+    mh_ref_fullbody_path = args.mh_ref_fullbody
+    mh_ref_phys_path = args.mh_ref_phys
+
+    skel = unreal.load_asset(mh_skel_path)
     if not skel:
-        raise RuntimeError(f"Missing MetaHuman skeleton: {MH_SKEL_PATH}")
+        raise RuntimeError(f"Missing MetaHuman skeleton: {mh_skel_path}")
 
     meshes_dir = f"{dest_root}/Meshes"
     tex_dir = f"{dest_root}/Textures"
@@ -227,13 +295,20 @@ def main() -> None:
     # Duplicate reference combined body mesh (name ending in CombinedSkelMesh per Epic verifier 2007)
     ref_body_path = f"{binding_dir}/SKM_MH_Ref_CombinedSkelMesh"
     if not unreal.EditorAssetLibrary.does_asset_exist(ref_body_path):
-        unreal.EditorAssetLibrary.duplicate_asset(MH_REF_FULLBODY_PATH, ref_body_path)
+        unreal.EditorAssetLibrary.duplicate_asset(mh_ref_fullbody_path, ref_body_path)
     ref_body = unreal.load_asset(ref_body_path)
     if not ref_body:
-        raise RuntimeError(f"Failed to duplicate reference body to {ref_body_path}")
+        raise RuntimeError(
+            f"Failed to duplicate reference body '{mh_ref_fullbody_path}' to {ref_body_path}"
+        )
     log(f"Reference CombinedSkelMesh: {ref_body.get_path_name()}")
 
     df_sub = unreal.get_editor_subsystem(unreal.DataflowScriptingSubsystem)
+    if df_sub is None:
+        raise RuntimeError(
+            "DataflowScriptingSubsystem is unavailable (returned None). Ensure Dataflow / ChaosClothAssetEditor "
+            "plugins are enabled and run via -AllowCommandletRendering -ExecutePythonScript= (not -run=pythonscript)."
+        )
 
     # Create ChaosClothAsset (CA_<Slug>)
     ca_path = f"{cloth_dir}/CA_{slug}"
@@ -245,22 +320,60 @@ def main() -> None:
             ca_path,
             "/ChaosClothAsset/DF_SkeletalMeshClothTemplate.DF_SkeletalMeshClothTemplate",
         )
+    if not ca_asset:
+        raise RuntimeError(f"Failed to create or load ChaosClothAsset at {ca_path}")
     ca_df = df_sub.get_dataflow_from_asset(ca_asset)
+    if not ca_df:
+        raise RuntimeError(f"Failed to retrieve Dataflow graph from {ca_asset.get_path_name()}")
     df_sub.set_node_properties(ca_df, "SkeletalMesh_RENDER", {"SkeletalMesh": render_skm.get_path_name()})
     df_sub.set_node_properties(ca_df, "SkeletalMesh_SIM", {"SkeletalMesh": sim_skm.get_path_name()})
-    phys_ref = unreal.load_asset(MH_REF_PHYS_PATH)
+    phys_ref = unreal.load_asset(mh_ref_phys_path)
     if phys_ref:
         df_sub.set_node_properties(ca_df, "SetPhysicsAsset", {"PhysicsAsset": phys_ref.get_path_name()})
     unreal.DataflowBlueprintLibrary.regenerate_asset_from_dataflow(ca_asset)
-    # Apply PhysicsPainter "Dress" cloth region segmentation (collar/bodice/sleeve kinematic hold + swaying skirt)
-    # BEFORE building OA_<Slug> so resized outfits inherit clean MaxDistance cloth weights!
-    try:
-        pp_agent = unreal.get_editor_subsystem(unreal.PhysicsPainterAgentSubsystem)
-        if pp_agent:
-            regions = pp_agent.auto_segment_garment_cloth(ca_asset, "Dress")
-            log(f"PhysicsPainter auto_segment_garment_cloth('Dress') -> {regions} regions on {ca_asset.get_name()}")
-    except Exception as exc:
-        log(f"PhysicsPainter cloth segmentation note: {exc}")
+
+    # Apply PhysicsDirector garment cloth region segmentation + engine asset baking (MaxDistance / BendingStiffness
+    # weight maps + AssetUserData) BEFORE building OA_<Slug> so resized outfits inherit baked cloth weights!
+    agent_cls = getattr(unreal, "PhysicsDirectorAgentSubsystem", None) or getattr(
+        unreal, "PhysicsPainterAgentSubsystem", None
+    )
+    pp_agent = unreal.get_editor_subsystem(agent_cls) if agent_cls is not None else None
+    if pp_agent is None:
+        unreal.log_warning(
+            "[MH_OUTFIT] Neither PhysicsDirectorAgentSubsystem nor PhysicsPainterAgentSubsystem is loaded; "
+            f"{ca_asset.get_name()} will not have automated PhysicsDirector cloth weights baked."
+        )
+    else:
+        try:
+            regions = pp_agent.auto_segment_garment_cloth(ca_asset, cloth_preset)
+            log(
+                f"PhysicsDirector auto_segment_garment_cloth('{cloth_preset}') -> "
+                f"{regions} regions on {ca_asset.get_name()}"
+            )
+            if int(regions) <= 0:
+                unreal.log_warning(
+                    f"[MH_OUTFIT] auto_segment_garment_cloth('{cloth_preset}') returned {regions} regions on {ca_asset.get_name()}"
+                )
+            if hasattr(pp_agent, "auto_prepare_engine_assets"):
+                prep_res = pp_agent.auto_prepare_engine_assets(ca_asset)
+                prep_ok = bool(getattr(prep_res, "success", getattr(prep_res, "b_success", True)))
+                configured_cloth = int(getattr(prep_res, "configured_clothing_assets", 0))
+                log(
+                    f"PhysicsDirector auto_prepare_engine_assets({ca_asset.get_name()}) -> "
+                    f"success={prep_ok}, configured_clothing_assets={configured_cloth}"
+                )
+                if not prep_ok:
+                    raise RuntimeError(
+                        f"auto_prepare_engine_assets returned success=False on {ca_asset.get_path_name()}"
+                    )
+        except Exception as exc:
+            unreal.log_error(
+                f"[MH_OUTFIT] PhysicsDirector cloth segmentation/bake failed on {ca_asset.get_path_name()}: {exc}"
+            )
+            raise RuntimeError(
+                f"PhysicsDirector cloth preparation failed on {ca_asset.get_path_name()}: {exc}"
+            ) from exc
+
     unreal.EditorAssetLibrary.save_loaded_asset(ca_asset)
     log(f"Created & regenerated ChaosClothAsset: {ca_asset.get_path_name()}")
 
@@ -274,6 +387,8 @@ def main() -> None:
             oa_path,
             "/ChaosOutfitAsset/MakeResizableOutfitTemplate.MakeResizableOutfitTemplate",
         )
+    if not oa_asset:
+        raise RuntimeError(f"Failed to create or load ChaosOutfitAsset at {oa_path}")
     sized_val = (
         f'((SourceAsset="{ca_asset.get_path_name()}",'
         f'SourceBodyParts=("{ref_body.get_path_name()}")))'
@@ -291,6 +406,8 @@ def main() -> None:
         wi_asset = unreal.AssetToolsHelpers.get_asset_tools().create_asset(
             f"WI_{slug}", dest_root, unreal.MetaHumanWardrobeItem, unreal.MetaHumanWardrobeItemFactory()
         )
+    if not wi_asset:
+        raise RuntimeError(f"Failed to create or load MetaHumanWardrobeItem at {wi_path}")
     wi_asset.set_pipeline_from_class(unreal.MetaHumanOutfitPipeline)
     pa_ref = wi_asset.get_editor_property("principal_asset")
     oa_full = f"{oa_path}.OA_{slug}"
@@ -299,16 +416,33 @@ def main() -> None:
     unreal.EditorAssetLibrary.save_loaded_asset(wi_asset)
     log(f"Created MetaHumanWardrobeItem: {wi_asset.get_path_name()}")
 
-    # Verify with Epic's VerifyMetaHumanOutfitClothing
+    # Verify with Epic's VerifyMetaHumanOutfitClothing (UE 5.9 UMetaHumanAssetReport API)
     report = unreal.MetaHumanAssetReport()
     opts = unreal.MetaHumanVerificationOptions()
     opts.verify_packaging_rules = True
     verifier = unreal.VerifyMetaHumanOutfitClothing()
     verifier.verify(oa_asset, report, opts)
-    log(f"VerifyMetaHumanOutfitClothing result: {report.generate_html_report() if hasattr(report, 'generate_html_report') else report}")
-    for m_fn in ("get_errors", "get_warnings", "get_infos", "has_errors"):
-        if hasattr(report, m_fn):
-            log(f"  report.{m_fn}() = {getattr(report, m_fn)()}")
+
+    op_result = report.get_report_result()
+    has_warnings = bool(report.has_warnings())
+    raw_report = report.generate_raw_report() if hasattr(report, "generate_raw_report") else str(report)
+    json_report = report.generate_json_report() if hasattr(report, "generate_json_report") else ""
+
+    log(f"VerifyMetaHumanOutfitClothing result={op_result}, has_warnings={has_warnings}")
+    if raw_report:
+        log(f"VerifyMetaHumanOutfitClothing raw report:\n{raw_report}")
+    elif json_report:
+        log(f"VerifyMetaHumanOutfitClothing JSON report:\n{json_report}")
+
+    if op_result != unreal.MetaHumanOperationResult.SUCCESS:
+        unreal.log_error(
+            f"[MH_OUTFIT] VerifyMetaHumanOutfitClothing FAILED (result={op_result}) for {oa_asset.get_path_name()}:\n"
+            f"{raw_report or json_report}"
+        )
+        raise RuntimeError(
+            f"VerifyMetaHumanOutfitClothing failed for {oa_asset.get_path_name()} (result={op_result})"
+        )
 
 
-main()
+if __name__ == "__main__":
+    main()

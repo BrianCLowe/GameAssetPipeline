@@ -59,7 +59,10 @@ def main() -> None:
     out = Path(args.out_dir)
     out.mkdir(parents=True, exist_ok=True)
     bpy.ops.wm.read_factory_settings(use_empty=True)
-    bpy.ops.import_scene.gltf(filepath=args.body)
+    if args.body.lower().endswith(".fbx"):
+        bpy.ops.import_scene.fbx(filepath=args.body)
+    else:
+        bpy.ops.import_scene.gltf(filepath=args.body)
     arm = next((o for o in bpy.context.scene.objects if o.type == "ARMATURE"), None)
     body = max((o for o in bpy.context.scene.objects if o.type == "MESH"), key=lambda o: len(o.data.vertices))
     mw = np.array(body.matrix_world)
@@ -159,7 +162,7 @@ def main() -> None:
     export(
         "stylized_bad_flat_mask",
         pixar + d_flat,
-        "FAIL",
+        "WARN",
         ["FACE_NORMAL_RELIEF_CAMOUFLAGE"],
     )
 

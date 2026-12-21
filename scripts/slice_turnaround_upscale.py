@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shutil
 import time
 from pathlib import Path
@@ -29,9 +30,10 @@ from typing import Any
 import httpx
 import numpy as np
 from PIL import Image, ImageDraw
+from scipy import ndimage
 
 COMFY_URL_DEFAULT = "http://127.0.0.1:8188"
-COMFY_ROOT = Path(r"C:\ComfyUI\ComfyUI")
+COMFY_ROOT = Path(os.environ.get("COMFYUI_ROOT", r"C:\ComfyUI\ComfyUI"))
 COMFY_INPUT = COMFY_ROOT / "input"
 
 
@@ -108,22 +110,36 @@ def find_figure_boxes(sheet_img: Image.Image, expected_views: int = 3) -> list[t
 
     merged = [(s, e) for s, e in merged if (e - s) >= int(w * 0.04)]
 
+    if expected_views <= 0:
+        return []
+
     if len(merged) == expected_views:
         x_ranges = merged
     else:
-        # Valley search around equal partitions
+        # Valley search around equal partitions with strictly increasing non-overlapping cuts
+        half_win = min(int(w * 0.10), max(1, int(w / (2.5 * expected_views))))
         cuts = [0]
         for k in range(1, expected_views):
             approx = int(round(w * k / expected_views))
-            lo = max(1, approx - int(w * 0.10))
-            hi = min(w - 1, approx + int(w * 0.10))
-            valley = lo + int(np.argmin(col_energy[lo:hi]))
+            max_allowed = w - (expected_views - k)
+            lo = max(cuts[-1] + 1, approx - half_win)
+            hi = min(max_allowed, approx + half_win)
+            if hi <= lo:
+                if max_allowed >= cuts[-1] + 1:
+                    valley = min(max(cuts[-1] + 1, approx), max_allowed)
+                else:
+                    valley = min(w, cuts[-1] + 1)
+            else:
+                valley = lo + int(np.argmin(col_energy[lo:hi]))
             cuts.append(valley)
         cuts.append(w)
         x_ranges = [(cuts[i], cuts[i + 1]) for i in range(expected_views)]
 
     boxes: list[tuple[int, int, int, int]] = []
     for x0, x1 in x_ranges:
+        if x1 <= x0:
+            x0 = max(0, min(x0, w - 1))
+            x1 = min(w, x0 + 1)
         sub_mask = mask[:, x0:x1]
         bx0, by0, bx1, by1 = tight_bbox(sub_mask, min_pixels=6)
         boxes.append((x0 + bx0, by0, x0 + bx1, by1))
@@ -136,11 +152,14 @@ def comfy_upscale_image(
     out_path: Path,
     model_name: str = "4x-UltraSharp.pth",
     timeout_s: float = 120.0,
+    client: httpx.Client | None = None,
 ) -> Path:
     """Upscale a single image through ComfyUI UpscaleModelLoader + ImageUpscaleWithModel."""
+    base_url = base_url.rstrip("/")
     COMFY_INPUT.mkdir(parents=True, exist_ok=True)
-    in_name = f"up_{int(time.time() * 1000)}_{src_path.name}"
-    shutil.copy2(src_path, COMFY_INPUT / in_name)
+    in_name = f"up_{os.getpid()}_{int(time.time() * 1000)}_{src_path.name}"
+    staged_path = COMFY_INPUT / in_name
+    shutil.copy2(src_path, staged_path)
 
     graph: dict[str, Any] = {
         "1": {"class_type": "UpscaleModelLoader", "inputs": {"model_name": model_name}},
@@ -155,41 +174,67 @@ def comfy_upscale_image(
         },
     }
 
-    r = httpx.post(f"{base_url}/prompt", json={"prompt": graph}, timeout=30.0)
-    if r.status_code != 200:
-        raise RuntimeError(f"ComfyUI upscale /prompt error {r.status_code}: {r.text}")
-    pid = r.json()["prompt_id"]
+    own_client = client is None
+    http = client if client is not None else httpx.Client()
+    try:
+        r = http.post(f"{base_url}/prompt", json={"prompt": graph}, timeout=30.0)
+        if r.status_code != 200:
+            raise RuntimeError(f"ComfyUI upscale /prompt error {r.status_code}: {r.text}")
+        pid = r.json()["prompt_id"]
 
-    t0 = time.time()
-    while True:
-        hr = httpx.get(f"{base_url}/history/{pid}", timeout=15.0)
-        hr.raise_for_status()
-        hist = hr.json()
-        if pid in hist:
-            entry = hist[pid]
-            status = entry.get("status", {})
-            if status.get("status_str") == "error":
-                raise RuntimeError(f"ComfyUI upscale error: {json.dumps(status, indent=2)}")
-            for node_out in entry.get("outputs", {}).values():
-                imgs = node_out.get("images") or []
-                if imgs:
-                    info = imgs[0]
-                    vr = httpx.get(
-                        f"{base_url}/view",
-                        params={
-                            "filename": info["filename"],
-                            "subfolder": info.get("subfolder", ""),
-                            "type": info.get("type", "output"),
-                        },
-                        timeout=30.0,
-                    )
-                    vr.raise_for_status()
-                    out_path.parent.mkdir(parents=True, exist_ok=True)
-                    out_path.write_bytes(vr.content)
-                    return out_path
-        if time.time() - t0 > timeout_s:
-            raise TimeoutError(f"Timed out waiting for upscale prompt {pid}")
-        time.sleep(0.35)
+        t0 = time.time()
+        transient_errors = 0
+        while True:
+            try:
+                hr = http.get(f"{base_url}/history/{pid}", timeout=15.0)
+                hr.raise_for_status()
+                hist = hr.json()
+                transient_errors = 0
+            except httpx.RequestError as exc:
+                transient_errors += 1
+                if time.time() - t0 > timeout_s or transient_errors >= 10:
+                    raise RuntimeError(f"ComfyUI upscale /history/{pid} polling failed: {exc}") from exc
+                time.sleep(0.5)
+                continue
+
+            if pid in hist:
+                entry = hist[pid]
+                status = entry.get("status", {})
+                status_str = status.get("status_str")
+                if status_str == "error":
+                    raise RuntimeError(f"ComfyUI upscale error: {json.dumps(status, indent=2)}")
+                outputs = entry.get("outputs", {})
+                for node_out in outputs.values():
+                    imgs = node_out.get("images") or []
+                    if imgs:
+                        info = imgs[0]
+                        vr = http.get(
+                            f"{base_url}/view",
+                            params={
+                                "filename": info["filename"],
+                                "subfolder": info.get("subfolder", ""),
+                                "type": info.get("type", "output"),
+                            },
+                            timeout=30.0,
+                        )
+                        vr.raise_for_status()
+                        out_path.parent.mkdir(parents=True, exist_ok=True)
+                        out_path.write_bytes(vr.content)
+                        return out_path
+                raise RuntimeError(
+                    f"ComfyUI upscale prompt_id={pid} finished (status={status_str!r}) "
+                    f"with no output images (outputs={list(outputs.keys())})"
+                )
+            if time.time() - t0 > timeout_s:
+                raise TimeoutError(f"Timed out waiting for upscale prompt {pid}")
+            time.sleep(0.35)
+    finally:
+        try:
+            staged_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        if own_client:
+            http.close()
 
 
 def normalize_to_front_baseline(
@@ -249,7 +294,19 @@ def normalize_to_front_baseline(
         src_bg_patch = r_row_bg[sy0:sy1, None, :]
 
         dist = np.linalg.norm(src_patch - src_bg_patch, axis=2)
-        fg_alpha = np.clip((dist - 7.0) / 14.0, 0.0, 1.0)
+        raw_fg_alpha = np.clip((dist - 7.0) / 14.0, 0.0, 1.0)
+
+        # Restrict background replacement strictly to border-connected background pixels
+        # so neutral-grey interior pixels (steel armor, wool, hair) keep fg_alpha = 1.0.
+        bg_candidate = dist <= 21.0
+        seed = np.zeros_like(bg_candidate, dtype=bool)
+        seed[0, :] = bg_candidate[0, :]
+        seed[-1, :] = bg_candidate[-1, :]
+        seed[:, 0] = bg_candidate[:, 0]
+        seed[:, -1] = bg_candidate[:, -1]
+        exterior_bg = ndimage.binary_propagation(seed, mask=bg_candidate)
+        ext_halo = ndimage.binary_dilation(exterior_bg, iterations=1)
+        fg_alpha = np.where(ext_halo, raw_fg_alpha, 1.0).astype(np.float32)
 
         ph, pw = fg_alpha.shape
         feather = 20
@@ -265,6 +322,7 @@ def normalize_to_front_baseline(
 
         blend = fg_alpha * np.clip(edge_w * 2.0, 0.0, 1.0)
         blend = np.where(fg_alpha > 0.5, np.maximum(blend, fg_alpha), blend)
+        blend = np.where(~ext_halo, 1.0, blend)
 
         comp = dst_bg_patch * (1.0 - blend[..., None]) + src_patch * blend[..., None]
         canvas_arr[dy0:dy1, dx0:dx1, :] = comp
@@ -365,42 +423,44 @@ def main() -> None:
     left_limits = [0] + [(boxes[i - 1][2] + boxes[i][0]) // 2 for i in range(1, len(boxes))]
     right_limits = [(boxes[i][2] + boxes[i + 1][0]) // 2 for i in range(len(boxes) - 1)] + [sheet_img.width]
 
+    base_url = args.url.rstrip("/")
     idx_counter = 2
-    for i, (name, (x0, y0, x1, y1)) in enumerate(zip(view_names, boxes)):
-        if name.lower() == "front":
-            continue
-        pad_x = max(24, int((x1 - x0) * 0.12))
-        pad_y = max(24, int((y1 - y0) * 0.05))
-        cx0 = max(left_limits[i], x0 - pad_x)
-        cy0 = max(0, y0 - pad_y)
-        cx1 = min(right_limits[i], x1 + pad_x)
-        cy1 = min(sheet_img.height, y1 + pad_y)
+    with httpx.Client() as http_client:
+        for i, (name, (x0, y0, x1, y1)) in enumerate(zip(view_names, boxes)):
+            if name.lower() == "front":
+                continue
+            pad_x = max(24, int((x1 - x0) * 0.12))
+            pad_y = max(24, int((y1 - y0) * 0.05))
+            cx0 = max(left_limits[i], x0 - pad_x)
+            cy0 = max(0, y0 - pad_y)
+            cx1 = max(cx0 + 1, min(right_limits[i], x1 + pad_x))
+            cy1 = max(cy0 + 1, min(sheet_img.height, y1 + pad_y))
 
-        raw_slice = sheet_img.crop((cx0, cy0, cx1, cy1))
-        raw_path = tmp_dir / f"raw_{name}.png"
-        raw_slice.save(raw_path)
+            raw_slice = sheet_img.crop((cx0, cy0, cx1, cy1))
+            raw_path = tmp_dir / f"raw_{name}.png"
+            raw_slice.save(raw_path)
 
-        up_path = tmp_dir / f"up4x_{name}.png"
-        if args.reuse_upscaled and up_path.exists():
-            up_img = Image.open(up_path).convert("RGB")
-            print(f"  Reusing cached upscaled {name}: {up_img.size}")
-        else:
-            t0 = time.time()
-            comfy_upscale_image(args.url, raw_path, up_path, model_name=args.upscale_model)
-            up_img = Image.open(up_path).convert("RGB")
-            print(f"  Upscaled {name}: {raw_slice.size} -> {up_img.size} via {args.upscale_model} in {time.time()-t0:.2f}s")
+            up_path = tmp_dir / f"up4x_{name}.png"
+            if args.reuse_upscaled and up_path.exists():
+                up_img = Image.open(up_path).convert("RGB")
+                print(f"  Reusing cached upscaled {name}: {up_img.size}")
+            else:
+                t0 = time.time()
+                comfy_upscale_image(base_url, raw_path, up_path, model_name=args.upscale_model, client=http_client)
+                up_img = Image.open(up_path).convert("RGB")
+                print(f"  Upscaled {name}: {raw_slice.size} -> {up_img.size} via {args.upscale_model} in {time.time()-t0:.2f}s")
 
-        norm_img = normalize_to_front_baseline(
-            up_img,
-            target_size=(target_w, target_h),
-            front_y0=front_y0,
-            front_y1=front_y1,
-            front_row_bg=front_row_bg,
-        )
-        out_file = out_dir / f"{idx_counter:02d}_{name}.png"
-        norm_img.save(out_file)
-        final_views.append((f"{idx_counter}. {name.upper()} (Sliced + 4x-UltraSharp -> {target_w}x{target_h})", norm_img))
-        idx_counter += 1
+            norm_img = normalize_to_front_baseline(
+                up_img,
+                target_size=(target_w, target_h),
+                front_y0=front_y0,
+                front_y1=front_y1,
+                front_row_bg=front_row_bg,
+            )
+            out_file = out_dir / f"{idx_counter:02d}_{name}.png"
+            norm_img.save(out_file)
+            final_views.append((f"{idx_counter}. {name.upper()} (Sliced + 4x-UltraSharp -> {target_w}x{target_h})", norm_img))
+            idx_counter += 1
 
     qa_path = out_dir / "qa_3stage_strip.png"
     build_qa_strip(final_views, qa_path, front_y0, front_y1)

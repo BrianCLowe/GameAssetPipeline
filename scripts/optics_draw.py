@@ -7,6 +7,8 @@ All canvases are top-down float32 arrays shaped (H, W, 3) or (H, W, 4) holding s
 
 from __future__ import annotations
 
+import math
+
 import numpy as np
 
 # ---------------------------------------------------------------------------
@@ -104,16 +106,64 @@ def draw_text_boxed(canvas: np.ndarray, text: str, x0: int, y0: int, color, scal
     th = 7 * scale
     x0 = int(max(0, min(w - tw - 4, x0)))
     y0 = int(max(0, min(h - th - 4, y0)))
-    canvas[y0 : y0 + th + 4, x0 : x0 + tw + 4, :3] = np.array(bg, dtype=np.float32)
+    canvas[y0 : y0 + th + 4, x0 : x0 + tw + 4, :3] = np.array(bg[:3], dtype=np.float32)
     draw_text(canvas, text, x0 + 2, y0 + 2, color, scale)
+
+
+def _clip_segment_to_rect(
+    x0: float,
+    y0: float,
+    x1: float,
+    y1: float,
+    xmin: float,
+    ymin: float,
+    xmax: float,
+    ymax: float,
+) -> tuple[float, float, float, float] | None:
+    """Liang-Barsky segment clipping against axis-aligned bounds."""
+    dx = x1 - x0
+    dy = y1 - y0
+    t0, t1 = 0.0, 1.0
+    for p, q in (
+        (-dx, x0 - xmin),
+        (dx, xmax - x0),
+        (-dy, y0 - ymin),
+        (dy, ymax - y0),
+    ):
+        if p == 0.0:
+            if q < 0.0:
+                return None
+        else:
+            r = q / p
+            if p < 0.0:
+                if r > t1:
+                    return None
+                if r > t0:
+                    t0 = r
+            else:
+                if r < t0:
+                    return None
+                if r < t1:
+                    t1 = r
+    return (x0 + t0 * dx, y0 + t0 * dy, x0 + t1 * dx, y0 + t1 * dy)
 
 
 def draw_line(canvas: np.ndarray, p0, p1, color, thickness: int = 1) -> None:
     """Anti-gap line rasterizer (dense sampling + square brush)."""
     h, w = canvas.shape[:2]
+    if h <= 0 or w <= 0:
+        return
     x0, y0 = float(p0[0]), float(p0[1])
     x1, y1 = float(p1[0]), float(p1[1])
-    n = int(max(abs(x1 - x0), abs(y1 - y0)) * 2.0) + 2
+    if not (math.isfinite(x0) and math.isfinite(y0) and math.isfinite(x1) and math.isfinite(y1)):
+        return
+    margin = float(max(1, thickness))
+    clipped = _clip_segment_to_rect(x0, y0, x1, y1, -margin, -margin, (w - 1) + margin, (h - 1) + margin)
+    if clipped is None:
+        return
+    x0, y0, x1, y1 = clipped
+    max_n = max(w, h) * 4
+    n = min(max_n, int(max(abs(x1 - x0), abs(y1 - y0)) * 2.0) + 2)
     xs = np.linspace(x0, x1, n)
     ys = np.linspace(y0, y1, n)
     col = np.array(color[:3], dtype=np.float32)
@@ -133,19 +183,63 @@ def draw_segments(canvas: np.ndarray, seg_px: np.ndarray, seg_colors: np.ndarray
     if len(seg_px) == 0:
         return
     h, w = canvas.shape[:2]
+    if h <= 0 or w <= 0:
+        return
+    seg_px = np.asarray(seg_px, dtype=np.float64)
+    seg_colors = np.asarray(seg_colors, dtype=np.float32)[:, :3]
+    finite = np.all(np.isfinite(seg_px), axis=(1, 2))
+    if not np.any(finite):
+        return
+    seg_px = seg_px[finite]
+    seg_colors = seg_colors[finite]
+
+    margin = float(max(1, thickness))
+    in_bounds = (
+        (np.maximum(seg_px[:, 0, 0], seg_px[:, 1, 0]) >= -margin)
+        & (np.minimum(seg_px[:, 0, 0], seg_px[:, 1, 0]) <= (w - 1) + margin)
+        & (np.maximum(seg_px[:, 0, 1], seg_px[:, 1, 1]) >= -margin)
+        & (np.minimum(seg_px[:, 0, 1], seg_px[:, 1, 1]) <= (h - 1) + margin)
+    )
+    if not np.any(in_bounds):
+        return
+    seg_px = seg_px[in_bounds]
+    seg_colors = seg_colors[in_bounds]
+
     lens = np.max(np.abs(seg_px[:, 1, :] - seg_px[:, 0, :]), axis=1)
-    n_samp = int(np.clip(np.max(lens) * 2.0 + 2, 2, 4096))
-    t = np.linspace(0.0, 1.0, n_samp)[None, :, None]
-    pts = seg_px[:, 0:1, :] * (1.0 - t) + seg_px[:, 1:2, :] * t  # (S, n, 2)
-    cols = np.repeat(seg_colors[:, None, :], n_samp, axis=1).reshape(-1, 3)
-    pts = pts.reshape(-1, 2)
     r = max(0, thickness // 2)
-    for dy in range(-r, thickness - r):
-        for dx in range(-r, thickness - r):
-            xi = np.round(pts[:, 0]).astype(np.int64) + dx
-            yi = np.round(pts[:, 1]).astype(np.int64) + dy
-            ok = (xi >= 0) & (xi < w) & (yi >= 0) & (yi < h)
-            canvas[yi[ok], xi[ok], :3] = cols[ok]
+    max_points_per_batch = 2_000_000
+
+    # Bucket by segment length so a few long segments never trigger O(S * max_len) allocations
+    buckets = ((0.0, 8.0), (8.0, 64.0), (64.0, 512.0))
+    for lo_len, hi_len in buckets:
+        if lo_len == 0.0:
+            mask = lens <= hi_len
+        else:
+            mask = (lens > lo_len) & (lens <= hi_len)
+        if not np.any(mask):
+            continue
+        sub_px = seg_px[mask]
+        sub_col = seg_colors[mask]
+        sub_max = float(np.max(lens[mask]))
+        n_samp = int(np.clip(sub_max * 2.0 + 2, 2, 1026))
+        t = np.linspace(0.0, 1.0, n_samp)[None, :, None]
+        chunk_sz = max(1, max_points_per_batch // n_samp)
+        for start in range(0, len(sub_px), chunk_sz):
+            c_px = sub_px[start : start + chunk_sz]
+            c_col = sub_col[start : start + chunk_sz]
+            pts = (c_px[:, 0:1, :] * (1.0 - t) + c_px[:, 1:2, :] * t).reshape(-1, 2)
+            cols = np.repeat(c_col[:, None, :], n_samp, axis=1).reshape(-1, 3)
+            for dy in range(-r, thickness - r):
+                for dx in range(-r, thickness - r):
+                    xi = np.round(pts[:, 0]).astype(np.int64) + dx
+                    yi = np.round(pts[:, 1]).astype(np.int64) + dy
+                    ok = (xi >= 0) & (xi < w) & (yi >= 0) & (yi < h)
+                    canvas[yi[ok], xi[ok], :3] = cols[ok]
+
+    # Very long segments clip cleanly via draw_line (prevents huge off-canvas sampling)
+    long_idx = np.flatnonzero(lens > 512.0)
+    for idx in long_idx:
+        draw_line(canvas, seg_px[idx, 0], seg_px[idx, 1], seg_colors[idx], thickness=thickness)
 
 
 def fill_even_odd(canvas: np.ndarray, seg_px: np.ndarray, color, alpha: float = 1.0) -> None:

@@ -38,17 +38,17 @@ Gives AI agents deterministic numerical "magnifying lenses" over cooked **Materi
 `MaterialCraft`'s `session_inspect` only reports per-node `mean` values (`"mean": [0.5, 0.5, 0.5, 1.0]`). A completely flat `Uniform color` node (`std_dev = 0.0`) and a richly detailed weathered limestone graph report the exact same `0.50` mean, and single-tile 2D previews hide 1-pixel wrap boundary discontinuities.
 
 ### MCP Export + Data Optics Workflow
-1. Call `agent_folders` to confirm MaterialCraft's `write_folder` (typically `C:\Users\Brian\Projects`).
+1. Call `agent_folders` to confirm MaterialCraft's `write_folder` (e.g., `<your_write_folder>`).
 2. Call `outputs_export` with **`pattern: "$(graph)_$(usage)"`** (`dir` is relative to `write_folder` and auto-creates missing folders). Using `$(usage)` guarantees deterministic `_baseColor`, `_normal`, `_roughness`, `_metallic`, `_height`, and `_ambientOcclusion` filenames regardless of node labels.
 3. Run the MaterialCraft optics lens:
    ```powershell
    python scripts\artcraft_qa_inspect.py --mode material --dir "<exported_maps_dir>" --out-dir "output\optics_mat_<slug>" --strict
    ```
 4. **Metrics Verified (`artcraft_optics_report.json`):**
-   - **Periodic Tile-Wrap Seam Ratio (`tile_wrap_seam_ratio`):** Compares `|col[0] - col[W-1]|` + `|row[0] - row[H-1]|` against adjacent interior pixel gradients (`<= 1.65` clean, `> 2.35` `FAIL: BROKEN_SEAMLESS_TILE_WRAP_*`). *(Authoring Gotcha: whenever feeding custom seed bitmaps into `directional_warp` / procedural nodes, enforce strictly integer spatial-frequency harmonics `(k_x * u + k_y * v)` across `[0, 1)` — fractional harmonics like `2.25` look fine in `session_inspect` means but produce `> 4x` wrap cliffs caught here.)*
-   - **PBR Albedo & Metal Energy Bounds (Linear):** Dielectrics (`metallic < 0.2`) checked against `[0.02, 0.85]` linear luminance so Lumen GI never blows out or crushes shadows; raw metals (`metallic > 0.7`) checked for `baseColor >= 0.40` linear so metals don't render like black charcoal in UE 5.9.
-   - **Dead / Clipped Channels & Macro Blotching:** Flags `std_dev < 0.015` flat roughness, crushed/pegged height maps, blank flat normal maps, and high $4 \times 4$ low-pass macro variance (`MACRO_TILING_BLOTCH_BASECOLOR`).
-5. **Visual Exit Check:** Open `qa_material_optics_strip.png` (Panel 1 renders a **$3 \times 3$ seamless wrap grid** alongside Roughness and Normal/Height) and run Two-Pass visual validation.
+   - **Periodic Tile-Wrap Seam Ratio (`tile_wrap_seam_ratio`):** Compares `|col[0] - col[W-1]|` + `|row[0] - row[H-1]|` against adjacent interior pixel gradients (`<= 2.0` clean, `> 2.0` `WARN: VISIBLE_TILE_SEAM_RISK_*`, `> 2.8` `FAIL: BROKEN_SEAMLESS_TILE_WRAP_*`). *(Authoring Gotcha: whenever feeding custom seed bitmaps into `directional_warp` / procedural nodes, enforce strictly integer spatial-frequency harmonics `(k_x * u + k_y * v)` across `[0, 1)` — fractional harmonics like `2.25` look fine in `session_inspect` means but produce `> 4x` wrap cliffs caught here.)*
+   - **PBR Albedo & Metal Energy Bounds (Linear):** Dielectrics (`metallic < 0.15`) checked against `[0.018, 0.82]` linear luminance (`> 30% < 0.018` warns `COAL_BLACK_DIELECTRIC_BASECOLOR`; `> 20% > 0.82` warns `SNOW_WHITE_LUMEN_BLOWOUT_BASECOLOR`) so Lumen GI never blows out or crushes shadows; raw metals (`metallic > 0.85`) checked for mean linear `baseColor >= 0.40` (`DARK_RAW_METAL_BASECOLOR`) so metals don't render like black charcoal in UE 5.9; `> 20%` texels in `0.15..0.85` warn `SEMIMETAL_GREY_ZONE`.
+   - **Dead / Clipped Channels & Macro Blotching:** Flags `std_dev < 0.020` flat roughness (`FLAT_UNIFORM_ROUGHNESS`), crushed/pegged height maps (`std_dev < 0.012` / `> 28%` clipped), blank flat normal maps, and high `8 × 8` macro-block variance ratio `> 0.58` (`MACRO_TILING_BLOTCH_*`).
+5. **Visual Exit Check:** Open `qa_material_optics_strip.png` (**Panel 1 = Half-Tile Offset Seam Crosshair**, **Panel 2 = `3 × 3` Floor Repeat**, **Panel 3 = Roughness**, **Panel 4 = Normal/Height**) and run Two-Pass visual validation.
 
 ### Comfy Tatami → Data Optics → `MaterialCraft` `bitmap_import` Pipeline (`scripts/run_tatami_pbr.py`)
 For rich organic surfaces (woven wool, brocade, leather, weathered ashlar stone, mossy bark), generate a seamless 1K/2K base material set locally on RTX 4090 via **Comfy Tatami** (5-LoRA 1-step `qwen_image_edit_2509_int8_convrot` + Marigold V2 VAEs + native `SeamlessTiling`/`SeamlessTilingVAE`) and feed it into MaterialCraft for parametric weathering, colorways, roughness tuning, and metallic masks:
@@ -102,9 +102,9 @@ Before or alongside `textures_export`, query TextureCraft's built-in engine diag
 python scripts\artcraft_qa_inspect.py --mode vector --input "<exported_icon.png>" --out-dir "output\optics_vec_<slug>" --strict
 ```
 - **Metrics Verified (`artcraft_optics_report.json`):**
-  - **Artboard Clipping & Visual Center of Mass:** Flags strokes touching `<= 1 px` of any artboard border (`CLIPPED_AT_ARTBOARD_EDGE`) and alpha-weighted centroid drift `> 12%` (`OFF_CENTER_VISUAL_WEIGHT`, e.g. asymmetric badge geometry needing optical centering).
-  - **Dual-Backdrop WCAG Contrast:** Tests composite luminance contrast against both dark HUD chrome (`#16181d`) and bright parchment / Horizon map paper (`#d6ccb8`) (`< 2.2:1` `FAIL`, `< 3.0:1` `WARN` — add a contrasting outer stroke/halo so map pins read on every terrain).
-  - **Box-Filtered `64px / 32px / 24px` HUD Downsample & Counter-Hole Survival:** Measures crisp core pixels (`alpha >= 0.65`) vs. mushy semi-transparent fuzz (`0.15 < alpha < 0.65`) and tracks enclosed transparent holes (`HOLES: N -> M@24PX`) so hairline vector details that turn to grey mush or close up at `24 px` minimap scale are caught immediately.
+  - **Artboard Clipping & Visual Center of Mass:** Flags strokes touching `<= 1 px` of any artboard border (`CLIPPED_AT_ARTBOARD_EDGE`) and alpha-weighted centroid drift `> 11.0%` (`OFF_CENTER_VISUAL_WEIGHT`, e.g. asymmetric badge geometry needing optical centering).
+  - **Dual-Backdrop WCAG Contrast:** Tests composite luminance contrast against both dark HUD chrome (`L = 0.018`) and bright parchment / Horizon map paper (`L = 0.78`) (`< 2.6:1` on **both** backdrops `FAIL: LOW_WCAG_CONTRAST_BOTH_BACKDROPS`, `< 2.8:1` on either backdrop `WARN` — add a contrasting outer stroke/halo so map pins read on every terrain).
+  - **Box-Filtered `64px / 32px / 24px` HUD Downsample & Counter-Hole Survival:** Measures crisp core pixels (`alpha >= 0.62`) vs. mushy semi-transparent fuzz (`0.10 < alpha < 0.50`) and tracks enclosed transparent holes (`HOLES: N -> M@24PX`) so hairline vector details that turn to grey mush or close up at `24 px` minimap scale are caught immediately.
 - **Visual Exit Check:** Open `qa_vector_optics_strip.png` (`1:1` + zoomed pixel-grid previews at `64/32/24 px` on both Dark HUD and Light Parchment) and run Two-Pass visual validation (`rules/visual-sanity-validation.md`).
 
 ---
