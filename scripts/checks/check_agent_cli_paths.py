@@ -250,16 +250,26 @@ def _span_tokens(rest: str) -> str:
     return " ".join(tokens)
 
 
+def _parenthetical_flags(text: str) -> str:
+    after = text.lstrip()
+    if not after.startswith("("):
+        return ""
+    close = after.find(")")
+    inner = after[1:close] if close >= 0 else after[1:]
+    return " ".join(FLAG_RE.findall(inner))
+
+
 def command_span(rest: str) -> str:
     lead = rest.lstrip()
     if lead.startswith("`"):
-        after = lead[1:].lstrip()
-        if after.startswith("("):
-            close = after.find(")")
-            inner = after[1:close] if close >= 0 else after[1:]
-            return _span_tokens(inner)
-        return ""
-    return _span_tokens(rest)
+        return _parenthetical_flags(lead[1:])
+    spanned = _span_tokens(rest)
+    close = rest.find("`")
+    if close >= 0:
+        extra = _parenthetical_flags(rest[close + 1 :])
+        if extra:
+            spanned = f"{spanned} {extra}".strip()
+    return spanned
 
 
 def command_from_rest(rest: str, commands: dict[str | None, set[str]]) -> str | None:
