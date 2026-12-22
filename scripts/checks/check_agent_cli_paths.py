@@ -97,7 +97,12 @@ def unfold_continuations(text: str) -> str:
     joined: list[str] = []
     for line in out:
         stripped = line.lstrip()
-        if joined and (stripped.startswith("[--") or stripped.startswith("--")) and ".py" in joined[-1]:
+        if (
+            joined
+            and line != stripped
+            and (stripped.startswith("[--") or bool(re.match(r"--[A-Za-z0-9]", stripped)))
+            and ".py" in joined[-1]
+        ):
             joined[-1] = joined[-1].rstrip() + " " + stripped
             continue
         joined.append(line)
@@ -265,7 +270,8 @@ def _span_tokens(rest: str) -> str:
             extra = _parenthetical_span(group)
             if extra:
                 tokens.extend(extra.split())
-            continue
+                continue
+            break
         if not tokens:
             if re.fullmatch(r"[A-Za-z0-9_.<>=/-]+", tok):
                 tokens.append(tok)
