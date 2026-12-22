@@ -26,6 +26,8 @@ from typing import Any
 
 import httpx
 
+from comfy_url import normalize_comfy_url
+
 COMFY_URL_DEFAULT = "http://127.0.0.1:8188"
 COMFY_ROOT = Path(os.environ.get("COMFYUI_ROOT", r"C:\ComfyUI\ComfyUI"))
 
@@ -408,7 +410,7 @@ def main() -> None:
         print(f"ERROR: --alpha must be finite and > 1.0, got {args.alpha}", file=sys.stderr)
         sys.exit(2)
 
-    base_url = args.url.rstrip("/")
+    base_url = normalize_comfy_url(args.url)
     comfy_root = Path(args.comfy_root)
 
     with httpx.Client() as client:
