@@ -54,6 +54,7 @@ def main() -> int:
     run([sys.executable, str(REPO / "scripts" / "blind_critic.py"), "--selftest"])
     run([sys.executable, str(REPO / "scripts" / "checks" / "check_agent_cli_paths.py")])
     run([sys.executable, str(REPO / "scripts" / "checks" / "check_agent_thresholds.py")])
+    run([sys.executable, str(REPO / "scripts" / "checks" / "check_living_specs.py")])
     print("REPO CHECKS PASSED")
     return 0
 

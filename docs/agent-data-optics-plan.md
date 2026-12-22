@@ -349,7 +349,7 @@ Execute in this dependency order on any UE 5.9 + Blender development environment
 - [x] **Verify:** 34/34 automated accuracy across the calibration corpus (11/11 garments, 17/17 realistic characters, 6/6 stylized characters with single-family stylized misses routed to `WARN` -> Tier-3 Blind Critic).
 
 ### Milestone 4 — Tier-3 Blind Critic & Escalation Rules
-- [x] Implemented `scripts/blind_critic.py` (sanitized neutral packet builder with metadata stripping, burned-in status header cropping, learned-strip verdict badge masking, leak scanner, strict JSON verdict schema `ingest`, optional `--backend fal`, and Upstream-vs-Downstream `route` gate + 44-check `--selftest`).
+- [x] Implemented `scripts/blind_critic.py` (sanitized neutral packet builder with metadata stripping, burned-in status header cropping, learned-strip verdict badge masking, leak scanner, strict JSON verdict schema `ingest`, optional `--backend fal`, and Upstream-vs-Downstream `route` gate + 72-check `--selftest`).
 - [x] Updated `rules/visual-sanity-validation.md`, `rules/data-optics-planning.md`, `skills/ue-3d-asset-pipeline/SKILL.md`, `README.md`, and `PhysicsDirector/.agents/rules/visual-sanity-validation.md` with the blind-critic requirement and "Stop Polishing Garbage" escalation gate.
 - [x] **Verify:** Zero-history blind critic subagents on 5 opaque neutral packets (`case_01`–`case_05`) rejected floating dress (`FIX_DOWNSTREAM`), independently caught underbust bra-cup form-fit on v3 (`FIX_DOWNSTREAM`), rejected deformed monster face (`REJECT_UPSTREAM_REROLL`, `conf 0.96`) and flat-mask PBR camouflage face (`REJECT_UPSTREAM_REROLL`, `conf 0.98`), and cleared clean facial anatomy on bald Lyra while flagging missing modular hair/lashes (`FIX_DOWNSTREAM`).
 

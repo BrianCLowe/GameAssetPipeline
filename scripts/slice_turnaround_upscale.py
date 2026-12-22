@@ -2,7 +2,7 @@
 GameAssetPipeline — Stage 3 Turnaround Slicer & GPU Upscaler (4x-UltraSharp via ComfyUI)
 
 3-Stage Character Multiview Workflow:
-  Stage 1: High-res single Front concept (`1024x1536`) — lock face, eyes, attire first.
+  Stage 1: High-res single Front concept (`1440x2160` native 2K, or `1024x1536`) — lock face, eyes, attire first.
   Stage 2: Edit Stage 1 into a 1-page multi-view turnaround sheet (`1920x1024` 3-view or `2048x1024` 4-view)
            so all angles share one self-attention pass for rock-solid geometric & anatomical consistency.
   Stage 3 (this script):
@@ -11,8 +11,8 @@ GameAssetPipeline — Stage 3 Turnaround Slicer & GPU Upscaler (4x-UltraSharp vi
            2. Cleanly detects and slices each figure column with zero neighbor-limb bleed.
            3. Upscales each derived angle via ComfyUI `UpscaleModelLoader` + `ImageUpscaleWithModel`
               (default `4x-UltraSharp.pth`, ~3-4s/angle on RTX 4090, zero hallucination).
-           4. Re-frames every upscaled angle onto a seamless `1024x1536` cyclorama backdrop whose
-              head-top and boot-sole match the Stage 1 Front master to the pixel.
+           4. Re-frames every upscaled angle onto a seamless cyclorama backdrop matching the
+              Stage 1 Front dimensions, whose head-top and boot-sole match that master to the pixel.
            5. Outputs `01_front.png`, `02_left.png`, `03_back.png` (+ optional `04_right.png`) and
               an alignment QA strip (`qa_3stage_strip.png`) with horizontal guide lines.
 """
@@ -556,7 +556,7 @@ def build_qa_strip(
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="Stage 3: Slice turnaround angles and upscale via ComfyUI 4x-UltraSharp")
-    ap.add_argument("--front", required=True, help="Stage 1 master Front concept PNG (e.g. 1024x1536)")
+    ap.add_argument("--front", required=True, help="Stage 1 master Front concept PNG (e.g. 1440x2160 or 1024x1536)")
     ap.add_argument("--sheet", required=True, help="Stage 2 single-page turnaround sheet PNG")
     ap.add_argument("--out-dir", required=True, help="Output directory for sliced & upscaled views")
     ap.add_argument(
