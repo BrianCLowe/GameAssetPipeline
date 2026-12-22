@@ -250,23 +250,45 @@ def _span_tokens(rest: str) -> str:
     return " ".join(tokens)
 
 
-def _parenthetical_flags(text: str) -> str:
+PAREN_SCRIPT_RE = re.compile(
+    r"(?:^|[\s,;])(?:python(?:3)?(?:\.exe)?\s+)?"
+    r"(?:[A-Za-z0-9_.-]+[/\\])*[A-Za-z0-9_.-]+\.py\b"
+)
+
+
+def _parenthetical_span(text: str) -> str:
     after = text.lstrip()
     if not after.startswith("("):
         return ""
     close = after.find(")")
     inner = after[1:close] if close >= 0 else after[1:]
-    return " ".join(FLAG_RE.findall(inner))
+    other = PAREN_SCRIPT_RE.search(inner)
+    if other:
+        inner = inner[: other.start()]
+    parts: list[str] = []
+    for raw in re.split(r"[\s,]+", inner.strip()):
+        tok = raw.strip("`'\"().")
+        if not tok:
+            continue
+        if tok.endswith(".py") or tok.lower() in {"and", "or", "then"}:
+            break
+        flags = FLAG_RE.findall(tok)
+        if flags:
+            parts.extend(flags)
+            continue
+        if not parts and re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]*", tok):
+            parts.append(tok)
+    return " ".join(parts)
 
 
 def command_span(rest: str) -> str:
     lead = rest.lstrip()
     if lead.startswith("`"):
-        return _parenthetical_flags(lead[1:])
+        return _parenthetical_span(lead[1:])
     spanned = _span_tokens(rest)
     close = rest.find("`")
     if close >= 0:
-        extra = _parenthetical_flags(rest[close + 1 :])
+        extra = _parenthetical_span(rest[close + 1 :])
         if extra:
             spanned = f"{spanned} {extra}".strip()
     return spanned
