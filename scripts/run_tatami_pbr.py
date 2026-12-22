@@ -19,7 +19,7 @@ Automatically:
   3. Runs `scripts/artcraft_qa_inspect.py --mode material` (3x3 tile-wrap seam ratio, PBR energy bounds,
      dead-channel & macro-blotch check + `qa_material_optics_strip.png`).
   4. Writes `materialcraft_handoff.json` with ready-to-run MaterialCraft MCP `bitmap_import` + `pbr`
-     graph paths (relative to `C:/Users/Brian/Projects`) and optional UE5 ORM packing (`ue5_orm/`).
+     graph paths (relative to `MATERIALCRAFT_ROOT` when that env var is set) and optional UE5 ORM packing (`ue5_orm/`).
 
 Examples:
   # Text -> Seamless 1024px/2048px tile (FLUX.3 Klein) -> 5 Tatami PBR maps -> Data Optics:
@@ -59,7 +59,8 @@ PIPELINE_ROOT = Path(__file__).resolve().parents[1]
 COMFY_ROOT = Path(os.environ.get("COMFYUI_ROOT", r"C:\ComfyUI\ComfyUI"))
 COMFY_PYTHON = Path(os.environ.get("COMFYUI_PYTHON", r"C:\ComfyUI\python_embeded\python.exe"))
 COMFY_URL_DEFAULT = "http://127.0.0.1:8188"
-MATERIALCRAFT_ROOT = Path(os.environ.get("MATERIALCRAFT_ROOT", r"C:\Users\Brian\Projects"))
+_MATERIALCRAFT_ROOT_ENV = os.environ.get("MATERIALCRAFT_ROOT", "").strip()
+MATERIALCRAFT_ROOT = Path(_MATERIALCRAFT_ROOT_ENV) if _MATERIALCRAFT_ROOT_ENV else None
 _SAFE_SLUG_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 _MODEL_OBJECT_INFO_MAP: dict[str, tuple[str, str]] = {
@@ -823,17 +824,20 @@ def pack_ue5_orm(ao_path: Path, rough_path: Path, out_path: Path, metallic_scala
 
 def build_materialcraft_handoff(slug: str, pbr_dir: Path, size: int) -> dict[str, Any]:
     """Generate ready-to-use MaterialCraft MCP `bitmap_import` + `pbr` graph handoff spec."""
-    root = MATERIALCRAFT_ROOT.resolve()
+    root = MATERIALCRAFT_ROOT.resolve() if MATERIALCRAFT_ROOT is not None else None
     rel_paths: dict[str, str] = {}
     for ch in ("baseColor", "normal", "roughness", "height", "ambientOcclusion"):
         fp = (pbr_dir / f"{slug}_{ch}.png").resolve()
-        try:
-            rel_paths[ch] = fp.relative_to(root).as_posix()
-        except ValueError:
-            rel_paths[ch] = fp.as_posix()
+        if root is not None:
+            try:
+                rel_paths[ch] = fp.relative_to(root).as_posix()
+                continue
+            except ValueError:
+                pass
+        rel_paths[ch] = fp.as_posix()
 
     return {
-        "materialcraft_read_root": str(root),
+        "materialcraft_read_root": str(root) if root is not None else "",
         "graph_name": f"M_{slug}",
         "graph_size": size,
         "bitmap_import_calls": [
