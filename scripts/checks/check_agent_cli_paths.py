@@ -37,7 +37,6 @@ STALE_PATH_RE = re.compile(r"ArtSource[/\\]Scripts[/\\][A-Za-z0-9_.-]+")
 INVOCATION_RE = re.compile(
     r"(?<![A-Za-z0-9_./\\-])(?:python(?:3)?(?:\.exe)?\s+)?"
     r"((?:scripts[/\\])?(?:[A-Za-z0-9_.-]+[/\\])*[A-Za-z0-9_.-]+\.py)"
-    r"([^\n]*)"
 )
 FLAG_RE = re.compile(r"(--[A-Za-z0-9][A-Za-z0-9_-]*)")
 TOKEN_RE = re.compile(r"`+|\"[^\"]*\"|'[^']*'|\S+")
@@ -95,7 +94,14 @@ def unfold_continuations(text: str) -> str:
         buf = ""
     if buf:
         out.append(buf)
-    return "\n".join(out)
+    joined: list[str] = []
+    for line in out:
+        stripped = line.lstrip()
+        if joined and (stripped.startswith("[--") or stripped.startswith("--")) and ".py" in joined[-1]:
+            joined[-1] = joined[-1].rstrip() + " " + stripped
+            continue
+        joined.append(line)
+    return "\n".join(joined)
 
 
 def _const_str(node: ast.AST) -> str | None:
@@ -231,8 +237,11 @@ def lens_from_rest(rest: str) -> str | None:
 
 def _span_tokens(rest: str) -> str:
     tokens: list[str] = []
-    for match in TOKEN_RE.finditer(rest):
-        raw = match.group(0)
+    raw_tokens = [match.group(0) for match in TOKEN_RE.finditer(rest)]
+    idx = 0
+    while idx < len(raw_tokens):
+        raw = raw_tokens[idx]
+        idx += 1
         if raw.startswith("`") and set(raw) <= {"`"}:
             continue
         if "`" in raw:
@@ -249,13 +258,14 @@ def _span_tokens(rest: str) -> str:
         if tok.endswith(".py") or tok.lower() in {"and", "or", "then"}:
             break
         if tok.startswith("("):
-            inner = tok[1:]
-            if inner.startswith("-") or inner.startswith("`--") or "--" in inner:
-                tokens.append(inner.strip("`'\").,;:"))
-                if ")" in tok:
-                    break
-                continue
-            break
+            group = tok
+            while ")" not in group and idx < len(raw_tokens):
+                group += " " + raw_tokens[idx]
+                idx += 1
+            extra = _parenthetical_span(group)
+            if extra:
+                tokens.extend(extra.split())
+            continue
         if not tokens:
             if re.fullmatch(r"[A-Za-z0-9_.<>=/-]+", tok):
                 tokens.append(tok)
@@ -367,9 +377,16 @@ def check_flags(docs: list[Path], by_rel: dict[str, Path], by_name: dict[str, li
     for doc in docs:
         text = unfold_continuations(doc.read_text(encoding="utf-8"))
         rel = doc.relative_to(REPO).as_posix()
-        for match in INVOCATION_RE.finditer(text):
+        matches = list(INVOCATION_RE.finditer(text))
+        for index, match in enumerate(matches):
             cited = match.group(1)
-            rest = command_span(match.group(2))
+            line_end = text.find("\n", match.end())
+            if line_end < 0:
+                line_end = len(text)
+            rest_end = line_end
+            if index + 1 < len(matches) and matches[index + 1].start() < line_end:
+                rest_end = matches[index + 1].start()
+            rest = command_span(text[match.end() : rest_end])
             script_path = resolve_script(cited, by_rel, by_name)
             if script_path is None:
                 continue
