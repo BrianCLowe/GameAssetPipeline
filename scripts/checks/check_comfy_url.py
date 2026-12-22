@@ -61,6 +61,12 @@ def main() -> int:
             f"scripts/comfy_url.py: normalize_comfy_url('http://127.0.0.1') returned {got_http!r}. "
             "Fix: default omitted HTTP ports to :8188."
         )
+    got_auth = normalize_comfy_url("http://user:secret@127.0.0.1")
+    if got_auth != "http://user:secret@127.0.0.1:8188":
+        errors.append(
+            f"scripts/comfy_url.py: normalize_comfy_url dropped URL credentials and returned {got_auth!r}. "
+            "Fix: keep the username and password from the original ComfyUI URL."
+        )
 
     scripts = comfy_cli_scripts()
     if not scripts:

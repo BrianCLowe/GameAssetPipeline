@@ -23,11 +23,14 @@ def normalize_comfy_url(base_url: str, default_port: int = 8188) -> str:
     host = parsed.hostname or "127.0.0.1"
     host_fmt = f"[{host}]" if ":" in host and not host.startswith("[") else host
     path = parsed.path.rstrip("/")
+    userinfo = ""
+    if parsed.netloc and "@" in parsed.netloc:
+        userinfo = parsed.netloc.rsplit("@", 1)[0] + "@"
     if parsed.port is not None:
-        return f"{scheme}://{host_fmt}:{parsed.port}{path}"
+        return f"{scheme}://{userinfo}{host_fmt}:{parsed.port}{path}"
     if scheme == "https":
-        return f"{scheme}://{host_fmt}{path}"
-    return f"{scheme}://{host_fmt}:{default_port}{path}"
+        return f"{scheme}://{userinfo}{host_fmt}{path}"
+    return f"{scheme}://{userinfo}{host_fmt}:{default_port}{path}"
 
 
 def is_local_comfy_url(base_url: str) -> bool:
