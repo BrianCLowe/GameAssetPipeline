@@ -15,7 +15,12 @@ REPO = Path(__file__).resolve().parents[2]
 
 
 def compile_scripts() -> None:
-    scripts = sorted((REPO / "scripts").rglob("*.py"))
+    skip_dirs = {"Output", "__pycache__"}
+    scripts = sorted(
+        p
+        for p in (REPO / "scripts").rglob("*.py")
+        if not any(part in skip_dirs or part.startswith(".") for part in p.relative_to(REPO).parts)
+    )
     if not scripts:
         raise SystemExit("ERROR: no Python scripts found under scripts/. Restore the pipeline scripts.")
     failed = 0
