@@ -83,6 +83,7 @@ def tatami_can_open_credentialed_url() -> str | None:
         )
     finally:
         httpd.shutdown()
+        httpd.server_close()
     return None
 
 
@@ -94,7 +95,13 @@ def uses_normalizer(path: Path) -> bool:
         if isinstance(node, ast.ImportFrom) and node.module == "comfy_url":
             if any(alias.name == "normalize_comfy_url" for alias in node.names):
                 imported = True
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "normalize_comfy_url":
+        elif isinstance(node, ast.Import) and any(alias.name == "comfy_url" for alias in node.names):
+            imported = True
+        is_norm_call = isinstance(node, ast.Call) and (
+            (isinstance(node.func, ast.Name) and node.func.id == "normalize_comfy_url")
+            or (isinstance(node.func, ast.Attribute) and node.func.attr == "normalize_comfy_url")
+        )
+        if is_norm_call:
             if node.args and isinstance(node.args[0], ast.Attribute):
                 attr = node.args[0]
                 if isinstance(attr.value, ast.Name) and attr.value.id == "args" and attr.attr == "url":
