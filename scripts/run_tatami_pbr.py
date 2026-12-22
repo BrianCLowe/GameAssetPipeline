@@ -48,7 +48,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlencode, urlparse
 
-from comfy_url import is_local_comfy_url, normalize_comfy_url
+from comfy_url import is_local_comfy_url, normalize_comfy_url, urllib_comfy_request
 import urllib.error
 import urllib.request
 
@@ -102,7 +102,8 @@ def _atomic_write_bytes(dest: Path, data: bytes) -> None:
 
 
 def _http_get_bytes(url: str, timeout: float = 30.0) -> tuple[int, bytes]:
-    req = urllib.request.Request(url, method="GET")
+    url, headers = urllib_comfy_request(url)
+    req = urllib.request.Request(url, headers=headers, method="GET")
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return resp.status, resp.read()
 
@@ -113,8 +114,10 @@ def _http_get_json(url: str, timeout: float = 15.0) -> tuple[int, Any]:
 
 
 def _http_post_json(url: str, payload: dict[str, Any], timeout: float = 30.0) -> tuple[int, bytes]:
+    url, headers = urllib_comfy_request(url)
     raw = json.dumps(payload).encode("utf-8")
-    req = urllib.request.Request(url, data=raw, headers={"Content-Type": "application/json"}, method="POST")
+    headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=raw, headers=headers, method="POST")
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return resp.status, resp.read()
@@ -146,11 +149,11 @@ def upload_image_to_comfy(base_url: str, src_path: Path, upload_name: str, timeo
     parts.append(f"--{boundary}--\r\n".encode("utf-8"))
     body = b"".join(parts)
 
-    url = f"{base_url}/upload/image"
-    headers = {
+    url, headers = urllib_comfy_request(f"{base_url}/upload/image")
+    headers.update({
         "Content-Type": f"multipart/form-data; boundary={boundary}",
         "Content-Length": str(len(body)),
-    }
+    })
     last_exc: Exception | None = None
     for attempt in range(3):
         try:
