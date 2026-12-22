@@ -48,7 +48,7 @@ assets and diffusion I2I / turnaround edits (without forking upstream `storytold
      - Enforces centered `16:9` safe-zone on `21:9` / `32:9` (`7680x2160`) ultrawide HUDs & screen-edge margins.
      - Stress-tests translucent RGBA menus/tooltips over *Dark Dungeon*, *Bright Snow/Sky*, and *Noisy Foliage*
        world plates using local `9x9` glyph-to-surround WCAG contrast (accounting for outlines, drop shadows & scrims).
-     - Audits `--nine-slice L,T,R,B` stretch bands for ornamental taffy-smearing (+ renders a `2.6x` UMG stretch preview).
+     - Audits `--nine-slice L,T,R,B` stretch bands for ornamental taffy-smearing (+ renders a `2.5x` UMG stretch preview).
      - Audits `--hover <hover.png>` button focus `CIE L*a*b*` visibility and pixel-level label jitter on hover.
      - Extracts `1:1` native-resolution text/widget detail crops so VLM downscaling never blurs `12-14pt` UI text.
      - Outputs `qa_ui_optics_strip.png`.
