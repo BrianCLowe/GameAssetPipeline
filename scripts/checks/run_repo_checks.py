@@ -52,6 +52,7 @@ def main() -> int:
     compile_scripts()
     run([sys.executable, str(REPO / "scripts" / "data_optics.py"), "--help"])
     run([sys.executable, str(REPO / "scripts" / "blind_critic.py"), "--selftest"])
+    run([sys.executable, str(REPO / "scripts" / "checks" / "check_agent_cli_paths.py")])
     print("REPO CHECKS PASSED")
     return 0
 

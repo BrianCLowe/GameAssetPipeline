@@ -13,10 +13,10 @@ Verified endpoints (schemas read from https://fal.ai/models/<endpoint>/llms.txt)
 
 Usage:
   # Dry run (zero cost, validates inputs + shows estimated cost):
-  python ArtSource/Scripts/run_fal_3d.py --image ArtSource/References/GildedSet/ref_knight_gilded.jpg --slug gilded_knight --models tripo,hunyuan,rodin,meshy --dry-run
+  python scripts/run_fal_3d.py --image refs/hero_front.jpg --slug hero_prop --models tripo,hunyuan,rodin,meshy --dry-run
 
   # Live comparison run (requires credits on fal.ai account):
-  python ArtSource/Scripts/run_fal_3d.py --image ArtSource/References/GildedSet/ref_knight_gilded.jpg --slug gilded_knight --models tripo,hunyuan,rodin,meshy
+  python scripts/run_fal_3d.py --images front.jpg left.jpg back.jpg --slug hero_prop --models tripo_mv
 """
 
 from __future__ import annotations
