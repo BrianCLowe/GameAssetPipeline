@@ -1,0 +1,4 @@
+# Minimal deps for deterministic repo checks (compile is stdlib-only;
+# blind_critic.py --selftest imports numpy + Pillow at module load).
+numpy
+pillow
