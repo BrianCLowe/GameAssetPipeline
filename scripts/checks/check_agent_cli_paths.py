@@ -265,19 +265,36 @@ def _parenthetical_span(text: str) -> str:
     other = PAREN_SCRIPT_RE.search(inner)
     if other:
         inner = inner[: other.start()]
-    parts: list[str] = []
+    known_commands = set(LENS_TO_SCRIPT) | {"ingest", "route", "build", "character"}
+    command: str | None = None
+    flags: list[str] = []
+    identifiers_seen = 0
+    saw_flag = False
     for raw in re.split(r"[\s,]+", inner.strip()):
         tok = raw.strip("`'\"().")
         if not tok:
             continue
-        if tok.endswith(".py") or tok.lower() in {"and", "or", "then"}:
+        if tok.endswith(".py"):
             break
-        flags = FLAG_RE.findall(tok)
-        if flags:
-            parts.extend(flags)
+        found = FLAG_RE.findall(tok)
+        if found:
+            flags.extend(found)
+            saw_flag = True
             continue
-        if not parts and re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]*", tok):
-            parts.append(tok)
+        if tok.lower() in {"and", "or", "then"}:
+            continue
+        if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]*", tok):
+            continue
+        identifiers_seen += 1
+        cleaned = tok.replace("-", "_")
+        if (
+            command is None
+            and not saw_flag
+            and identifiers_seen <= 2
+            and cleaned in known_commands
+        ):
+            command = cleaned
+    parts = ([command] if command else []) + flags
     return " ".join(parts)
 
 
