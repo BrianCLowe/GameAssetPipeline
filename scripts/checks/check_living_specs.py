@@ -8,6 +8,7 @@ printed by this checker.
 from __future__ import annotations
 
 import argparse
+import ast
 import json
 import re
 import subprocess
@@ -44,8 +45,9 @@ def main() -> int:
     parser.parse_args()
     errors: list[str] = []
 
+    thresholds = json.loads((REPO / "scripts" / "optics_thresholds.json").read_text(encoding="utf-8"))
     n_entries = manifest_count()
-    comment = json.loads((REPO / "scripts" / "optics_thresholds.json").read_text(encoding="utf-8")).get("_comment", "")
+    comment = thresholds.get("_comment", "")
     cited = re.search(r"(\d+)-entry corpus", comment)
     if not cited or int(cited.group(1)) != n_entries:
         shown = cited.group(0) if cited else "no N-entry corpus claim"
@@ -66,10 +68,9 @@ def main() -> int:
             f"Fix: write `{n_checks}-check `--selftest`` in the Milestone 4 bullet."
         )
 
-    status = json.loads((REPO / "scripts" / "optics_thresholds.json").read_text(encoding="utf-8"))[
-        "learned_optics"
-    ].get("_status", "")
-    learned_doc = (REPO / "scripts" / "learned_optics.py").read_text(encoding="utf-8").split('"""', 2)[1]
+    status = thresholds.get("learned_optics", {}).get("_status", "")
+    learned_path = REPO / "scripts" / "learned_optics.py"
+    learned_doc = ast.get_docstring(ast.parse(learned_path.read_text(encoding="utf-8"), filename=str(learned_path))) or ""
     if "CALIBRATED" in status.upper() and "PROVISIONAL" in learned_doc.upper():
         errors.append(
             "scripts/learned_optics.py: module docstring still says PROVISIONAL, but "
@@ -78,8 +79,9 @@ def main() -> int:
         )
 
     skill = (REPO / "skills" / "ue-3d-asset-pipeline" / "SKILL.md").read_text(encoding="utf-8")
-    slice_doc = (REPO / "scripts" / "slice_turnaround_upscale.py").read_text(encoding="utf-8").split('"""', 2)[1]
-    if "1440" in skill and "1440" not in slice_doc:
+    slice_path = REPO / "scripts" / "slice_turnaround_upscale.py"
+    slice_doc = ast.get_docstring(ast.parse(slice_path.read_text(encoding="utf-8"), filename=str(slice_path))) or ""
+    if re.search(r"1440\s*[x×]\s*2160", skill) and not re.search(r"1440\s*[x×]\s*2160", slice_doc):
         errors.append(
             "scripts/slice_turnaround_upscale.py: module docstring omits 1440x2160 Stage 1, "
             "but skills/ue-3d-asset-pipeline/SKILL.md allows 1440×2160 or 1024×1536. "
