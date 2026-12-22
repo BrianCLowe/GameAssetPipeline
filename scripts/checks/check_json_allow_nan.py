@@ -32,8 +32,21 @@ def _allows_nan_false(node: ast.Call) -> bool:
     return allow is not None and isinstance(allow.value, ast.Constant) and allow.value.value is False
 
 
-def _extract_dumps_call(expr: ast.AST, scopes: list[dict[str, ast.Call]]) -> ast.Call | None:
+def _helper_name(func: ast.AST) -> str | None:
+    if isinstance(func, ast.Name):
+        return func.id
+    if isinstance(func, ast.Attribute):
+        return func.attr
+    return None
+
+
+def _extract_dumps_call(
+    expr: ast.AST,
+    scopes: list[dict[str, ast.Call]],
+    helpers: dict[str, ast.Call] | None = None,
+) -> ast.Call | None:
     """Resolve an expression written to disk back to an underlying json.dumps(...) call if any."""
+    helpers = helpers or {}
     if _is_json_call(expr, "dumps"):
         return expr
     if isinstance(expr, ast.Name):
@@ -41,16 +54,37 @@ def _extract_dumps_call(expr: ast.AST, scopes: list[dict[str, ast.Call]]) -> ast
             if expr.id in scope:
                 return scope[expr.id]
         return None
-    if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Attribute) and expr.func.attr == "encode":
-        return _extract_dumps_call(expr.func.value, scopes)
+    if isinstance(expr, ast.Call):
+        helper = _helper_name(expr.func)
+        if helper and helper in helpers:
+            return helpers[helper]
+        if isinstance(expr.func, ast.Attribute) and expr.func.attr == "encode":
+            return _extract_dumps_call(expr.func.value, scopes, helpers)
     if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Add):
-        return _extract_dumps_call(expr.left, scopes) or _extract_dumps_call(expr.right, scopes)
+        return _extract_dumps_call(expr.left, scopes, helpers) or _extract_dumps_call(
+            expr.right, scopes, helpers
+        )
     return None
 
 
+def collect_json_helpers(tree: ast.AST) -> dict[str, ast.Call]:
+    helpers: dict[str, ast.Call] = {}
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        for stmt in node.body:
+            if isinstance(stmt, ast.Return) and stmt.value is not None:
+                dump = _extract_dumps_call(stmt.value, [{}], helpers)
+                if dump is not None:
+                    helpers[node.name] = dump
+                    break
+    return helpers
+
+
 class DumpWriteVisitor(ast.NodeVisitor):
-    def __init__(self) -> None:
+    def __init__(self, helpers: dict[str, ast.Call] | None = None) -> None:
         self.scopes: list[dict[str, ast.Call]] = [{}]
+        self.helpers = helpers or {}
         self.hits: list[tuple[int, str]] = []
         self._seen_lines: set[tuple[int, str]] = set()
 
@@ -77,7 +111,7 @@ class DumpWriteVisitor(ast.NodeVisitor):
     def _track_assignment(self, target: ast.AST, value: ast.AST | None) -> None:
         if not isinstance(target, ast.Name) or value is None:
             return
-        dump = _extract_dumps_call(value, self.scopes)
+        dump = _extract_dumps_call(value, self.scopes, self.helpers)
         if dump is not None:
             self.scopes[-1][target.id] = dump
         elif target.id in self.scopes[-1]:
@@ -111,7 +145,7 @@ class DumpWriteVisitor(ast.NodeVisitor):
                     if kw is not None:
                         arg = kw.value
                 if arg is not None:
-                    dump = _extract_dumps_call(arg, self.scopes)
+                    dump = _extract_dumps_call(arg, self.scopes, self.helpers)
                     if dump is not None and not _allows_nan_false(dump):
                         self._record(dump.lineno, "json.dumps")
         self.generic_visit(node)
@@ -128,7 +162,7 @@ def main() -> int:
     )
     for path in files:
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-        visitor = DumpWriteVisitor()
+        visitor = DumpWriteVisitor(collect_json_helpers(tree))
         visitor.visit(tree)
         rel = path.relative_to(REPO).as_posix()
         for lineno, kind in visitor.hits:
