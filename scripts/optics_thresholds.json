@@ -1,5 +1,5 @@
 {
-  "_comment": "Agent Data Optics empirically calibrated thresholds. Each tool reads ONLY its own top-level section. Calibrated 2026-12-19 across the 28-entry corpus in scripts/calibration/manifest.json via scripts/calibration/run_calibration.py.",
+  "_comment": "Agent Data Optics empirically calibrated thresholds. Each tool reads ONLY its own top-level section. Calibrated 2026-12-19 across the 34-entry corpus in scripts/calibration/manifest.json via scripts/calibration/run_calibration.py.",
   "mesh_tier1": {
     "_status": "CALIBRATED (2026-12-19) on 17-character corpus (5 clean realistic/MetaHuman controls vs 12 deformed/collapsed/lumpy/asymmetric/mannequin failures).",
     "_distributions": {

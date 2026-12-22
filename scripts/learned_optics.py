@@ -21,7 +21,7 @@ ROI input contract (written by scripts/mesh_qa_inspect.py; every file optional -
         `normal` = CAMERA-space normals, RGB = 0.5*n+0.5, Blender/OpenGL camera (+X right, +Y up, +Z to camera)
     hand_{l|r}_{clay|pbr}.png
 
-Lenses / flags (thresholds: scripts/optics_thresholds.json -> learned_optics.{realistic|stylized}, PROVISIONAL):
+Lenses / flags (thresholds: scripts/optics_thresholds.json -> learned_optics.{realistic|stylized}, CALIBRATED):
     FACE_DETECTION_COLLAPSE        insightface SCRFD det_score on front PBR (+ front matcap)
     FACE_LANDMARK_ASYMMETRY        106-pt landmarks: eye roll, nose/mouth/chin midline offset, contour mirror residual,
                                    IPD/face-width + eye-mouth ratio vs canonical priors AND vs the 2D reference

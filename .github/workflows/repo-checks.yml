@@ -18,5 +18,5 @@ jobs:
           python-version: "3.12"
       - name: Install CI deps
         run: python -m pip install -r scripts/requirements-ci.txt
-      - name: Compile scripts, CLI help, selftest, CLI/path sync, and thresholds
+      - name: Compile scripts, CLI help, selftest, CLI/path/threshold/spec sync
         run: python scripts/checks/run_repo_checks.py
