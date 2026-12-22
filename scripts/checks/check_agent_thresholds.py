@@ -84,30 +84,57 @@ def code_thresholds(path: Path, names: tuple[str, ...]) -> tuple[set[float], set
     return all_nums, fail_nums
 
 
-def doc_windows(text: str, metric: str) -> list[str]:
-    windows: list[str] = []
+MUST_HAVE_BOUND_RE = re.compile(r"(?:<=|>=|<|>)\s*`?(\d+(?:\.\d+)?)")
+MUST_HAVE_BREAK_RE = re.compile(r"\.\s+(?:Treat|When|Inspect|Verify|Run)\b")
+
+
+def doc_windows(text: str, metric: str) -> list[tuple[str, int]]:
+    windows: list[tuple[str, int]] = []
     others = [name for name in WATCHED if name != metric]
-    for line in text.splitlines():
+    offset = 0
+    for line in text.splitlines(keepends=True):
         start = 0
+        body = line.rstrip("\n")
         while True:
-            idx = line.find(metric, start)
+            idx = body.find(metric, start)
             if idx < 0:
                 break
-            end = len(line)
+            end = len(body)
             for other in others:
-                other_idx = line.find(other, idx + len(metric))
+                other_idx = body.find(other, idx + len(metric))
                 if other_idx >= 0:
                     end = min(end, other_idx)
-            windows.append(line[idx:end])
+            windows.append((body[idx:end], offset + idx))
             start = idx + len(metric)
+        offset += len(line)
     return windows
 
 
 def doc_claim_numbers(text: str, metric: str) -> set[float]:
     found: set[float] = set()
-    for window in doc_windows(text, metric):
+    for window, _idx in doc_windows(text, metric):
         found.update(_floats(COMPARE_AFTER_RE.findall(window)))
     return found
+
+
+def in_must_have(text: str, idx: int) -> bool:
+    lookback = text[max(0, idx - 500) : idx]
+    must_pos = lookback.rfind("Must have")
+    if must_pos < 0:
+        return False
+    between = lookback[must_pos + len("Must have") :]
+    if "\n\n" in between:
+        return False
+    if re.search(r"\n\s*(?:\d+\.|[-*] |#)", between):
+        return False
+    return MUST_HAVE_BREAK_RE.search(between) is None
+
+
+def must_have_bound(window: str) -> float | None:
+    match = MUST_HAVE_BOUND_RE.search(window)
+    if not match:
+        return None
+    return round(float(match.group(1)), 4)
 
 
 def check_watched() -> list[str]:
@@ -138,30 +165,23 @@ def check_watched() -> list[str]:
                     f"{doc_rel}: `{metric}` omits FAIL bound(s) {missing_fail} from {code_rel}. "
                     f"Fix: document the FAIL threshold {missing_fail} next to `{metric}`."
                 )
-            for window in doc_windows(text, metric):
-                if "Must have" not in text[max(0, text.find(metric) - 200) : text.find(metric) + 40]:
+            for window, idx in doc_windows(text, metric):
+                if not in_must_have(text, idx):
                     continue
-                must_nums = _floats(re.findall(rf"{re.escape(metric)}[^.\n]{{0,40}}(?:<=|>=)\s*`?(\d+(?:\.\d+)?)", window))
-                if not must_nums:
-                    # also catch abs(metric) <= N
-                    must_nums = _floats(
-                        re.findall(
-                            rf"abs\(`?{re.escape(metric)}`?\)\s*(?:<=|>=)\s*`?(\d+(?:\.\d+)?)",
-                            window,
-                        )
+                bound = must_have_bound(window)
+                if bound is None:
+                    continue
+                if fail_nums and bound not in fail_nums:
+                    errors.append(
+                        f"{doc_rel}: Gate 'Must have' treats `{metric}` {bound} as a hard bound, "
+                        f"but {code_rel} FAILs at {sorted(fail_nums)}. "
+                        f"Fix: require the FAIL bound in the Must-have list and mention WARN separately."
                     )
-                for bound in must_nums:
-                    if fail_nums and bound not in fail_nums:
-                        errors.append(
-                            f"{doc_rel}: Gate 'Must have' treats `{metric}` {bound} as a hard bound, "
-                            f"but {code_rel} FAILs at {sorted(fail_nums)}. "
-                            f"Fix: require the FAIL bound in the Must-have list and mention WARN separately."
-                        )
-                    if not fail_nums and bound in code_nums:
-                        errors.append(
-                            f"{doc_rel}: Gate 'Must have' treats WARN-only `{metric}` {bound} as a hard bound. "
-                            f"Fix: describe `{metric}` {bound} as WARN, not a Gate FAIL requirement."
-                        )
+                if not fail_nums and bound in code_nums:
+                    errors.append(
+                        f"{doc_rel}: Gate 'Must have' treats WARN-only `{metric}` {bound} as a hard bound. "
+                        f"Fix: describe `{metric}` {bound} as WARN, not a Gate FAIL requirement."
+                    )
     return errors
 
 
