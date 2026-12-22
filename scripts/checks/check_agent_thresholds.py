@@ -67,6 +67,25 @@ def _name_compare_re(name: str) -> re.Pattern[str]:
     )
 
 
+def _block_body(lines: list[str], cond_idx: int) -> str:
+    """Return lines belonging strictly to the indented body of the if/elif starting at cond_idx."""
+    base_indent = len(lines[cond_idx]) - len(lines[cond_idx].lstrip())
+    j = cond_idx
+    while j < len(lines) and not lines[j].rstrip().endswith(":"):
+        j += 1
+    body: list[str] = []
+    for k in range(j + 1, len(lines)):
+        raw = lines[k]
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(raw) - len(raw.lstrip())
+        if indent <= base_indent:
+            break
+        body.append(raw)
+    return "\n".join(body)
+
+
 def code_thresholds(path: Path, names: tuple[str, ...]) -> tuple[set[float], set[float]]:
     lines = path.read_text(encoding="utf-8").splitlines()
     all_nums: set[float] = set()
@@ -78,14 +97,13 @@ def code_thresholds(path: Path, names: tuple[str, ...]) -> tuple[set[float], set
         if not nums:
             continue
         all_nums.update(nums)
-        follow = "\n".join(lines[i + 1 : i + 4])
-        if "flags.append" in follow:
+        if "flags.append" in _block_body(lines, i):
             fail_nums.update(nums)
     return all_nums, fail_nums
 
 
 MUST_HAVE_BOUND_RE = re.compile(r"(?:<=|>=|<|>)\s*`?(\d+(?:\.\d+)?)")
-MUST_HAVE_BREAK_RE = re.compile(r"\.\s+(?:Treat|When|Inspect|Verify|Run)\b")
+MUST_HAVE_BREAK_RE = re.compile(r"(?<!\be\.g)(?<!\bi\.e)(?<!\bvs)\.\s+[A-Z]")
 
 
 def doc_windows(text: str, metric: str) -> list[tuple[str, int]]:
