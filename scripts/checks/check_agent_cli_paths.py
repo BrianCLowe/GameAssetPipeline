@@ -62,11 +62,19 @@ SKIP_FLAG_SCRIPTS = {"data_optics.py"}
 IMPLICIT_FLAGS = {"--help", "-h"}
 
 
+SKIP_DIR_NAMES = {"Output", "__pycache__"}
+
+
+def _is_skipped(path: Path) -> bool:
+    rel_parts = path.relative_to(REPO).parts
+    return any(part in SKIP_DIR_NAMES or (part.startswith(".") and part != ".env.example") for part in rel_parts)
+
+
 def iter_docs() -> list[Path]:
     files: list[Path] = []
     for pattern in DOC_GLOBS:
         files.extend(REPO.glob(pattern))
-    return sorted({p for p in files if p.is_file()})
+    return sorted({p for p in files if p.is_file() and not _is_skipped(p)})
 
 
 def unfold_continuations(text: str) -> str:
@@ -142,10 +150,19 @@ def argparse_commands(path: Path) -> dict[str | None, set[str]]:
             for child in node.orelse:
                 visit(child, command)
             return
-        if isinstance(node, ast.Assign) and _is_parser_call(node.value) and len(node.targets) == 1:
-            target = node.targets[0]
-            if isinstance(target, ast.Name):
-                remember_parser(target.id, node.value, command)
+        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+            target_id = node.targets[0].id
+            if _is_parser_call(node.value):
+                remember_parser(target_id, node.value, command)
+            elif (
+                isinstance(node.value, ast.Call)
+                and isinstance(node.value.func, ast.Attribute)
+                and node.value.func.attr in {"add_argument_group", "add_mutually_exclusive_group"}
+                and isinstance(node.value.func.value, ast.Name)
+            ):
+                parent_cmd = parser_vars.get(node.value.func.value.id, command)
+                parser_vars[target_id] = parent_cmd
+                flags_by_var.setdefault(target_id, set(IMPLICIT_FLAGS))
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "add_argument":
             owner = node.func.value
             if isinstance(owner, ast.Name):
@@ -183,6 +200,8 @@ def script_index() -> tuple[dict[str, Path], dict[str, list[Path]]]:
     by_rel: dict[str, Path] = {}
     by_name: dict[str, list[Path]] = {}
     for path in (REPO / "scripts").rglob("*.py"):
+        if _is_skipped(path):
+            continue
         rel = path.relative_to(REPO).as_posix()
         by_rel[rel] = path
         by_name.setdefault(path.name, []).append(path)
