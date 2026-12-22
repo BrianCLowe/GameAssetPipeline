@@ -47,6 +47,8 @@ import uuid
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlencode, urlparse
+
+from comfy_url import is_local_comfy_url, normalize_comfy_url
 import urllib.error
 import urllib.request
 
@@ -97,31 +99,6 @@ def _atomic_write_bytes(dest: Path, data: bytes) -> None:
         except OSError:
             pass
         raise
-
-
-def normalize_comfy_url(base_url: str, default_port: int = 8188) -> str:
-    """Normalize ComfyUI base URL to explicit scheme + port (defaulting HTTP omitted ports to :8188)."""
-    raw = base_url.strip().rstrip("/")
-    if not raw:
-        return COMFY_URL_DEFAULT
-    if "://" not in raw:
-        raw = f"http://{raw}"
-    parsed = urlparse(raw)
-    scheme = (parsed.scheme or "http").lower()
-    host = parsed.hostname or "127.0.0.1"
-    host_fmt = f"[{host}]" if ":" in host and not host.startswith("[") else host
-    path = parsed.path.rstrip("/")
-    if parsed.port is not None:
-        return f"{scheme}://{host_fmt}:{parsed.port}{path}"
-    if scheme == "https":
-        return f"{scheme}://{host_fmt}{path}"
-    return f"{scheme}://{host_fmt}:{default_port}{path}"
-
-
-def is_local_comfy_url(base_url: str) -> bool:
-    parsed = urlparse(normalize_comfy_url(base_url))
-    host = (parsed.hostname or "").lower()
-    return host in ("127.0.0.1", "localhost", "::1", "0.0.0.0")
 
 
 def _http_get_bytes(url: str, timeout: float = 30.0) -> tuple[int, bytes]:

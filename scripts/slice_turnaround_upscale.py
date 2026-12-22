@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+from comfy_url import normalize_comfy_url
 import numpy as np
 from PIL import Image, ImageDraw
 from scipy import ndimage
@@ -620,7 +621,7 @@ def main() -> None:
     left_limits = [0] + [(boxes[i - 1][2] + boxes[i][0]) // 2 for i in range(1, len(boxes))]
     right_limits = [(boxes[i][2] + boxes[i + 1][0]) // 2 for i in range(len(boxes) - 1)] + [sheet_img.width]
 
-    base_url = args.url.rstrip("/")
+    base_url = normalize_comfy_url(args.url)
     idx_counter = 2
     with httpx.Client() as http_client:
         for i, (name, (x0, y0, x1, y1)) in enumerate(zip(view_names, boxes)):
