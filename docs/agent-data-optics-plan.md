@@ -90,7 +90,7 @@ Because plugins like `PhysicsDirector` must have **zero plugin dependency** on `
      - `namespace`: `"PhysicsDirectorADO"`
      - `dest`: `"Source/PhysicsDirectorEditor/Private/ThirdParty/AgentDataOptics"`
      - `slices`: `["core", "multicomp", "garment", "contour", "groom", "destructible", "seam_diff", "lod_pose_parity", "nanite_optics"]`
-     - `update_command`: `python tools/vendor_ado.py --dest "<PhysicsDirector>/Plugins/PhysicsDirector/Source/PhysicsDirectorEditor/Private/ThirdParty/AgentDataOptics" --namespace PhysicsDirectorADO --slices core,multicomp,garment,contour,groom,destructible,seam_diff,lod_pose_parity,nanite_optics`
+     - `update_command`: `python tools/vendor_ado.py --dest "<PhysicsDirector>/Plugins/PhysicsDirector/Source/PhysicsDirectorEditor/Private/ThirdParty/AgentDataOptics" --namespace PhysicsDirectorADO --slices core,multicomp,garment,contour,groom,destructible,seam_diff,lod_pose_parity,nanite_optics,pose_integrity`
    - `vendor_ado.py` copies only those slices, stamps an `ADO_VENDOR_STAMP.json` with upstream commit SHA + file hashes, and supports `--check` for CI/pre-commit drift checks.
 
 ---
@@ -318,7 +318,7 @@ Do **not** hard-code arbitrary thresholds on day one:
 ## 7. Phase 5 — Re-Vendor Core into `Solarian-Industries/PhysicsDirector` & Co-Existence Verification
 
 1. Add `Plugins/PhysicsDirector/ado_vendor.json` documenting the exact slices `PhysicsDirector` uses (`core`, `multicomp`, `garment`, `contour`, `groom`, `destructible`, `seam_diff`, `lod_pose_parity`, `nanite_optics`) under `namespace: "PhysicsDirectorADO"`.
-2. Run `python tools/vendor_ado.py --dest "<PhysicsDirector>/Plugins/PhysicsDirector/Source/PhysicsDirectorEditor/Private/ThirdParty/AgentDataOptics" --namespace PhysicsDirectorADO --slices core,multicomp,garment,contour,groom,destructible,seam_diff,lod_pose_parity,nanite_optics`.
+2. Run `python tools/vendor_ado.py --dest "<PhysicsDirector>/Plugins/PhysicsDirector/Source/PhysicsDirectorEditor/Private/ThirdParty/AgentDataOptics" --namespace PhysicsDirectorADO --slices core,multicomp,garment,contour,groom,destructible,seam_diff,lod_pose_parity,nanite_optics,pose_integrity`.
 3. Refactor `PhysicsDirectorAgentSubsystem_DataOptics.cpp` to become a thin adapter (~500–800 lines instead of 5,268 lines):
    - Keeps every existing `UPhysicsDirectorAgentSubsystem` Blueprint/Python method signature (`RunMeshDataOptics`, `RunAnimationDataOptics`, `RunActorMultiComponentDataOptics`, `RunContourAndSymmetryDataOptics`, `InspectGroomDataOptics`, `InspectDomainDataOptics`, `RenderDataOpticsDiagnosticStrip`) backward-compatible.
    - Delegates core GPU readback, two-sided garment clearance, cutaway strips, seam differential, and contour/symmetry math to `PhysicsDirectorADO::*`.
@@ -361,7 +361,7 @@ Execute in this dependency order on any UE 5.9 + Blender development environment
 
 ### Milestone 6 — Re-Vendor into `Solarian-Industries/PhysicsDirector` & Co-Existence Test
 - [x] Renamed & migrated `BrianCLowe/PhysicsPainter` -> `Solarian-Industries/PhysicsDirector` (complete UE `[CoreRedirects]`, 3 plugin modules, host project, skills/docs).
-- [x] Added `Plugins/PhysicsDirector/ado_vendor.json`, ran `python tools/vendor_ado.py --dest "Source/PhysicsDirectorEditor/Private/ThirdParty/AgentDataOptics" --namespace PhysicsDirectorADO --slices core,multicomp,garment,contour,groom,destructible,seam_diff,lod_pose_parity,nanite_optics`, and wired `UPhysicsDirectorAgentSubsystem` to delegate `CaptureFullDetailShowcaseScreenshot`, `InspectGroomDataOptics`, `RunGarmentFitDataOptics`, `RunClothSettleDeltaOptics`, `RunModularSeamDifferentialOptics`, plus hover/3D-mirror-symmetry metrics on `RunActorMultiComponentDataOptics` & `RunContourAndSymmetryDataOptics` to `PhysicsDirectorADO::*` (`vendor_ado.py --check` green).
+- [x] Added `Plugins/PhysicsDirector/ado_vendor.json`, ran `python tools/vendor_ado.py --dest "Source/PhysicsDirectorEditor/Private/ThirdParty/AgentDataOptics" --namespace PhysicsDirectorADO --slices core,multicomp,garment,contour,groom,destructible,seam_diff,lod_pose_parity,nanite_optics,pose_integrity`, and wired `UPhysicsDirectorAgentSubsystem` to delegate `CaptureFullDetailShowcaseScreenshot`, `InspectGroomDataOptics`, `RunGarmentFitDataOptics`, `RunClothSettleDeltaOptics`, `RunModularSeamDifferentialOptics`, plus hover/3D-mirror-symmetry metrics on `RunActorMultiComponentDataOptics` & `RunContourAndSymmetryDataOptics` to `PhysicsDirectorADO::*` (`vendor_ado.py --check` green).
 - [x] **Verify:** Test A (`PhysicsDirector` standalone, zero `AgentDataOptics` dep: 0 warnings/errors, 4/4 `PhysicsDirector.DataOptics.*` automation tests pass under `-NullRHI`) and Test B (`PhysicsDirector` + standalone `AgentDataOptics` enabled together in one UE 5.9 project: 0 UHT/symbol/linker collisions, 8/8 combined `AgentDataOptics+PhysicsDirector.DataOptics` automation tests pass in the same UE 5.9 process).
 
 ---
