@@ -188,7 +188,7 @@ def main():
         d = np.zeros_like(co)
         d[:, 0] = 0.012 * w_face * low
         export("face_jaw_shift_asym", co + d, "FAIL", ["FACE_3D_MIRROR_ASYMMETRY", "FACE_LANDMARK_ASYMMETRY"])
-    (out / "synthetic_face_labels.json").write_text(json.dumps(labels, indent=2), encoding="utf-8")
+    (out / "synthetic_face_labels.json").write_text(json.dumps(labels, indent=2, allow_nan=False), encoding="utf-8")
     print(f"[SYNTH_FACE_DONE] {list(labels)} head_z={head_z:.3f} face_front_y={face_front_y:.3f}")
 
 

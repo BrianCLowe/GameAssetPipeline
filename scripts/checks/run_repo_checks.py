@@ -55,6 +55,7 @@ def main() -> int:
     run([sys.executable, str(REPO / "scripts" / "checks" / "check_agent_cli_paths.py")])
     run([sys.executable, str(REPO / "scripts" / "checks" / "check_agent_thresholds.py")])
     run([sys.executable, str(REPO / "scripts" / "checks" / "check_living_specs.py")])
+    run([sys.executable, str(REPO / "scripts" / "checks" / "check_json_allow_nan.py")])
     print("REPO CHECKS PASSED")
     return 0
 

@@ -379,7 +379,7 @@ def run_single_model(
             "submitted_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "arguments": args,
         }
-        (model_dir / "request.json").write_text(json.dumps(submit_meta, indent=2), encoding="utf-8")
+        (model_dir / "request.json").write_text(json.dumps(submit_meta, indent=2, allow_nan=False), encoding="utf-8")
         print(f"[{spec.key}] Queued request_id={request_id}")
 
         try:
@@ -440,7 +440,7 @@ def run_single_model(
                 pass
 
     elapsed = round(time.monotonic() - t0, 1)
-    (model_dir / "result.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
+    (model_dir / "result.json").write_text(json.dumps(result, indent=2, allow_nan=False), encoding="utf-8")
 
     glb_url, preview_url = extract_glb_and_preview(spec.key, result)
     glb_path: Path | None = None
@@ -647,7 +647,7 @@ def main() -> int:
         "results": results,
     }
     summary_path = out_dir / "summary.json"
-    summary_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    summary_path.write_text(json.dumps(summary, indent=2, allow_nan=False), encoding="utf-8")
     print("\n=== SUMMARY ===")
     for r in results:
         print(

@@ -207,7 +207,7 @@ def main() -> None:
         _export_obj(ob, p)
         labels["bodysuit_offset_5mm"] = {"path": str(p), "expected_verdict": "PASS", "known_defects": [], "garment_style": "fitted"}
 
-    (out_dir / "synthetic_labels.json").write_text(json.dumps(labels, indent=2), encoding="utf-8")
+    (out_dir / "synthetic_labels.json").write_text(json.dumps(labels, indent=2, allow_nan=False), encoding="utf-8")
     print(f"[SYNTH_DONE] {json.dumps(labels)}")
 
 
