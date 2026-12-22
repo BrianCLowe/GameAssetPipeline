@@ -26,7 +26,7 @@ SCAN_GLOBS = (
 )
 
 PERSONAL_RE = re.compile(
-    r"(?:[A-Za-z]:[/\\]Users[/\\](?!Public\b)[A-Za-z0-9._-]+|/(?:Users|home)/(?!ubuntu\b)[A-Za-z0-9._-]+)",
+    r"(?:[A-Za-z]:[/\\]+Users[/\\]+(?!Public\b)[A-Za-z0-9._-]+|/(?:Users|home)/(?!ubuntu\b)[A-Za-z0-9._-]+)",
     re.I,
 )
 
