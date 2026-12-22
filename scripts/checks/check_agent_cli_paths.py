@@ -77,7 +77,7 @@ def unfold_continuations(text: str) -> str:
         raw = line.rstrip()
         continued = raw.endswith("\\") or (
             raw.endswith("`")
-            and not raw.endswith("``")
+            and raw.count("`") % 2 == 1
             and (bool(buf) or "python" in raw or ".py" in raw)
         )
         if continued:
@@ -193,8 +193,8 @@ def resolve_script(cited: str, by_rel: dict[str, Path], by_name: dict[str, list[
     norm = cited.replace("\\", "/")
     if norm in by_rel:
         return by_rel[norm]
-    if not norm.startswith("scripts/"):
-        matches = by_name.get(Path(norm).name, [])
+    if "/" not in norm:
+        matches = by_name.get(norm, [])
         if len(matches) == 1:
             return matches[0]
     return None
@@ -210,28 +210,56 @@ def lens_from_rest(rest: str) -> str | None:
     return None
 
 
-def command_span(rest: str) -> str:
+def _span_tokens(rest: str) -> str:
     tokens: list[str] = []
     for match in TOKEN_RE.finditer(rest):
-        tok = match.group(0).strip("`")
-        if not tok:
+        raw = match.group(0)
+        if raw.startswith("`") and set(raw) <= {"`"}:
             continue
-        if STOP_TOKEN_RE.search(tok):
+        if "`" in raw:
+            before = raw.split("`", 1)[0].strip()
+            if before:
+                tokens.append(before.strip(".,)"))
+            break
+        tok = raw
+        if STOP_TOKEN_RE.search(tok) and not tok.startswith("("):
             break
         if tok.startswith("-"):
-            tokens.append(tok)
+            tokens.append(tok.rstrip(").,;:"))
             continue
         if tok.endswith(".py") or tok.lower() in {"and", "or", "then"}:
+            break
+        if tok.startswith("("):
+            inner = tok[1:]
+            if inner.startswith("-") or inner.startswith("`--") or "--" in inner:
+                tokens.append(inner.strip("`'\").,;:"))
+                if ")" in tok:
+                    break
+                continue
             break
         if not tokens:
             if re.fullmatch(r"[A-Za-z0-9_.<>=/-]+", tok):
                 tokens.append(tok)
                 continue
             break
-        if tok[0] in "|,;:→)]}" or tok.startswith("("):
+        if tok[0] in "|,;:→)]}":
             break
-        tokens.append(tok.strip(".,"))
+        tokens.append(tok.strip(".,)"))
+        if tok.endswith(")"):
+            break
     return " ".join(tokens)
+
+
+def command_span(rest: str) -> str:
+    lead = rest.lstrip()
+    if lead.startswith("`"):
+        after = lead[1:].lstrip()
+        if after.startswith("("):
+            close = after.find(")")
+            inner = after[1:close] if close >= 0 else after[1:]
+            return _span_tokens(inner)
+        return ""
+    return _span_tokens(rest)
 
 
 def command_from_rest(rest: str, commands: dict[str | None, set[str]]) -> str | None:
