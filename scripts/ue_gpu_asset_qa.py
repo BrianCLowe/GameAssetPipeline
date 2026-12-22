@@ -776,7 +776,7 @@ def inspect_ue_asset(
             material_slot_count=0,
             flags=[f"ASSET_NOT_FOUND ({asset_path})"],
         )
-        (out_path / "ue_gpu_qa_report.json").write_text(json.dumps(asdict(rep), indent=2), encoding="utf-8")
+        (out_path / "ue_gpu_qa_report.json").write_text(json.dumps(asdict(rep), indent=2, allow_nan=False), encoding="utf-8")
         return rep
 
     asset_cls = asset.get_class().get_name()
@@ -903,7 +903,7 @@ def inspect_ue_asset(
                     material_slot_count=0,
                     flags=[f"BLUEPRINT_NO_GENERATED_CLASS ({asset_path})"],
                 )
-                (out_path / "ue_gpu_qa_report.json").write_text(json.dumps(asdict(rep), indent=2), encoding="utf-8")
+                (out_path / "ue_gpu_qa_report.json").write_text(json.dumps(asdict(rep), indent=2, allow_nan=False), encoding="utf-8")
                 return rep
             target_actor = actor_sub.spawn_actor_from_class(
                 gen_cls, stage_origin, unreal.Rotator(0.0, 0.0, 0.0), transient=True
@@ -918,7 +918,7 @@ def inspect_ue_asset(
                         f"BLUEPRINT_ACTOR_SPAWN_FAILED ({asset_path}: {gen_cls.get_name()} could not be spawned as Actor)"
                     ],
                 )
-                (out_path / "ue_gpu_qa_report.json").write_text(json.dumps(asdict(rep), indent=2), encoding="utf-8")
+                (out_path / "ue_gpu_qa_report.json").write_text(json.dumps(asdict(rep), indent=2, allow_nan=False), encoding="utf-8")
                 return rep
             spawned_actors.append(target_actor)
             mesh_comps_sorted = sorted(
@@ -943,7 +943,7 @@ def inspect_ue_asset(
                 material_slot_count=0,
                 flags=[f"ACTOR_SPAWN_FAILED ({asset_path})"],
             )
-            (out_path / "ue_gpu_qa_report.json").write_text(json.dumps(asdict(rep), indent=2), encoding="utf-8")
+            (out_path / "ue_gpu_qa_report.json").write_text(json.dumps(asdict(rep), indent=2, allow_nan=False), encoding="utf-8")
             return rep
 
         # Audit material slots for WorldGridMaterial fallback & BLEND_Masked cutouts (hair cards, lace, chainmail)
@@ -1573,7 +1573,7 @@ def inspect_ue_asset(
             _write_rgb_png(png_path, sheet_w, sheet_h, sheet)
             rep.gpu_contact_sheet_path = str(png_path)
 
-        (out_path / "ue_gpu_qa_report.json").write_text(json.dumps(asdict(rep), indent=2), encoding="utf-8")
+        (out_path / "ue_gpu_qa_report.json").write_text(json.dumps(asdict(rep), indent=2, allow_nan=False), encoding="utf-8")
         return rep
 
     finally:

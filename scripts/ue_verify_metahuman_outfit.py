@@ -874,7 +874,7 @@ def main() -> None:
         "large_female": res_large,
     }
     report_path = out_dir / "gate2_multibuild_report.json"
-    report_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    report_path.write_text(json.dumps(summary, indent=2, allow_nan=False), encoding="utf-8")
     log(f"Gate 2 complete (status={overall_status}, flags={len(all_flags)}) -> {report_path}")
     if cli_args.strict and overall_status == "FAIL":
         sys.exit(1)

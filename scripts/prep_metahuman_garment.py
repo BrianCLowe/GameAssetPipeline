@@ -2839,7 +2839,7 @@ def main() -> None:
         "weights_sim": w_sim,
     }
     report_path = out_dir / "garment_prep_report.json"
-    report_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    report_path.write_text(json.dumps(report, indent=2, allow_nan=False), encoding="utf-8")
     print(f"[PREP_DONE] {report_path} (status={final_status})")
     if args.strict and final_status == "FAIL":
         sys.exit(1)

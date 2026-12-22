@@ -445,7 +445,7 @@ def main() -> int:
         "rows": rows,
         "analysis": analysis,
     }
-    (CAL / "calibration_report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
+    (CAL / "calibration_report.json").write_text(json.dumps(report, indent=2, allow_nan=False), encoding="utf-8")
     print("\n=== METRIC DISTRIBUTIONS (good vs relevant bad) ===")
     for cat, ms in analysis.items():
         for m, a in ms.items():

@@ -166,7 +166,7 @@ def main() -> None:
         ["FACE_NORMAL_RELIEF_CAMOUFLAGE"],
     )
 
-    (out / "stylized_labels.json").write_text(json.dumps(labels, indent=2), encoding="utf-8")
+    (out / "stylized_labels.json").write_text(json.dumps(labels, indent=2, allow_nan=False), encoding="utf-8")
     print(f"[STYLIZED_DONE] {list(labels)}")
 
 

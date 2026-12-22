@@ -693,7 +693,7 @@ def render_roi_tiles(mesh_objs, info: dict[str, Any], out_dir: Path, samples: in
         studio.close()
         for m in mats.values():
             bpy.data.materials.remove(m)
-    (roi_dir / "roi_manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    (roi_dir / "roi_manifest.json").write_text(json.dumps(manifest, indent=2, allow_nan=False), encoding="utf-8")
     return {"roi_dir": str(roi_dir), "tiles": tiles, "manifest": manifest}
 
 

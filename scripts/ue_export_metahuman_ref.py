@@ -213,7 +213,7 @@ def main() -> None:
             )
 
     lm_path = out_dir / "mh_landmarks.json"
-    lm_path.write_text(json.dumps(landmarks, indent=2), encoding="utf-8")
+    lm_path.write_text(json.dumps(landmarks, indent=2, allow_nan=False), encoding="utf-8")
     unreal.log(f"[MH_REF] Wrote landmarks -> {lm_path}")
 
 

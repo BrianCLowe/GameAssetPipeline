@@ -1075,7 +1075,7 @@ def main() -> int:
             out_w, out_h = im_bc.size
         mc_handoff = build_materialcraft_handoff(args.slug, pbr_dir, max(out_w, out_h))
         mc_path = out_dir / "materialcraft_handoff.json"
-        mc_path.write_text(json.dumps(mc_handoff, indent=2), encoding="utf-8")
+        mc_path.write_text(json.dumps(mc_handoff, indent=2, allow_nan=False), encoding="utf-8")
 
         # ---- Stage C: Data Optics material QA ----
         optics_rc = 0
@@ -1136,7 +1136,7 @@ def main() -> int:
             "optics_strip": str(optics_dir / "qa_material_optics_strip.png") if not args.skip_optics else None,
         }
         man_path = out_dir / "tatami_manifest.json"
-        man_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+        man_path.write_text(json.dumps(manifest, indent=2, allow_nan=False), encoding="utf-8")
         print(f"[tatami] DONE in {manifest['elapsed_sec']}s -> {man_path}", flush=True)
         if optics_crashed:
             return optics_rc if optics_rc != 0 else 2
