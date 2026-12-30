@@ -3,15 +3,18 @@ GameAssetPipeline — Prop Prep: weld, clean, level and decimate a generated mod
 
 Generated GLBs (Tripo, Hunyuan, Pixal3D) store a separate copy of every vertex on each side of a UV
 seam. Decimating that directly moves the two copies apart and tears the model open along its texture
-seams. This script welds the copies first, so the seam stays one edge, then decimates to `--target-tris`.
-UVs and textures are kept as they are; shading normals are copied from the source so its normal map
-still matches.
+seams. This script welds the copies first, so the model stays closed.
 
-Steps: import -> join -> weld -> drop floating crumbs -> decimate -> source normals -> yaw, height,
+Removing most of the triangles also drags the original textures across their seams, which shows as
+jagged smears close up. So a decimated model gets a new UV layout, and its colour, occlusion /
+roughness / metallic, normal and glow maps are re-baked from the full-quality source into one material.
+A model already within `--target-tris` keeps its own UVs, textures and normals.
+
+Steps: import -> join -> weld -> drop floating crumbs -> decimate -> new UVs -> bake -> yaw, height,
 centre and sole at Z = 0 -> export GLB -> `<out>_prep_report.json`.
 
 Exit codes: 0 = ready for Gate 1, 1 = the result has more open edges than the welded source or its
-textures slid too far (the GLB is still written so it can be inspected), 2 = bad input.
+colours do not match the source surface (the GLB is still written so it can be inspected), 2 = bad input.
 
 Runs from ordinary Python (launches Blender 5.x headlessly) or through `scripts/run_blender.ps1`:
   python scripts/prep_prop.py --input raw_tripo.glb --out output/sm_barrel.glb --target-tris 65000 --height-m 0.9
@@ -31,8 +34,10 @@ if _SCRIPTS_DIR not in sys.path:
 
 import blender_launch  # noqa: E402
 
-# Worst acceptable texture movement (95th percentile), as a percentage of the model's bounding-box diagonal.
-MAX_UV_SLIDE_P95_PCT = 2.0
+# Share of the surface whose colour may differ clearly from the source at the same spot.
+MAX_COLOR_MISMATCH_PCT = 0.5
+# Smallest bake cage as a share of the bounding-box diagonal (proven on the ChessMatch3 pieces as 3 mm at ~2 m).
+MIN_CAGE = 0.0015
 
 
 def parse_cli_args(argv: list[str]) -> argparse.Namespace:
@@ -42,6 +47,7 @@ def parse_cli_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--target-tris", type=int, default=65000, help="LOD0 triangle budget (default: 65000; smaller models are not decimated)")
     parser.add_argument("--height-m", type=float, default=None, help="Scale uniformly to this height in metres (default: keep size)")
     parser.add_argument("--yaw-deg", type=float, default=0.0, help="Rotate about Z in Blender space so the model faces the way your project expects")
+    parser.add_argument("--texture-size", type=int, choices=[1024, 2048, 4096], default=4096, help="Baked texture size (default: 4096)")
     parser.add_argument("--keep-crumbs", action="store_true", help="Keep small disconnected pieces that float clear of the model")
     args = parser.parse_args(argv)
     if args.target_tris < 100:
@@ -115,42 +121,238 @@ def _drop_floating_crumbs(bm, diag: float) -> int:
     return dropped
 
 
-def _surface_samples(mesh, count: int, seed: int):
-    """Area-weighted random surface points and the UV each one shows."""
+def _principled(mat):
+    if mat is None or mat.node_tree is None:
+        return None
+    return next((n for n in mat.node_tree.nodes if n.type == "BSDF_PRINCIPLED"), None)
+
+
+def _occlusion_socket(mat):
+    """The glTF importer keeps ambient occlusion on a separate group node that Cycles ignores."""
+    for n in mat.node_tree.nodes:
+        if n.type == "GROUP" and n.node_tree and n.node_tree.name.startswith("glTF Material Output"):
+            return n.inputs.get("Occlusion")
+    return None
+
+
+def _has_image(materials) -> bool:
+    return any(n.type == "TEX_IMAGE" and n.image for m in materials if m and m.node_tree for n in m.node_tree.nodes)
+
+
+def _emit(mat, channel: str) -> None:
+    """Make `mat` show one texture channel as pure emission so it can be baked without lighting."""
+    nt = mat.node_tree
+    bsdf = _principled(mat)
+    out = next(n for n in nt.nodes if n.type == "OUTPUT_MATERIAL" and n.is_active_output)
+    emission = nt.nodes.new("ShaderNodeEmission")
+
+    def feed(socket, target, fallback) -> None:
+        if socket is not None and socket.is_linked:
+            nt.links.new(socket.links[0].from_socket, target)
+        else:
+            target.default_value = fallback if socket is None else socket.default_value
+
+    if channel == "basecolor":
+        feed(bsdf.inputs["Base Color"], emission.inputs["Color"], (0.8, 0.8, 0.8, 1.0))
+    elif channel == "emissive":
+        feed(bsdf.inputs["Emission Color"], emission.inputs["Color"], (0.0, 0.0, 0.0, 1.0))
+        feed(bsdf.inputs["Emission Strength"], emission.inputs["Strength"], 0.0)
+    else:
+        orm = nt.nodes.new("ShaderNodeCombineColor")
+        feed(_occlusion_socket(mat), orm.inputs["Red"], 1.0)
+        feed(bsdf.inputs["Roughness"], orm.inputs["Green"], 0.5)
+        feed(bsdf.inputs["Metallic"], orm.inputs["Blue"], 0.0)
+        nt.links.new(orm.outputs[0], emission.inputs["Color"])
+    nt.links.new(emission.outputs[0], out.inputs["Surface"])
+
+
+def _glows(mat) -> bool:
+    bsdf = _principled(mat)
+    strength, color = bsdf.inputs["Emission Strength"], bsdf.inputs["Emission Color"]
+    if not strength.is_linked and strength.default_value <= 0.0:
+        return False
+    return color.is_linked or max(color.default_value[:3]) > 0.0
+
+
+def _cage_size(source, obj, diag: float) -> float:
+    """Far enough out to clear the source everywhere, so no bake ray starts inside it and misses."""
+    from mathutils.bvhtree import BVHTree
+
+    tree = BVHTree.FromPolygons([v.co for v in source.data.vertices], [p.vertices for p in source.data.polygons])
+    return max(diag * MIN_CAGE, 1.2 * max(tree.find_nearest(p.center)[3] for p in obj.data.polygons))
+
+
+def _bake(source, obj, size: int, diag: float) -> dict:
+    """New UV layout on `obj`, then bake the source's channels into one glTF material. Returns the images."""
+    import bpy
     import numpy as np
 
-    mesh.calc_loop_triangles()
-    n = len(mesh.loop_triangles)
-    vi = np.empty(n * 3, dtype=np.int64)
-    li = np.empty(n * 3, dtype=np.int64)
-    mesh.loop_triangles.foreach_get("vertices", vi)
-    mesh.loop_triangles.foreach_get("loops", li)
-    co = np.empty(len(mesh.vertices) * 3)
-    mesh.vertices.foreach_get("co", co)
-    uv = np.empty(len(mesh.loops) * 2)
-    mesh.uv_layers.active.uv.foreach_get("vector", uv)
-    pts = co.reshape(-1, 3)[vi.reshape(-1, 3)]
-    uvs = uv.reshape(-1, 2)[li.reshape(-1, 3)]
-    area = np.linalg.norm(np.cross(pts[:, 1] - pts[:, 0], pts[:, 2] - pts[:, 0]), axis=1)
-    rng = np.random.default_rng(seed)
-    pick = rng.choice(n, count, p=area / area.sum())
+    scene = bpy.context.scene
+    scene.render.engine = "CYCLES"
+    scene.cycles.device = "CPU"
+    scene.cycles.samples = 4
+
+    while obj.data.uv_layers:
+        obj.data.uv_layers.remove(obj.data.uv_layers[0])
+    obj.data.uv_layers.new(name="UVMap")
+    bpy.ops.object.select_all(action="DESELECT")
+    obj.select_set(True)
+    bpy.context.view_layer.objects.active = obj
+    bpy.ops.object.mode_set(mode="EDIT")
+    bpy.ops.mesh.select_all(action="SELECT")
+    bpy.ops.uv.smart_project(angle_limit=math.radians(66), island_margin=0.0008, area_weight=0.0, correct_aspect=True, scale_to_bounds=False)
+    bpy.ops.object.mode_set(mode="OBJECT")
+
+    mat = bpy.data.materials.new(f"M_{obj.name}")
+    mat.use_nodes = True
+    nt = mat.node_tree
+    target = nt.nodes.new("ShaderNodeTexImage")
+    obj.data.materials.clear()
+    obj.data.materials.append(mat)
+
+    cage = _cage_size(source, obj, diag)
+    originals = list(source.data.materials)
+    channels = ["normal", "basecolor", "orm"]
+    if any(_glows(m) for m in originals):
+        channels.append("emissive")
+    images = {}
+    for ch in channels:
+        is_data = ch in ("normal", "orm")
+        for i, m in enumerate(originals):
+            source.data.materials[i] = m if ch == "normal" else m.copy()
+            if ch != "normal":
+                _emit(source.data.materials[i], ch)
+        img = bpy.data.images.new(f"T_{obj.name}_{ch}", size, size, alpha=True, is_data=is_data)
+        img.generated_color = (0.0, 0.0, 0.0, 0.0)
+        target.image = img
+        nt.nodes.active = target
+        source.hide_render = False
+        source.select_set(True)
+        obj.select_set(True)
+        bpy.context.view_layer.objects.active = obj
+        bpy.ops.object.bake(
+            type="NORMAL" if ch == "normal" else "EMIT", use_selected_to_active=True, normal_space="TANGENT",
+            cage_extrusion=cage, max_ray_distance=cage * 2.3,
+            margin=max(8, size // 128), margin_type="EXTEND",
+        )
+        px = np.empty(size * size * 4, dtype=np.float32)
+        img.pixels.foreach_get(px)
+        px = px.reshape(-1, 4)
+        if ch == "normal":
+            px[px[:, 3] <= 0.0, :3] = (0.5, 0.5, 1.0)
+        px[:, 3] = 1.0
+        final = bpy.data.images.new(img.name + "_out", size, size, alpha=False, is_data=is_data)
+        final.pixels.foreach_set(px.ravel())
+        final.update()
+        final.pack()
+        bpy.data.images.remove(img)
+        final.name = f"T_{obj.name}_{ch}"
+        images[ch] = final
+        print(f"[prep] baked {ch}", flush=True)
+    for i, m in enumerate(originals):
+        source.data.materials[i] = m
+
+    nt.nodes.remove(target)
+    bsdf = _principled(mat)
+
+    def tex(ch: str):
+        n = nt.nodes.new("ShaderNodeTexImage")
+        n.image = images[ch]
+        return n.outputs["Color"]
+
+    nt.links.new(tex("basecolor"), bsdf.inputs["Base Color"])
+    split = nt.nodes.new("ShaderNodeSeparateColor")
+    nt.links.new(tex("orm"), split.inputs[0])
+    nt.links.new(split.outputs["Green"], bsdf.inputs["Roughness"])
+    nt.links.new(split.outputs["Blue"], bsdf.inputs["Metallic"])
+    nmap = nt.nodes.new("ShaderNodeNormalMap")
+    nt.links.new(tex("normal"), nmap.inputs["Color"])
+    nt.links.new(nmap.outputs[0], bsdf.inputs["Normal"])
+    if "emissive" in images:
+        nt.links.new(tex("emissive"), bsdf.inputs["Emission Color"])
+        bsdf.inputs["Emission Strength"].default_value = 1.0
+    # The glTF exporter reads occlusion from a group with this name
+    group = bpy.data.node_groups.new("glTF Material Output", "ShaderNodeTree")
+    group.interface.new_socket("Occlusion", in_out="INPUT", socket_type="NodeSocketFloat")
+    extra = nt.nodes.new("ShaderNodeGroup")
+    extra.node_tree = group
+    nt.links.new(split.outputs["Red"], extra.inputs["Occlusion"])
+    return images
+
+
+def _color_mismatch_pct(source, obj, baked_color) -> float | None:
+    """Share of the surface whose colour is clearly not the source's colour at the same place.
+
+    Compares real colours, so it catches smears, missed rays and black spots. None when a source material
+    does not take its colour straight from an image.
+    """
+    import numpy as np
+    from mathutils import Vector
+    from mathutils.bvhtree import BVHTree
+
+    def pixels(img):
+        px = np.empty(img.size[0] * img.size[1] * img.channels, dtype=np.float32)
+        img.pixels.foreach_get(px)
+        return px.reshape(img.size[1], img.size[0], img.channels)[:, :, :3]
+
+    def lookup(px, uv):
+        h, w = px.shape[:2]
+        return px[np.floor(uv[:, 1] * h).astype(int) % h, np.floor(uv[:, 0] * w).astype(int) % w]
+
+    def triangles(mesh):
+        mesh.calc_loop_triangles()
+        n = len(mesh.loop_triangles)
+        vi, li, mi = np.empty(n * 3, dtype=np.int32), np.empty(n * 3, dtype=np.int32), np.empty(n, dtype=np.int32)
+        mesh.loop_triangles.foreach_get("vertices", vi)
+        mesh.loop_triangles.foreach_get("loops", li)
+        mesh.loop_triangles.foreach_get("material_index", mi)
+        co = np.empty(len(mesh.vertices) * 3, dtype=np.float32)
+        mesh.vertices.foreach_get("co", co)
+        uv = np.empty(len(mesh.loops) * 2, dtype=np.float32)
+        mesh.uv_layers.active.uv.foreach_get("vector", uv)
+        return co.reshape(-1, 3), vi.reshape(-1, 3), uv.reshape(-1, 2)[li.reshape(-1, 3)], mi
+
+    source_px = []
+    for m in source.data.materials:
+        links = _principled(m).inputs["Base Color"].links
+        node = links[0].from_node if links else None
+        if node is None or node.type != "TEX_IMAGE" or node.image is None:
+            return None
+        source_px.append(pixels(node.image))
+
+    s_co, s_vi, s_uv, s_mi = triangles(source.data)
+    tree = BVHTree.FromPolygons(s_co.tolist(), s_vi.tolist())
+    co, vi, uvs, _ = triangles(obj.data)
+    tri = co[vi]
+    area = np.linalg.norm(np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]), axis=1)
+    rng = np.random.default_rng(0)
+    count, tries = 10_000, 12
+    pick = rng.choice(len(area), count, p=area / area.sum())
     bary = rng.dirichlet((1.0, 1.0, 1.0), count)[..., None]
-    return (pts[pick] * bary).sum(1), (uvs[pick] * bary).sum(1)
+    pts, shown = (tri[pick] * bary).sum(1), lookup(pixels(baked_color), (uvs[pick] * bary).sum(1))
 
-
-def _uv_slide_p95_pct(source, result, diag: float) -> float:
-    """How far a texture detail moved: 3D distance between a result point and where its UV sat on the source."""
-    import numpy as np
-    from mathutils.kdtree import KDTree
-
-    src_pts, src_uvs = _surface_samples(source, 200_000, 0)
-    tree = KDTree(len(src_uvs))
-    for i, (u, v) in enumerate(src_uvs.tolist()):
-        tree.insert((u, v, 0.0), i)
-    tree.balance()
-    pts, uvs = _surface_samples(result, 10_000, 1)
-    idx = [tree.find((u, v, 0.0))[1] for u, v in uvs.tolist()]
-    return float(np.percentile(np.linalg.norm(src_pts[idx] - pts, axis=1), 95) / diag * 100.0)
+    # Fine texture differs from texel to texel and baking blends neighbours, so accept any colour that lies
+    # between the ones found within a couple of baked texels
+    texel = math.sqrt(area.sum() / 2.0 / (baked_color.size[0] * baked_color.size[1] * 0.5))
+    low, high = np.full((count, 3), np.inf), np.full((count, 3), -np.inf)
+    for t in range(tries):
+        near = pts + (rng.normal(scale=texel * 1.5, size=pts.shape) if t else 0.0)
+        hit_uv, hit_mat = np.empty((count, 2)), np.empty(count, dtype=int)
+        for i, p in enumerate(near.tolist()):
+            loc, _, ti, _ = tree.find_nearest(p)
+            a, b, c = (Vector(s_co[k]) for k in s_vi[ti])
+            e0, e1, e2 = b - a, c - a, loc - a
+            d00, d01, d11, d20, d21 = e0.dot(e0), e0.dot(e1), e1.dot(e1), e2.dot(e0), e2.dot(e1)
+            den = d00 * d11 - d01 * d01
+            v, w = ((d11 * d20 - d01 * d21) / den, (d00 * d21 - d01 * d20) / den) if den > 0.0 else (0.0, 0.0)
+            hit_uv[i] = s_uv[ti, 0] * (1.0 - v - w) + s_uv[ti, 1] * v + s_uv[ti, 2] * w
+            hit_mat[i] = s_mi[ti]
+        for k, px in enumerate(source_px):
+            sel = hit_mat == k
+            found = lookup(px, hit_uv[sel])
+            low[sel], high[sel] = np.minimum(low[sel], found), np.maximum(high[sel], found)
+    off = np.maximum(low - shown, shown - high).max(1)
+    return float((off > 0.12).mean() * 100.0)
 
 
 def main() -> int:
@@ -197,7 +399,16 @@ def main() -> int:
             bpy.data.objects.remove(o, do_unlink=True)
     obj.name = obj.data.name = out_path.stem
 
-    # The untouched source is kept to copy normals from and to measure texture movement against
+    has_uv = obj.data.uv_layers.active is not None
+    for m in obj.data.materials:
+        if _principled(m) is None:
+            sys.stderr.write("ERROR: --input has a material without a standard glTF surface (unlit or missing).\n")
+            return 2
+        if _principled(m).inputs["Alpha"].is_linked:
+            sys.stderr.write(f"ERROR: material {m.name} is see-through, which this script cannot bake.\n")
+            return 2
+
+    # The untouched source is what the textures are baked from and checked against
     source = obj.copy()
     source.data = obj.data.copy()
     bpy.context.scene.collection.objects.link(source)
@@ -216,27 +427,34 @@ def main() -> int:
     bm.free()
 
     bpy.context.view_layer.objects.active = obj
-    if welded_tris > args.target_tris:
+    decimated = welded_tris > args.target_tris
+    if decimated:
         dec = obj.modifiers.new("LOD0", "DECIMATE")
         dec.ratio = args.target_tris / welded_tris
         dec.use_collapse_triangulate = True
         bpy.ops.object.modifier_apply(modifier=dec.name)
-
     for p in obj.data.polygons:
         p.use_smooth = True
-    xfer = obj.modifiers.new("SourceNormals", "DATA_TRANSFER")
-    xfer.object = source
-    xfer.use_loop_data = True
-    xfer.data_types_loops = {"CUSTOM_NORMAL"}
-    xfer.loop_mapping = "POLYINTERP_NEAREST"
-    bpy.ops.object.modifier_apply(modifier=xfer.name)
+
+    mismatch = None
+    baked = decimated and has_uv and _has_image(source.data.materials)
+    if baked:
+        if obj.data.has_custom_normals:
+            bpy.ops.mesh.customdata_custom_splitnormals_clear()
+        images = _bake(source, obj, args.texture_size, diag)
+        mismatch = _color_mismatch_pct(source, obj, images["basecolor"])
+    else:
+        xfer = obj.modifiers.new("SourceNormals", "DATA_TRANSFER")
+        xfer.object = source
+        xfer.use_loop_data = True
+        xfer.data_types_loops = {"CUSTOM_NORMAL"}
+        xfer.loop_mapping = "POLYINTERP_NEAREST"
+        bpy.ops.object.modifier_apply(modifier=xfer.name)
 
     bm = bmesh.new()
     bm.from_mesh(obj.data)
     open_result = _open_edges(bm)
     bm.free()
-    has_uv = obj.data.uv_layers.active is not None
-    slide = _uv_slide_p95_pct(source.data, obj.data, diag) if has_uv else None
     bpy.data.objects.remove(source, do_unlink=True)
 
     # Face the right way, scale, centre and stand on Z = 0
@@ -256,8 +474,8 @@ def main() -> int:
     problems = []
     if open_result > open_welded + 8:
         problems.append(f"TORN_BY_DECIMATION (open edges {open_welded} -> {open_result})")
-    if slide is not None and slide > MAX_UV_SLIDE_P95_PCT:
-        problems.append(f"TEXTURE_SLIDE (p95 {slide:.2f}% of size > {MAX_UV_SLIDE_P95_PCT}%; raise --target-tris)")
+    if mismatch is not None and mismatch > MAX_COLOR_MISMATCH_PCT:
+        problems.append(f"TEXTURE_MISMATCH ({mismatch:.2f}% of the surface shows the wrong colour > {MAX_COLOR_MISMATCH_PCT}%)")
     report = {
         "status": "FAIL" if problems else "OK",
         "problems": problems,
@@ -269,7 +487,8 @@ def main() -> int:
         "open_edges_welded_source": open_welded,
         "open_edges_result": open_result,
         "crumbs_dropped": crumbs,
-        "uv_slide_p95_pct_of_size": None if slide is None else round(slide, 3),
+        "textures_baked": baked,
+        "color_mismatch_pct": None if mismatch is None else round(mismatch, 3),
         "size_m": [round((hi[i] - lo[i]) * scale, 4) for i in range(3)],
     }
     text = json.dumps(report, indent=2, allow_nan=False)

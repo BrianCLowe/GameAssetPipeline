@@ -2,7 +2,7 @@
 """Fail when prop prep tears a model along its UV seams, or Gate 1 misses such a tear.
 
 Needs Blender's Python module (`pip install bpy`, Python 3.13) and takes a few seconds.
-Fix: keep the weld before decimation in scripts/prep_prop.py and TORN_UV_SEAMS in scripts/mesh_qa_inspect.py.
+Fix: keep the weld before decimation and the texture bake in scripts/prep_prop.py, and TORN_UV_SEAMS in scripts/mesh_qa_inspect.py.
 """
 
 from __future__ import annotations
@@ -28,13 +28,33 @@ def make_source(path: Path) -> None:
     tex = bpy.data.textures.new("lumps", "CLOUDS")
     tex.noise_scale = 0.08
     mod = ball.modifiers.new("lumps", "DISPLACE")
-    mod.texture, mod.strength = tex, 0.06
+    mod.texture, mod.strength = tex, 0.03
     bpy.ops.object.modifier_apply(modifier=mod.name)
     bpy.ops.object.shade_smooth()
     bpy.ops.object.mode_set(mode="EDIT")
     bpy.ops.mesh.select_all(action="SELECT")
     bpy.ops.uv.smart_project(island_margin=0.01)
     bpy.ops.object.mode_set(mode="OBJECT")
+    # Coloured spots painted by position, so they run unbroken across seams and any smear shows a wrong colour
+    mat = bpy.data.materials.new("spots")
+    mat.use_nodes = True
+    nt = mat.node_tree
+    bsdf = nt.nodes["Principled BSDF"]
+    out = nt.nodes["Material Output"]
+    coords, cells, glow, tex = (nt.nodes.new(f"ShaderNode{n}") for n in ("TexCoord", "TexVoronoi", "Emission", "TexImage"))
+    cells.inputs["Scale"].default_value = 12.0
+    tex.image = bpy.data.images.new("spots", 2048, 2048)
+    nt.links.new(coords.outputs["Object"], cells.inputs["Vector"])
+    nt.links.new(cells.outputs["Color"], glow.inputs["Color"])
+    nt.links.new(glow.outputs[0], out.inputs["Surface"])
+    ball.data.materials.append(mat)
+    nt.nodes.active = tex
+    bpy.context.scene.render.engine = "CYCLES"
+    bpy.context.scene.cycles.samples = 1
+    bpy.ops.object.bake(type="EMIT", margin=8)
+    tex.image.pack()
+    nt.links.new(tex.outputs["Color"], bsdf.inputs["Base Color"])
+    nt.links.new(bsdf.outputs[0], out.inputs["Surface"])
     bpy.ops.export_scene.gltf(filepath=str(path))
 
 
@@ -76,13 +96,16 @@ def main() -> int:
         make_cup(cup)
         prep = subprocess.run(
             [sys.executable, str(SCRIPTS / "prep_prop.py"), "--input", str(src), "--out", str(good),
-             "--target-tris", str(TARGET_TRIS), "--height-m", "1.5"],
+             "--target-tris", str(TARGET_TRIS), "--height-m", "1.5", "--texture-size", "2048"],
             capture_output=True, text=True,
         )
         errors = []
         if prep.returncode != 0:
             errors.append(f"prep_prop.py exited {prep.returncode}:\n{prep.stdout[-1500:]}{prep.stderr[-1500:]}")
         else:
+            report = json.loads((d / "good_prep_report.json").read_text(encoding="utf-8"))
+            if not report["textures_baked"] or report["color_mismatch_pct"] is None:
+                errors.append(f"prep did not bake and compare the textures: {report}")
             r = gate1(good, d / "g")
             if r["open_boundary_edge_count"] or r["triangle_count"] > TARGET_TRIS or abs(r["size_xyz_m"][2] - 1.5) > 0.001:
                 errors.append(f"prepped model is not closed, on budget and 1.5 m tall: {r['open_boundary_edge_count']} open edges, "

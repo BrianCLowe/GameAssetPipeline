@@ -21,7 +21,7 @@ GameAssetPipeline/
 │   ├── run_tatami_pbr.py                 # Local RTX 4090 Comfy Tatami seamless PBR generator + Data Optics + MaterialCraft handoff
 │   ├── slice_turnaround_upscale.py       # Stage 3 cyclorama turnaround slicer, 4x-UltraSharp upscaler & baseline QA
 │   ├── run_fal_3d.py                     # Paid fal.ai 3D runner (Tripo H3.1 by default), with a spending limit and --resume
-│   ├── prep_prop.py                      # Blender: weld, clean, level and decimate a prop without tearing its UV seams
+│   ├── prep_prop.py                      # Blender: weld, decimate, re-bake and level a prop without tearing or smearing it
 │   ├── blender_launch.py                 # Runs a script inside headless Blender when started from ordinary Python
 │   ├── mesh_qa_inspect.py                # Data Optics (`mesh` / Gate 1): Blender 5.3 topology, PBR mud, AOVs & 2D Ref IoU/Z-calipers
 │   ├── garment_fit_optics.py             # Tier-1 two-sided garment clearance, collar rim gap & cutaway strip module
