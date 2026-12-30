@@ -20,8 +20,7 @@ GameAssetPipeline/
 │   ├── run_flux3_character.py            # Local RTX 4090 FLUX.3 Klein 2K Front & 1-page turnaround generator
 │   ├── run_tatami_pbr.py                 # Local RTX 4090 Comfy Tatami seamless PBR generator + Data Optics + MaterialCraft handoff
 │   ├── slice_turnaround_upscale.py       # Stage 3 cyclorama turnaround slicer, 4x-UltraSharp upscaler & baseline QA
-│   ├── run_local_3d.py                   # Free local image-to-3D (Pixal3D in ComfyUI, one picture or 2-4 views) — the default
-│   ├── run_fal_3d.py                     # Paid fal.ai 3D runner for hero pieces, with a spending limit and --resume
+│   ├── run_fal_3d.py                     # Paid fal.ai 3D runner (Tripo H3.1 by default), with a spending limit and --resume
 │   ├── prep_prop.py                      # Blender: weld, clean, level and decimate a prop without tearing its UV seams
 │   ├── blender_launch.py                 # Runs a script inside headless Blender when started from ordinary Python
 │   ├── mesh_qa_inspect.py                # Data Optics (`mesh` / Gate 1): Blender 5.3 topology, PBR mud, AOVs & 2D Ref IoU/Z-calipers
@@ -104,9 +103,8 @@ Vision models squint at single PNG screenshots and rationalize away subtle seams
 | **`blind_critic.py`** *(Tier 3)* | Final verdict by a zero-history critic | Builder confirmation bias; routes `SHIP` / `FIX_DOWNSTREAM` / `REJECT_UPSTREAM_REROLL` / `ESCALATE_BLIND_CRITIC` (with deterministic `--state-file` max-2-iteration hard stop) |
 
 ```powershell
-# Free local 3D model, then the game-ready version:
-python scripts\run_local_3d.py --image 01_front.png --slug barrel --auto-start-comfy
-python scripts\prep_prop.py --input output\local_3d\barrel\barrel.glb --out output\sm_barrel.glb --target-tris 65000 --height-m 0.9
+# Game-ready version of a generated model, without tearing its UV seams:
+python scripts\prep_prop.py --input output\fal_3d\barrel\tripo\barrel_tripo.glb --out output\sm_barrel.glb --target-tris 65000 --height-m 0.9
 
 # Dry-run fal.ai cost check (zero spend):
 python scripts\run_fal_3d.py --images front.jpg left.jpg back.jpg --slug hero_prop --models tripo_mv --dry-run

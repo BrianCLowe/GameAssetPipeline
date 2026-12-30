@@ -32,17 +32,10 @@ Reusable 3D asset production pipeline tuned for **RTX 4090 (24 GB)**, **ComfyUI 
 
 ## 2. 3D Mesh Generation (Cloud Hero vs. Local RTX 4090)
 
-### Default: Free Local Models via `scripts/run_local_3d.py` (ComfyUI Pixal3D)
+### Default: Tripo H3.1 on fal.ai via `scripts/run_fal_3d.py` (Always Quote Cost First!)
 
-Start here for every prop. It costs nothing, runs in about a minute or two on the RTX 4090, and takes one picture or level front/left/back/right views:
+Use `tripo_mv` (or `tripo` for a symmetric prop from one picture) at `$0.60` a model. Its quality is far ahead of local generation, which is only worth using for throwaway drafts.
 
-```powershell
-python scripts\run_local_3d.py --image 01_front.png --left 02_left.png --back 03_back.png --slug hero_prop --auto-start-comfy
-```
-
-Move to a paid model only for hero pieces, or when the local result misses the concept after one or two seeds. Extra views must be dead level and straight on; studio pictures taken from slightly above cut horizontal slices across the model. The settings inside the script are the proven ones, so do not raise the resolution above `1536` or change the step counts.
-
-### Cloud Hero Models via `scripts/run_fal_3d.py` (Always Quote Cost First!)
 | Model Flag | Endpoint | Est. Cost | Best For |
 | :--- | :--- | :---: | :--- |
 | `tripo` | `tripo3d/h3.1/image-to-3d` | `$0.60` | Symmetric props, turned ornaments, fast hero quality |
@@ -62,7 +55,7 @@ python scripts\run_fal_3d.py --slug hero_prop --resume
 
 The script runs one model unless `--models` names more, and refuses to start above `--max-usd` (default `$1.00`). Raise the limit only after the project owner has agreed the cost.
 
-### Pixal3D Settings Used by `run_local_3d.py`
+### Local Zero-Cost Fallback — ComfyUI Pixal3D bf16 (`1536³`)
 - **Diffusion Model:** `pixal3d_bf16.safetensors` (beats `int8_convrot` on fine relief).
 - **O-Voxel Resolution:** `1536` (do NOT use `2048` — out of training distribution).
 - **RemeshMesh:** `resolution=1280`, `band=1.0`, `fill=40`, `smooth_iters=3`, `qef=False`, `project_back=0.0`.
