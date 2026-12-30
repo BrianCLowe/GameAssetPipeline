@@ -13,10 +13,16 @@ Verified endpoints (schemas read from https://fal.ai/models/<endpoint>/llms.txt)
 
 Usage:
   # Dry run (zero cost, validates inputs + shows estimated cost):
-  python scripts/run_fal_3d.py --image refs/hero_front.jpg --slug hero_prop --models tripo,hunyuan,rodin,meshy --dry-run
+  python scripts/run_fal_3d.py --image refs/hero_front.jpg --slug hero_prop --dry-run
 
-  # Live comparison run (requires credits on fal.ai account):
+  # Live run (requires credits on fal.ai account). Runs one model unless --models names more:
   python scripts/run_fal_3d.py --images front.jpg left.jpg back.jpg --slug hero_prop --models tripo_mv
+
+  # Compare several models, raising the spending limit on purpose:
+  python scripts/run_fal_3d.py --image refs/hero_front.jpg --slug hero_prop --models tripo,hunyuan,rodin,meshy --max-usd 3
+
+  # Collect a paid job after a timeout or crash. Never submits or pays again:
+  python scripts/run_fal_3d.py --slug hero_prop --resume
 """
 
 from __future__ import annotations
@@ -32,7 +38,7 @@ import time
 import urllib.parse
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import httpx
 from dotenv import dotenv_values
@@ -45,6 +51,7 @@ ENV_CANDIDATES = [
     PIPELINE_ROOT / ".env",
 ]
 DEFAULT_OUT_ROOT = Path.cwd() / "output" / "fal_3d"
+DEFAULT_MAX_USD = 1.0
 _SAFE_SLUG_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 
@@ -328,6 +335,14 @@ def _preview_extension_from_url(url: str) -> str:
     return ".png"
 
 
+def saved_request_id(model_dir: Path) -> str | None:
+    """Request ID of the paid job last submitted from this folder, if any."""
+    try:
+        return json.loads((model_dir / "request.json").read_text(encoding="utf-8")).get("request_id") or None
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
 def run_single_model(
     spec: ModelSpec,
     image_url: str,
@@ -335,7 +350,9 @@ def run_single_model(
     symmetry: str,
     image_urls: list[str] | None = None,
     timeout_s: float = 900.0,
+    resume_request_id: str | None = None,
 ) -> dict[str, Any]:
+    """Submit one paid job, or collect `resume_request_id` without submitting, then download the model."""
     import fal_client
 
     if not math.isfinite(timeout_s) or timeout_s <= 0.0:
@@ -343,16 +360,20 @@ def run_single_model(
 
     model_dir = out_dir / spec.key
     model_dir.mkdir(parents=True, exist_ok=True)
-    args = build_arguments(spec.key, image_url, symmetry=symmetry, image_urls=image_urls)
     t0 = time.monotonic()
 
     # Dedicated SyncClient per worker avoids unsynchronized lazy initialization of fal_client.sync_client._client
     client = fal_client.SyncClient()
     try:
-        print(f"[{spec.key}] Submitting to {spec.endpoint_id} ...")
         try:
-            # Submit once via queue API and immediately record request_id so we never double-submit.
-            handler = client.submit(spec.endpoint_id, arguments=args)
+            if resume_request_id:
+                print(f"[{spec.key}] Resuming request_id={resume_request_id} (no new charge) ...")
+                handler = client.get_handle(spec.endpoint_id, resume_request_id)
+            else:
+                args = build_arguments(spec.key, image_url, symmetry=symmetry, image_urls=image_urls)
+                print(f"[{spec.key}] Submitting to {spec.endpoint_id} ...")
+                # Submit once via queue API and immediately record request_id so we never double-submit.
+                handler = client.submit(spec.endpoint_id, arguments=args)
         except Exception as exc:
             err_text = str(exc)
             status = getattr(getattr(exc, "response", None), "status_code", None)
@@ -372,15 +393,16 @@ def run_single_model(
             }
 
         request_id = handler.request_id
-        submit_meta = {
-            "model": spec.key,
-            "endpoint_id": spec.endpoint_id,
-            "request_id": request_id,
-            "submitted_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-            "arguments": args,
-        }
-        (model_dir / "request.json").write_text(json.dumps(submit_meta, indent=2, allow_nan=False), encoding="utf-8")
-        print(f"[{spec.key}] Queued request_id={request_id}")
+        if not resume_request_id:
+            submit_meta = {
+                "model": spec.key,
+                "endpoint_id": spec.endpoint_id,
+                "request_id": request_id,
+                "submitted_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "arguments": args,
+            }
+            (model_dir / "request.json").write_text(json.dumps(submit_meta, indent=2, allow_nan=False), encoding="utf-8")
+            print(f"[{spec.key}] Queued request_id={request_id}")
 
         try:
             completed = False
@@ -490,9 +512,67 @@ def run_single_model(
     }
 
 
+def run_models(selected: list[ModelSpec], job: Callable[[ModelSpec], dict[str, Any]]) -> list[dict[str, Any]]:
+    """Run `job` for every model in parallel and return the results in the order the models were given."""
+    results: list[dict[str, Any]] = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(selected)) as pool:
+        fut_to_spec = {pool.submit(job, spec): spec for spec in selected}
+        for fut in concurrent.futures.as_completed(fut_to_spec):
+            spec = fut_to_spec[fut]
+            try:
+                results.append(fut.result())
+            except Exception as exc:
+                print(f"[{spec.key}] Unexpected worker error: {exc}", file=sys.stderr)
+                results.append(
+                    {
+                        "model": spec.key,
+                        "label": spec.label,
+                        "endpoint_id": spec.endpoint_id,
+                        "status": "worker_error",
+                        "error": str(exc),
+                    }
+                )
+
+    order = [spec.key for spec in selected]
+    return sorted(results, key=lambda r: order.index(r["model"]))
+
+
+def print_results(results: list[dict[str, Any]]) -> None:
+    print("\n=== SUMMARY ===")
+    for r in results:
+        print(
+            f"  {r['model']:8s} | {r['status']:12s} | req={r.get('request_id', '-')} | "
+            f"{r.get('elapsed_s', 0)}s | {r.get('glb_mb', 0)} MB | {r.get('glb_path') or r.get('error', '')}"
+        )
+
+
+def resume_paid_jobs(args: argparse.Namespace, out_dir: Path, has_key: bool) -> int:
+    """Collect jobs whose request ID was saved by an earlier run. Never submits, so it never charges."""
+    wanted = [m.strip().lower() for m in args.models.split(",") if m.strip()] if args.models else list(MODELS)
+    unknown = [m for m in wanted if m not in MODELS]
+    if unknown:
+        print(f"ERROR: Unknown model key(s): {', '.join(unknown)}. Valid: {', '.join(MODELS)}", file=sys.stderr)
+        return 2
+    saved = {k: rid for k in dict.fromkeys(wanted) if (rid := saved_request_id(out_dir / k))}
+    if not saved:
+        print(f"ERROR: No saved paid job found under {out_dir}. Nothing was submitted.", file=sys.stderr)
+        return 2
+    if not has_key:
+        print("ERROR: Fal credentials are Absent. Configure FAL_KEY before resuming.", file=sys.stderr)
+        return 2
+    results = run_models(
+        [MODELS[k] for k in saved],
+        lambda spec: run_single_model(
+            spec, "", out_dir, args.symmetry, timeout_s=args.timeout, resume_request_id=saved[spec.key]
+        ),
+    )
+    print_results(results)
+    return 0 if all(r["status"] == "ok" for r in results) else 1
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run fal.ai Image-to-3D / Multiview-to-3D generations.")
-    img_grp = parser.add_mutually_exclusive_group(required=True)
+    img_grp = parser.add_mutually_exclusive_group()
     img_grp.add_argument("--image", help="Path to single local reference image (JPG/PNG/WEBP).")
     img_grp.add_argument(
         "--images",
@@ -502,8 +582,9 @@ def main() -> int:
     parser.add_argument("--slug", required=True, help="Output folder/file slug (e.g., gilded_knight).")
     parser.add_argument(
         "--models",
-        default="tripo,hunyuan,rodin,meshy",
-        help=f"Comma-separated model keys from: {', '.join(MODELS.keys())}",
+        default=None,
+        help="Comma-separated model keys; each one is a separate charge. "
+        f"Default: tripo_mv with --images, tripo with --image. Keys: {', '.join(MODELS.keys())}",
     )
     parser.add_argument(
         "--symmetry",
@@ -513,11 +594,38 @@ def main() -> int:
     )
     parser.add_argument("--out-root", default=str(DEFAULT_OUT_ROOT), help="Output root directory.")
     parser.add_argument("--timeout", type=float, default=900.0, help="Per-model queue polling timeout in seconds (default: 900.0).")
+    parser.add_argument(
+        "--max-usd",
+        type=float,
+        default=DEFAULT_MAX_USD,
+        help=f"Refuse to start when the estimated total is higher than this (default: {DEFAULT_MAX_USD:.2f}).",
+    )
+    rerun_grp = parser.add_mutually_exclusive_group()
+    rerun_grp.add_argument(
+        "--resume",
+        action="store_true",
+        help="Collect the job already paid for under --slug instead of submitting a new one (needs no images).",
+    )
+    rerun_grp.add_argument(
+        "--pay-again",
+        action="store_true",
+        help="Submit a new paid job even though --slug already has one; replaces its saved result.",
+    )
     parser.add_argument("--dry-run", action="store_true", help="Validate setup and print estimated cost without calling fal.")
     args = parser.parse_args()
 
     if not math.isfinite(args.timeout) or args.timeout <= 0.0:
         print(f"ERROR: --timeout must be finite and > 0, got {args.timeout}", file=sys.stderr)
+        return 2
+
+    if not math.isfinite(args.max_usd) or args.max_usd < 0.0:
+        print(f"ERROR: --max-usd must be finite and >= 0, got {args.max_usd}", file=sys.stderr)
+        return 2
+    if args.resume and (args.image or args.images or args.dry_run):
+        print("ERROR: --resume collects an existing job; do not pass images or --dry-run with it.", file=sys.stderr)
+        return 2
+    if not args.resume and not (args.image or args.images):
+        print("ERROR: pass --image or --images (or --resume to collect a paid job).", file=sys.stderr)
         return 2
 
     if args.slug in (".", "..") or not _SAFE_SLUG_RE.fullmatch(args.slug):
@@ -528,6 +636,10 @@ def main() -> int:
         return 2
 
     has_key = load_fal_env()
+
+    out_dir = Path(args.out_root) / args.slug
+    if args.resume:
+        return resume_paid_jobs(args, out_dir, has_key)
 
     raw_images: list[str] = list(args.images) if args.images else [args.image]
 
@@ -542,7 +654,8 @@ def main() -> int:
         image_paths.append(p)
     image_path = image_paths[0]
 
-    selected_keys = list(dict.fromkeys(m.strip().lower() for m in args.models.split(",") if m.strip()))
+    models_arg = args.models if args.models is not None else ("tripo_mv" if len(image_paths) > 1 else "tripo")
+    selected_keys = list(dict.fromkeys(m.strip().lower() for m in models_arg.split(",") if m.strip()))
     if not selected_keys:
         print(f"ERROR: --models cannot be empty. Valid: {', '.join(MODELS.keys())}", file=sys.stderr)
         return 2
@@ -560,7 +673,6 @@ def main() -> int:
 
     selected = [MODELS[k] for k in selected_keys]
     total_usd = sum(m.estimated_usd for m in selected)
-    out_dir = Path(args.out_root) / args.slug
 
     print(f"FAL_KEY: {'Present' if has_key else 'Absent'}")
     if len(image_paths) == 1:
@@ -575,7 +687,23 @@ def main() -> int:
     print("Models :")
     for m in selected:
         print(f"  - {m.key:8s} | {m.endpoint_id:42s} | ~${m.estimated_usd:.3f} ({m.pricing_note})")
-    print(f"Estimated total: ~${total_usd:.2f}")
+    print(f"Estimated total: ~${total_usd:.2f} (limit ${args.max_usd:.2f})")
+
+    if total_usd > args.max_usd + 1e-9:
+        print(
+            f"ERROR: Estimated ${total_usd:.2f} is over the ${args.max_usd:.2f} limit. "
+            f"Nothing was submitted. Name fewer --models, or pass --max-usd {math.ceil(total_usd * 100) / 100:.2f} once the cost is agreed.",
+            file=sys.stderr,
+        )
+        return 2
+    already_paid = [k for k in selected_keys if (out_dir / k / "request.json").exists()]
+    if already_paid and not args.pay_again:
+        print(
+            f"ERROR: {out_dir} already has a paid job for: {', '.join(already_paid)}. Nothing was submitted. "
+            "Use --resume to collect it, a new --slug, or --pay-again to replace it.",
+            file=sys.stderr,
+        )
+        return 2
 
     if args.dry_run:
         # Validate SDK import + schema payloads without making any network calls.
@@ -614,29 +742,10 @@ def main() -> int:
                 pass
     uploaded_url = uploaded_urls[0]
 
-    results: list[dict[str, Any]] = []
-    with concurrent.futures.ThreadPoolExecutor(max_workers=len(selected)) as pool:
-        fut_to_spec = {
-            pool.submit(run_single_model, spec, uploaded_url, out_dir, args.symmetry, uploaded_urls, args.timeout): spec
-            for spec in selected
-        }
-        for fut in concurrent.futures.as_completed(fut_to_spec):
-            spec = fut_to_spec[fut]
-            try:
-                results.append(fut.result())
-            except Exception as exc:
-                print(f"[{spec.key}] Unexpected worker error: {exc}", file=sys.stderr)
-                results.append(
-                    {
-                        "model": spec.key,
-                        "label": spec.label,
-                        "endpoint_id": spec.endpoint_id,
-                        "status": "worker_error",
-                        "error": str(exc),
-                    }
-                )
-
-    results.sort(key=lambda r: selected_keys.index(r["model"]))
+    results = run_models(
+        selected,
+        lambda spec: run_single_model(spec, uploaded_url, out_dir, args.symmetry, uploaded_urls, args.timeout),
+    )
     summary = {
         "slug": args.slug,
         "image": str(image_path),
@@ -648,12 +757,7 @@ def main() -> int:
     }
     summary_path = out_dir / "summary.json"
     summary_path.write_text(json.dumps(summary, indent=2, allow_nan=False), encoding="utf-8")
-    print("\n=== SUMMARY ===")
-    for r in results:
-        print(
-            f"  {r['model']:8s} | {r['status']:12s} | req={r.get('request_id', '-')} | "
-            f"{r.get('elapsed_s', 0)}s | {r.get('glb_mb', 0)} MB | {r.get('glb_path') or r.get('error', '')}"
-        )
+    print_results(results)
     print(f"Summary saved: {summary_path}")
     return 0 if all(r["status"] == "ok" for r in results) else 1
 

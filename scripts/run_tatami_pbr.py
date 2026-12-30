@@ -410,10 +410,11 @@ def queue_and_collect(
             outputs = entry.get("outputs") or {}
             saved: dict[str, Path] = {}
             for nid, dest in node_to_dest.items():
-                imgs = (outputs.get(nid) or {}).get("images") or []
-                if not imgs:
-                    raise RuntimeError(f"Node {nid} produced no images in outputs: {list(outputs.keys())}")
-                info = imgs[0]
+                # Image nodes list files under "images", 3D nodes under "3d"
+                files = [f for v in (outputs.get(nid) or {}).values() if isinstance(v, list) for f in v]
+                info = next((f for f in files if isinstance(f, dict) and f.get("filename")), None)
+                if info is None:
+                    raise RuntimeError(f"Node {nid} produced no files in outputs: {json.dumps(outputs)[:2000]}")
                 qs = urlencode({
                     "filename": info["filename"],
                     "subfolder": info.get("subfolder", ""),
