@@ -15,6 +15,7 @@ import tempfile
 from pathlib import Path
 
 SCRIPTS = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(SCRIPTS))
 TARGET_TRIS = 9000
 
 
@@ -71,6 +72,29 @@ def make_torn(source: Path, path: Path) -> None:
     bpy.ops.export_scene.gltf(filepath=str(path))
 
 
+def overlapping_after_tidy() -> tuple[int, int]:
+    """Faces sharing texels before and after prep's UV step, on a grid whose UVs are folded in half."""
+    import bpy
+    import numpy as np
+    from prep_prop import _overlapping_faces, _tidy_uvs
+
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    bpy.ops.mesh.primitive_grid_add(x_subdivisions=8, y_subdivisions=8)
+    obj = bpy.context.object
+    mod = obj.modifiers.new("t", "TRIANGULATE")
+    bpy.ops.object.modifier_apply(modifier=mod.name)
+    for loop in obj.data.uv_layers.active.uv:
+        loop.vector.x = min(loop.vector.x, 1.0 - loop.vector.x)
+
+    def count() -> int:
+        uv = np.array([loop.vector[:] for loop in obj.data.uv_layers.active.uv]).reshape(-1, 3, 2)
+        return int(_overlapping_faces(uv, 512, np.ones(len(uv), dtype=bool)).sum())
+
+    before = count()
+    _tidy_uvs(obj, 512)
+    return before, count()
+
+
 def make_cup(path: Path) -> None:
     import bpy
 
@@ -112,6 +136,9 @@ def main() -> int:
                               f"{r['triangle_count']} tris, {r['size_xyz_m']}")
         if not any(f.startswith("TORN_UV_SEAMS") for f in gate1(torn, d / "t")["flags"]):
             errors.append("Gate 1 did not flag a torn model")
+        before, after = overlapping_after_tidy()
+        if not before or after:
+            errors.append(f"prep left faces sharing the same texels: {before} before, {after} after")
         if gate1(cup, d / "c")["torn_seam_edge_count"]:
             errors.append("Gate 1 called the open rim of a cup a tear")
     if errors:

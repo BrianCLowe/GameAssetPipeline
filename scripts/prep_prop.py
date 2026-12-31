@@ -194,6 +194,61 @@ def _cage_sizes(source, obj, diag: float) -> tuple[float, float]:
     )
 
 
+def _overlapping_faces(uv, size: int, active):
+    """Triangles that land on texels an earlier triangle already uses. `uv` is (faces, 3, 2) in 0..1."""
+    import numpy as np
+
+    used = np.zeros((size, size), dtype=bool)
+    bad = np.zeros(len(uv), dtype=bool)
+    pts = uv * size - 0.5
+    for t in np.flatnonzero(active):
+        a, b, c = pts[t]
+        x0, y0 = np.maximum(np.ceil(pts[t].min(0)).astype(int), 0)
+        x1, y1 = np.minimum(np.floor(pts[t].max(0)).astype(int), size - 1)
+        den = (b[1] - c[1]) * (a[0] - c[0]) + (c[0] - b[0]) * (a[1] - c[1])
+        if x1 < x0 or y1 < y0 or abs(den) < 1e-9:
+            continue
+        x, y = np.meshgrid(np.arange(x0, x1 + 1), np.arange(y0, y1 + 1))
+        u = ((b[1] - c[1]) * (x - c[0]) + (c[0] - b[0]) * (y - c[1])) / den
+        v = ((c[1] - a[1]) * (x - c[0]) + (a[0] - c[0]) * (y - c[1])) / den
+        inside = (u > 1e-3) & (v > 1e-3) & (u + v < 1.0 - 1e-3)
+        block = used[y0 : y1 + 1, x0 : x1 + 1]
+        bad[t] = bool((inside & block).any())
+        if not bad[t]:
+            block |= inside
+    return bad
+
+
+def _tidy_uvs(obj, size: int) -> int:
+    """Give faces that share texels with others their own UV islands, pack tightly, and return how many there were.
+
+    Smart UV Project can fold an island over itself (nostril rims, ears, hair), and then one place bakes over
+    the other. It also packs very loosely when there are many small islands: on a rough 65,000-triangle test
+    shape, a fixed gap of 4 pixels used 32% of the texture instead of 8%. Expects triangles only.
+    """
+    import bpy
+    import numpy as np
+
+    n = len(obj.data.polygons)
+    layer = obj.data.uv_layers.active.uv
+    uv = np.empty(n * 6, dtype=np.float32)
+    layer.foreach_get("vector", uv)
+    uv = uv.reshape(n, 3, 2).astype(float)
+    level = np.zeros(n, dtype=int)
+    active = np.ones(n, dtype=bool)
+    while active.any():  # ends: the first active triangle never overlaps
+        active = _overlapping_faces(uv, size, active)
+        level[active] += 1
+    uv[:, :, 0] += level[:, None] * 2.0  # moved apart, so packing sees separate islands
+    layer.foreach_set("vector", uv.astype(np.float32).ravel())
+    bpy.ops.object.mode_set(mode="EDIT")
+    bpy.ops.mesh.select_all(action="SELECT")
+    bpy.ops.uv.select_all(action="SELECT")
+    bpy.ops.uv.pack_islands(rotate=True, scale=True, margin_method="FRACTION", margin=4 / size, shape_method="CONCAVE")
+    bpy.ops.object.mode_set(mode="OBJECT")
+    return int((level > 0).sum())
+
+
 def _bake(source, obj, size: int, diag: float) -> dict:
     """New UV layout on `obj`, then bake the source's channels into one glTF material. Returns the images."""
     import bpy
@@ -214,6 +269,8 @@ def _bake(source, obj, size: int, diag: float) -> dict:
     bpy.ops.mesh.select_all(action="SELECT")
     bpy.ops.uv.smart_project(angle_limit=math.radians(66), island_margin=0.0008, area_weight=0.0, correct_aspect=True, scale_to_bounds=False)
     bpy.ops.object.mode_set(mode="OBJECT")
+    moved = _tidy_uvs(obj, size)
+    print(f"[prep] gave {moved} overlapping faces their own UV islands", flush=True)
 
     mat = bpy.data.materials.new(f"M_{obj.name}")
     mat.use_nodes = True
@@ -224,10 +281,11 @@ def _bake(source, obj, size: int, diag: float) -> dict:
 
     tight, wide = _cage_sizes(source, obj, diag)
     originals = list(source.data.materials)
-    channels = ["normal", "basecolor", "orm"]
+    channels = ["basecolor", "orm", "normal"]
     if any(_glows(m) for m in originals):
         channels.append("emissive")
     images = {}
+    hit = None
     for ch in channels:
         is_data = ch in ("normal", "orm")
         for i, m in enumerate(originals):
@@ -252,7 +310,10 @@ def _bake(source, obj, size: int, diag: float) -> dict:
             img.pixels.foreach_get(px)
             layers.append(px.reshape(-1, 4))
             bpy.data.images.remove(img)
-        hit, px = layers[0][:, 3] > 0.0, layers[1]
+        # A normal bake fills missed rays with a flat normal and full alpha, so only the colour bake shows the misses
+        if hit is None:
+            hit = layers[0][:, 3] > 0.0
+        px = layers[1]
         px[hit] = layers[0][hit]
         # Unused texture space gets a neutral fill, so distant mips do not darken towards black
         empty = px[:, 3] <= 0.0
