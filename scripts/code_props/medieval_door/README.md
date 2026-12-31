@@ -10,6 +10,15 @@ python check.py out/door
 python render.py --out out/door --views front,handle
 ```
 
+For more realistic wood close up, give it a seamless oak from `scripts/run_tatami_pbr.py` (one continuous board, grain
+vertical). The script keeps its own growth rings, cracks, wear and rust and takes the pores and fibres from the tile:
+
+```
+python build.py --out out/door_tatami --wood-tile <folder with *_baseColor, *_height, *_roughness> --tile-width .42 --tile-tint .9
+```
+
+Give several folders to vary the boards. Straight, clean grain works best; tool marks across the grain look like plaster.
+
 - `geometry.py`: dimensions (`P`) and every part. Change them with `--set`, for example `--set width=1.4 --set arch_rise=0`.
 - `surfaces.py`: wood and iron. Colour, roughness and height are computed per texel from the 3D position, and the normal map comes from the height in real metres.
 - `build.py`: UV packing, occlusion and edge masks, textures, export.

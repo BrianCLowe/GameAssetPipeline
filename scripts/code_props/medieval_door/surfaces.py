@@ -1,6 +1,7 @@
 """Wood and iron surfaces computed per texel from the door's own 3D position."""
 import math, numpy as np
 from numba import njit, prange
+TALL = 2.4      # wood tiles are stretched this much along the grain, which reads as longer fibres
 F = dict(fastmath=True, cache=True)
 
 @njit(inline='always')
@@ -48,6 +49,12 @@ def samp(im, u, v):
     i = int(u); j = int(v); a = u-i; b = v-j
     return (im[j,i]*(1-a)+im[j,i+1]*a)*(1-b)+(im[j+1,i]*(1-a)+im[j+1,i+1]*a)*b
 
+@njit(inline='always')
+def wrap(im, u, v):      # bilinear lookup in a repeating tile; u, v in tiles
+    n = im.shape[0]; u = (u-math.floor(u))*n; v = (v-math.floor(v))*n
+    i = int(u); j = int(v); a = u-i; b = v-j; i %= n; j %= n; i2 = (i+1) % n; j2 = (j+1) % n
+    return (im[j,i]*(1-a)+im[j,i2]*a)*(1-b)+(im[j2,i]*(1-a)+im[j2,i2]*a)*b
+
 @njit(parallel=True, **F)
 def raster(res, tris, pos, loc, pid, tid, P3, L3, N):
     # texel-centre rasteriser: one thread per horizontal band
@@ -71,7 +78,7 @@ def raster(res, tris, pos, loc, pid, tid, P3, L3, N):
                             L3[y,x,c] = w0*loc[t,0,c]+w1*loc[t,1,c]+w2*loc[t,2,c]
 
 @njit(**F)
-def wood(x, d, z, s, hw, L, tone, knots, wx, wd, wz, ao, edge, stain, near, front, fq, out):
+def wood(x, d, z, s, hw, L, tone, knots, wx, wd, wz, ao, edge, stain, near, front, fq, tile, tw, out):
     # x across, d depth, z along the grain
     drift = .05*pn(z*.7, s, 1.5)+.012*pn(z*2.6, s, 7.7)
     px = hw*1.1*math.sin(s*12.9)+drift; py = -(.035+.05*abs(math.sin(s*7.7)))*(1 if math.sin(s*3) > 0 else -1)
@@ -120,7 +127,23 @@ def wood(x, d, z, s, hw, L, tone, knots, wx, wd, wz, ao, edge, stain, near, fron
     c = c*(1-k*.55)+gold*k*.55
     lm = min(1., late*ringv*.85); c = c*(1-lm)+dark*lm*1.25
     c = c*(1-pores*.55)*(1-spl*.45)*(1+.38*fib)
-    wea = ss(-.12, .42, fbm(wx*2.6+s, wd*3, wz*1.8, 4)+.12*fib+.28*(late-.3)+.18*(wz-.9))*.78     # sun-bleached ridges
+    if tw > 0:        # photographic grain from a tile, bent round the knots, a different patch for every board
+        gx = x+(d if d > 0 else -d)*(1 if x > 0 else -1)      # carries on round the edges of the board
+        for q in range(knots.shape[0]):
+            kx, kz, kr = knots[q]; dx = x-kx
+            gx -= 1.2*kr*math.exp(-((z-kz)/(3.*kr))**2-abs(dx)/(3.*kr))*math.tanh(dx/(.5*kr))
+        im = tile[int(s*37.7) % tile.shape[0]]
+        a = gx/tw*(1 if math.sin(s*5.1) > 0 else -1)+s*.377; b = (z+drift*.3)/(tw*TALL)+s*.713
+        m = ss(-.06, .06, pn(z*1.7, s, 4.4)+.25*pn(gx*30, z*3, s)); q = np.zeros(5)     # swap between two patches so no figure repeats up the board
+        for i in range(5):
+            if m < 1: q[i] += (1-m)*wrap(im[i], a, b)
+            if m > 0: q[i] += m*wrap(im[i], a+.43, b+.37)
+        t0, t1, t2, th, tr = q
+        # the script's growth rings still shape the board; the tile supplies pores and fibres
+        g = (c[0]+c[1]+c[2])/.36; g = .30+.70*g
+        c = np.array((t0, t1, t2))*g*(1-kn)+c*kn
+        h = .00020*th+.00050*(late*ringv-.26)+.00025*fib2-.0032*crack-.0008*hair+adze-.0016*dent+.0007*kn-.0004*damp*(th*.3+.5)
+    wea = ss(-.12, .42, fbm(wx*2.6+s, wd*3, wz*1.8, 4)+.12*fib+.28*(late-.3)+.18*(wz-.9))*(.78 if tw <= 0 else .34)     # sun-bleached ridges
     c = c*(1-wea)+grey*wea*(.80+.35*fib2+.55*fib-.38*late)
     c = c*(1-kn*.62)+np.array((.052, .024, .011))*kn*.62
     c = c*tone
@@ -134,6 +157,7 @@ def wood(x, d, z, s, hw, L, tone, knots, wx, wd, wz, ao, edge, stain, near, fron
     gr = (1-ss(.15, .85, ao+.22*fbm(wx*14, wd*14, wz*14, 3))); c = c*(1-gr*.62)
     ck = max(crack, hair*.8); c = c*(1-ck*.86)
     ro = .74+.10*fib2+.09*pores-.10*late*(1-wea)+.10*wea-.13*damp+.14*ck
+    if tw > 0: ro += (tr-.5)*.5
     out[0], out[1], out[2] = c[0], c[1], c[2]; out[3] = min(.97, max(.4, ro)); out[4] = 0.; out[5] = h
 
 @njit(**F)
@@ -159,7 +183,7 @@ def iron(x, d, z, s, wx, wd, wz, ao, edge, od, out):
     out[0], out[1], out[2] = c[0], c[1], c[2]; out[3] = min(.95, max(.22, ro)); out[4] = met; out[5] = h
 
 @njit(parallel=True, **F)
-def shade(tid, P3, L3, ao, edge, kind, seed, hw, Ln, tone, knots, near, stain, x_off, px, oidx, odist, fq, out):
+def shade(tid, P3, L3, ao, edge, kind, seed, hw, Ln, tone, knots, near, stain, x_off, px, oidx, odist, fq, tile, tw, out):
     H, W = tid.shape
     for y in prange(H):
         o = np.zeros(6)
@@ -170,7 +194,7 @@ def shade(tid, P3, L3, ao, edge, kind, seed, hw, Ln, tone, knots, near, stain, x
             if kind[t] == 0:
                 fr = 1. if wd > .017 else 0.; u = (wx-x_off+.05)/px; v = wz/px
                 st = samp(stain, u, v) if fr > 0 else 0.; ne = samp(near, u, v) if fr > 0 else 0.
-                wood(lx, ld, lz, seed[t], hw[t], Ln[t], tone[t], knots[t], wx, wd, wz, ao[y,x], edge[y,x], st, ne, fr, fq[t], o)
+                wood(lx, ld, lz, seed[t], hw[t], Ln[t], tone[t], knots[t], wx, wd, wz, ao[y,x], edge[y,x], st, ne, fr, fq[t], tile, tw, o)
             elif kind[t] == 1:
                 od = 1.
                 if oidx[t] >= 0: od = samp(odist[oidx[t]], (lx+.15)/.0005, (lz+.25)/.0005)

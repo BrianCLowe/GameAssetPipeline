@@ -13,6 +13,9 @@ ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDe
 ap.add_argument('--out', required=True); ap.add_argument('--res', type=int, default=4096, help='texture size')
 ap.add_argument('--mask-res', type=int, default=2048, help='size of the occlusion and edge bake (the slow part)')
 ap.add_argument('--set', action='append', default=[], metavar='NAME=VALUE', help='change a dimension from geometry.P')
+ap.add_argument('--wood-tile', nargs='+', help='one or more folders, each with a seamless *_baseColor, *_height and *_roughness set (grain vertical); each board takes its fine grain from one of them')
+ap.add_argument('--tile-width', type=float, default=.6, help='real width of that tile in metres')
+ap.add_argument('--tile-tint', type=float, default=.5, help='0 keeps the tile colour, 1 pulls its average to the oak of the script')
 args = ap.parse_args(); RES, OUT, BR = args.res, os.path.abspath(args.out), args.mask_res; os.makedirs(OUT, exist_ok=True)
 for kv in args.set:
     k, v = kv.split('=', 1)
@@ -175,9 +178,30 @@ for i, p in enumerate(parts):
     if p.kind == WOOD:
         tone[i] = rk.uniform(.62, 1.22) if p.scale == 1 else .35
         for q in range(rk.integers(1, 4) if p.scale == 1 else 0): knots[i, q] = rk.uniform(-.8, .8)*p.hw, rk.uniform(.08, .92)*p.L, rk.uniform(.007, .015)
+tile, tw = np.zeros((1, 5, 2, 2), np.float32), 0.
+if args.wood_tile:
+    n = max(64, int(round(args.tile_width*RES/W)))      # shrink to the texture's own density first, so nothing aliases
+    def load(folder, kind):
+        f = sorted(x for x in os.listdir(folder) if x.endswith(f'_{kind}.png'))
+        if not f: ap.error(f'no *_{kind}.png in {folder}')
+        a = np.asarray(Image.open(os.path.join(folder, f[0]))); a = a.astype(np.float32)/(255 if a.dtype == np.uint8 else 65535)
+        return a[..., None] if a.ndim == 2 else a[..., :3]
+    def shrink(a):       # wrap the edges first so the tile stays seamless
+        pad = a.shape[0]//16; m = round(pad*n/a.shape[0]); big = np.pad(a, ((pad, pad), (pad, pad), (0, 0)), 'wrap')
+        return np.stack([np.asarray(Image.fromarray(np.ascontiguousarray(big[..., k])).resize((n+2*m, n+2*m), Image.LANCZOS))[m:m+n, m:m+n] for k in range(a.shape[-1])])
+    tiles = []
+    for folder in args.wood_tile:
+        lin = load(folder, 'baseColor'); lin = shrink(np.where(lin <= .04045, lin/12.92, ((lin+.055)/1.055)**2.4).astype(np.float32))
+        blur = np.stack([ndi.gaussian_filter(k, n*.09, mode='wrap') for k in lin]); mean = lin.mean((1, 2))[:, None, None]
+        lin = lin*(mean/blur)**.6*(1+args.tile_tint*(np.array((.125, .085, .054))[:, None, None]/mean-1))     # even out blotches that would show the repeat
+        hh = shrink(load(folder, 'height'))[0]; hh = hh-ndi.gaussian_filter(hh, n*.03, mode='wrap'); hh /= hh.std()+1e-6
+        rr = shrink(load(folder, 'roughness'))[0]; rr = .5+(rr-rr.mean())/(rr.std()+1e-6)*.12
+        tiles.append(np.concatenate([np.clip(lin, .002, 1), np.clip(hh, -4, 4)[None], np.clip(rr, 0, 1)[None]]).astype(np.float32)[:, ::-1])
+        log('wood tile', folder, n, 'px, mean colour', mean.ravel().round(3))
+    tile = np.stack(tiles); tw = args.tile_width
 out = np.zeros((RES, RES, 6), np.float32)
 tex.shade(tid, P3, L3, ao.astype(np.float32), edge.astype(np.float32), np.array([p.kind for p in parts]), np.array([p.seed for p in parts], float), np.array([p.hw for p in parts], float),
-    np.array([p.L for p in parts], float), tone, knots, near.astype(np.float32), stain.astype(np.float32), x_off, px, np.array(oidx), np.array(outl), .38*RES/W*np.array([p.scale for p in parts]), out)   # fq: finest grain the texture can hold without rippling
+    np.array([p.L for p in parts], float), tone, knots, near.astype(np.float32), stain.astype(np.float32), x_off, px, np.array(oidx), np.array(outl), .38*RES/W*np.array([p.scale for p in parts]), tile, tw, out)   # fq: finest grain the texture can hold without rippling
 log('shaded')
 mask = tid >= 0; _, (iy, ix) = ndi.distance_transform_edt(~mask, return_indices=True)
 # height is in metres and a texel's real size is known, so the slopes are physical
