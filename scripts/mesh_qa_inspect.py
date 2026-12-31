@@ -457,7 +457,8 @@ def count_torn_seam_edges(bm: bmesh.types.BMesh) -> int:
     """Count open edges that run alongside another open edge: the two sides of a crack.
 
     Decimating a mesh whose vertices are still split along UV seams pulls the sides apart. The open
-    rim of a cup, hem or card has no second rim within half an edge length, so it is not counted.
+    rim of a cup or hem has no second rim within half an edge length, so it is not counted. Neither are the two
+    rims of a narrow strip or card, which are joined by the faces between them.
     """
     rims = [e for e in bm.edges if e.is_boundary]
     if len(rims) < 2:
@@ -472,9 +473,9 @@ def count_torn_seam_edges(bm: bmesh.types.BMesh) -> int:
     for e in rims:
         a, b = e.verts
         mid = (a.co + b.co) * 0.5
+        joined = {v for w in e.link_faces[0].verts for f in w.link_faces for v in f.verts}
         for _, j, _ in tree.find_range(mid, e.calc_length() * 0.5):
-            other = rims[j]
-            if a not in other.verts and b not in other.verts:
+            if joined.isdisjoint(rims[j].link_faces[0].verts):
                 torn += 1
                 break
     return torn

@@ -72,12 +72,16 @@ def _open_edges(bm) -> int:
     return sum(1 for e in bm.edges if e.is_boundary)
 
 
-def _drop_floating_crumbs(bm, diag: float) -> int:
+def _drop_floating_crumbs(bm, diag: float, height_m: float | None) -> int:
     """Delete small islands floating clear of the main body (same size and gap limits as Gate 1). Needs a welded mesh."""
     import bmesh
     from mathutils import Vector
     from mathutils.bvhtree import BVHTree
 
+    # Gate 1 also allows any gap up to 15 mm at the final size, so that limit is converted to the source's units
+    heights = [v.co.z for v in bm.verts]
+    scale = height_m / max(max(heights) - min(heights), 1e-9) if height_m else 1.0
+    max_gap = max(0.015 / scale, diag * 0.015)
     bm.faces.ensure_lookup_table()
     bm.faces.index_update()
     seen = [False] * len(bm.faces)
@@ -116,7 +120,7 @@ def _drop_floating_crumbs(bm, diag: float) -> int:
     for i in small:
         faces = islands[i][0]
         gaps = [tree.find_nearest(v.co)[3] for f in faces for v in f.verts]
-        if min(g for g in gaps if g is not None) > diag * 0.015:
+        if min(g for g in gaps if g is not None) > max_gap:
             doomed.extend(faces)
             dropped += 1
     if doomed:
@@ -495,7 +499,7 @@ def main() -> int:
     bm.from_mesh(obj.data)
     open_unwelded = _open_edges(bm)
     bmesh.ops.remove_doubles(bm, verts=bm.verts[:], dist=diag * 1e-6)
-    crumbs = 0 if args.keep_crumbs else _drop_floating_crumbs(bm, diag)
+    crumbs = 0 if args.keep_crumbs else _drop_floating_crumbs(bm, diag, args.height_m)
     bmesh.ops.triangulate(bm, faces=[f for f in bm.faces if len(f.verts) > 3])
     open_welded = _open_edges(bm)
     welded_tris = len(bm.faces)

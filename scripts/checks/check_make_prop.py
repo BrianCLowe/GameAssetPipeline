@@ -61,6 +61,8 @@ def main() -> int:
         unreal = ["ue_import_prop.py", "ue_gpu_asset_qa.py"]
         expect("without --pay it may only show the cost", picture, 3, [fal], "--dry-run")
         expect("a missing project must stop it before paying", [*picture, "--pay", "--uproject", "none.uproject"], 2, [])
+        expect("a bad height must stop it before paying", [*picture, "--pay", "--height-m", "0"], 2, [])
+        expect("a bad triangle budget must stop it before paying", [*picture, "--pay", "--target-tris", "5"], 2, [])
         exit_codes[fal] = 1
         expect("a failed generation must stop it", [*picture, "--pay"], 1, [fal])
         exit_codes.clear()
@@ -83,7 +85,7 @@ def main() -> int:
         for failure in failures:
             print(f"  - {failure}", file=sys.stderr)
         return 1
-    print("make_prop check OK (11 scenarios)")
+    print("make_prop check OK (13 scenarios)")
     return 0
 
 

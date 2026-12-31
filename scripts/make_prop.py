@@ -16,6 +16,7 @@ Everything lands in output/props/<name>/. Exit codes: 0 done, 1 a check failed, 
 from __future__ import annotations
 
 import argparse
+import math
 import re
 import subprocess
 import sys
@@ -67,6 +68,7 @@ def main() -> int:
     parser.add_argument("--target-tris", type=int, default=65000, help="Triangle budget (default: 65000)")
     parser.add_argument("--height-m", type=float, required=True, help="Real height in metres")
     parser.add_argument("--yaw-deg", type=float, default=0.0, help="Turn the model so that it faces the way your project expects")
+    parser.add_argument("--keep-crumbs", action="store_true", help="Keep small pieces that float clear of the model")
     parser.add_argument("--uproject", default="", help="Unreal project to import into; omit to stop after Gate 1")
     parser.add_argument("--dest", default="/Game/Props", help="Content folder (default: /Game/Props)")
     parser.add_argument("--replace", action="store_true", help="Replace the asset if it is already in the project")
@@ -78,6 +80,10 @@ def main() -> int:
     mesh_name = f"SM_{args.name}"
     problem = "" if re.fullmatch(r"[A-Za-z0-9_]+", args.name) else "--name may only hold letters, digits and underscores"
     problem = problem or name_problem(args.dest, prepped, mesh_name)
+    if not problem and not (math.isfinite(args.height_m) and args.height_m > 0.0 and math.isfinite(args.yaw_deg)):
+        problem = "--height-m must be above 0 and --yaw-deg a finite number"
+    if not problem and args.target_tris < 100:
+        problem = "--target-tris must be at least 100"
     # Checked first, so a wrong path costs neither money nor time
     if not problem and args.uproject and not Path(args.uproject).is_file():
         problem = f"Unreal project not found: {args.uproject}"
@@ -102,7 +108,8 @@ def main() -> int:
             return 2
 
     code = run_step("Prep: weld, reduce, re-bake textures", "prep_prop.py", "--input", raw, "--out", prepped,
-                    "--target-tris", args.target_tris, "--height-m", args.height_m, "--yaw-deg", args.yaw_deg)
+                    "--target-tris", args.target_tris, "--height-m", args.height_m, "--yaw-deg", args.yaw_deg,
+                    *(["--keep-crumbs"] if args.keep_crumbs else []))
     if code:
         return code
     code = run_step("Gate 1: check the model", "mesh_qa_inspect.py", "--input", prepped, "--out-dir", out / "gate1", "--strict")

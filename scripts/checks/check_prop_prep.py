@@ -103,6 +103,33 @@ def make_cup(path: Path) -> None:
     bpy.ops.export_scene.gltf(filepath=str(path))
 
 
+def make_strip(path: Path) -> None:
+    """A narrow open ribbon whose long edges are far apart along it but close across it."""
+    import bpy
+
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    bpy.ops.mesh.primitive_grid_add(x_subdivisions=60, y_subdivisions=1, size=1.0, location=(0, 0, 0.5), rotation=(0, 1.5708, 0))
+    bpy.context.object.scale = (2.0, 0.005, 1.0)
+    bpy.ops.object.transform_apply(location=False)
+    bpy.ops.export_scene.gltf(filepath=str(path))
+
+
+def crumbs_left(gap: float, height_m: float) -> int:
+    """Whether a small loose part beside a body 1 unit tall survives (1 or 0), at a given gap and final height."""
+    import bmesh
+    from mathutils import Matrix
+    from prep_prop import _drop_floating_crumbs
+
+    bm = bmesh.new()
+    bmesh.ops.create_uvsphere(bm, u_segments=32, v_segments=16, radius=0.5)
+    body = len(bm.faces)
+    bmesh.ops.create_cube(bm, size=0.02, matrix=Matrix.Translation((0.51 + gap, 0, 0)))
+    _drop_floating_crumbs(bm, 1.732, height_m)
+    left = int(len(bm.faces) > body)
+    bm.free()
+    return left
+
+
 def gate1(path: Path, out: Path) -> dict:
     cmd = [sys.executable, str(SCRIPTS / "mesh_qa_inspect.py"), "--input", str(path),
            "--mode", "prop", "--no-render", "--out-dir", str(out)]
@@ -139,6 +166,12 @@ def main() -> int:
         before, after = overlapping_after_tidy()
         if not before or after:
             errors.append(f"prep left faces sharing the same texels: {before} before, {after} after")
+        make_strip(d / "strip.glb")
+        if torn_strip := gate1(d / "strip.glb", d / "s")["torn_seam_edge_count"]:
+            errors.append(f"Gate 1 called {torn_strip} edges of a narrow ribbon a tear")
+        kept = (crumbs_left(0.1, 0.1), crumbs_left(0.1, 1.0))
+        if kept != (1, 0):
+            errors.append(f"a loose part 10 mm away must stay and one 100 mm away must go, kept {kept}")
         if gate1(cup, d / "c")["torn_seam_edge_count"]:
             errors.append("Gate 1 called the open rim of a cup a tear")
     if errors:
