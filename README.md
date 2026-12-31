@@ -20,7 +20,11 @@ GameAssetPipeline/
 │   ├── run_flux3_character.py            # Local RTX 4090 FLUX.3 Klein 2K Front & 1-page turnaround generator
 │   ├── run_tatami_pbr.py                 # Local RTX 4090 Comfy Tatami seamless PBR generator + Data Optics + MaterialCraft handoff
 │   ├── slice_turnaround_upscale.py       # Stage 3 cyclorama turnaround slicer, 4x-UltraSharp upscaler & baseline QA
-│   ├── run_fal_3d.py                     # Paid fal.ai 3D runner (Tripo H3.1 MV, Hunyuan 3.6 MV, Rodin, Meshy)
+│   ├── run_fal_3d.py                     # Paid fal.ai 3D runner (Tripo H3.1 by default), with a spending limit and --resume
+│   ├── make_prop.py                      # One command: picture, Tripo, prep, Gate 1, Unreal import, Gate 2
+│   ├── ue_import_prop.py                 # Imports a prepared GLB into UE 5.9 and checks its textures
+│   ├── prep_prop.py                      # Blender: weld, decimate, re-bake and level a prop without tearing or smearing it
+│   ├── blender_launch.py                 # Runs a script inside headless Blender when started from ordinary Python
 │   ├── mesh_qa_inspect.py                # Data Optics (`mesh` / Gate 1): Blender 5.3 topology, PBR mud, AOVs & 2D Ref IoU/Z-calipers
 │   ├── garment_fit_optics.py             # Tier-1 two-sided garment clearance, collar rim gap & cutaway strip module
 │   ├── character_roi_optics.py           # Tier-1 Face/Hand/Collar ROI auto-zoom, glossy matcap & 3D mirror symmetry
@@ -101,6 +105,14 @@ Vision models squint at single PNG screenshots and rationalize away subtle seams
 | **`blind_critic.py`** *(Tier 3)* | Final verdict by a zero-history critic | Builder confirmation bias; routes `SHIP` / `FIX_DOWNSTREAM` / `REJECT_UPSTREAM_REROLL` / `ESCALATE_BLIND_CRITIC` (with deterministic `--state-file` max-2-iteration hard stop) |
 
 ```powershell
+# Picture to checked model in Unreal in one command. Shows the cost and stops until you add --pay:
+python scripts\make_prop.py --name barrel --images front.png left.png back.png --height-m 0.9 --uproject "<Game>.uproject"
+# The same from a model you already have (free):
+python scripts\make_prop.py --name barrel --glb raw.glb --height-m 0.9 --uproject "<Game>.uproject"
+
+# Game-ready version of a generated model, without tearing its UV seams:
+python scripts\prep_prop.py --input output\fal_3d\barrel\tripo\barrel_tripo.glb --out output\sm_barrel.glb --target-tris 65000 --height-m 0.9
+
 # Dry-run fal.ai cost check (zero spend):
 python scripts\run_fal_3d.py --images front.jpg left.jpg back.jpg --slug hero_prop --models tripo_mv --dry-run
 

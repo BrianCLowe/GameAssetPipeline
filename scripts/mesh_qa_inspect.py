@@ -96,6 +96,7 @@ import bpy  # noqa: E402
 import numpy as np  # noqa: E402
 from mathutils import Matrix, Vector  # noqa: E402
 from mathutils.bvhtree import BVHTree  # noqa: E402
+from mathutils.kdtree import KDTree  # noqa: E402
 
 _SCRIPTS_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPTS_DIR not in sys.path:
@@ -295,6 +296,7 @@ class MeshQAReport:
     non_manifold_edge_ratio: float
     inconsistent_winding_edge_ratio: float
     open_boundary_edge_count: int
+    torn_seam_edge_count: int
     degenerate_triangle_count: int
     radial_outward_normal_score: float
     unbeveled_sharp_edge_ratio: float
@@ -451,6 +453,34 @@ def build_combined_world_bmesh(mesh_objs: list[bpy.types.Object]) -> tuple[bmesh
     return bm_combined, max_uv_layers
 
 
+def count_torn_seam_edges(bm: bmesh.types.BMesh) -> int:
+    """Count open edges that run alongside another open edge: the two sides of a crack.
+
+    Decimating a mesh whose vertices are still split along UV seams pulls the sides apart. The open
+    rim of a cup or hem has no second rim within half an edge length, so it is not counted. Neither are the two
+    rims of a narrow strip or card, which are joined by the faces between them.
+    """
+    rims = [e for e in bm.edges if e.is_boundary]
+    if len(rims) < 2:
+        return 0
+    tree = KDTree(len(rims) * 5)
+    for i, e in enumerate(rims):
+        a, b = e.verts[0].co, e.verts[1].co
+        for k in range(5):
+            tree.insert(a.lerp(b, k / 4.0), i)
+    tree.balance()
+    torn = 0
+    for e in rims:
+        a, b = e.verts
+        mid = (a.co + b.co) * 0.5
+        joined = {v for w in e.link_faces[0].verts for f in w.link_faces for v in f.verts}
+        for _, j, _ in tree.find_range(mid, e.calc_length() * 0.5):
+            if joined.isdisjoint(rims[j].link_faces[0].verts):
+                torn += 1
+                break
+    return torn
+
+
 def compute_welded_islands_and_topology(
     bm_raw: bmesh.types.BMesh,
     diag_m: float,
@@ -481,6 +511,7 @@ def compute_welded_islands_and_topology(
             "non_manifold_edge_ratio": 0.0,
             "inconsistent_winding_edge_ratio": 0.0,
             "open_boundary_edge_count": 0,
+            "torn_seam_edge_count": 0,
             "degenerate_triangle_count": 0,
             "radial_outward_normal_score": 1.0,
             "unbeveled_sharp_edge_ratio": 0.0,
@@ -622,6 +653,7 @@ def compute_welded_islands_and_topology(
         "non_manifold_edge_ratio": round(non_manifold_edges / total_edges, 5),
         "inconsistent_winding_edge_ratio": round(inconsistent_winding_edges / max(1, interior_edges), 5),
         "open_boundary_edge_count": open_boundary_edges,
+        "torn_seam_edge_count": count_torn_seam_edges(bm),
         "degenerate_triangle_count": degen_tris,
         "radial_outward_normal_score": round(outward_score, 4),
         "unbeveled_sharp_edge_ratio": round(unbeveled_sharp_edges / max(1, interior_edges), 4),
@@ -2295,6 +2327,15 @@ def evaluate_qa_rules(report: MeshQAReport) -> None:
         flags.append(f"INVERTED_OR_INSIDE_OUT_NORMALS (outward score {report.radial_outward_normal_score:.2f})")
     if report.non_manifold_edge_ratio > 0.03:
         warns.append(f"HIGH_NON_MANIFOLD_EDGES ({report.non_manifold_edge_ratio * 100:.1f}%)")
+
+    # Cracks along UV seams (decimated without welding first)
+    if report.torn_seam_edge_count > max(20, report.triangle_count * 0.002):
+        flags.append(
+            f"TORN_UV_SEAMS ({report.torn_seam_edge_count} open edges face each other across a crack; "
+            "re-run scripts/prep_prop.py on the full-quality source, which welds before decimating)"
+        )
+    elif report.torn_seam_edge_count > 0:
+        warns.append(f"SMALL_SURFACE_CRACKS ({report.torn_seam_edge_count} open edges face each other across a crack)")
 
     # UV unwrap check
     if report.uv_layer_count == 0:

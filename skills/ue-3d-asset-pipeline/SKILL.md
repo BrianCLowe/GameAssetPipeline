@@ -32,7 +32,10 @@ Reusable 3D asset production pipeline tuned for **RTX 4090 (24 GB)**, **ComfyUI 
 
 ## 2. 3D Mesh Generation (Cloud Hero vs. Local RTX 4090)
 
-### Cloud Hero Models via `scripts/run_fal_3d.py` (Always Quote Cost First!)
+### Default: Tripo H3.1 on fal.ai via `scripts/run_fal_3d.py` (Always Quote Cost First!)
+
+Use `tripo_mv` (or `tripo` for a symmetric prop from one picture) at `$0.60` a model. Its quality is far ahead of local generation, which is only worth using for throwaway drafts.
+
 | Model Flag | Endpoint | Est. Cost | Best For |
 | :--- | :--- | :---: | :--- |
 | `tripo` | `tripo3d/h3.1/image-to-3d` | `$0.60` | Symmetric props, turned ornaments, fast hero quality |
@@ -46,7 +49,17 @@ Reusable 3D asset production pipeline tuned for **RTX 4090 (24 GB)**, **ComfyUI 
 ```powershell
 # Always dry-run or confirm exact USD cost before running paid jobs!
 python scripts\run_fal_3d.py --images front.jpg left.jpg back.jpg --slug hero_prop --models tripo_mv
+# After a timeout or crash, collect the job already paid for (never submits again):
+python scripts\run_fal_3d.py --slug hero_prop --resume
 ```
+
+**For a prop, use `scripts/make_prop.py`:** it runs this step, the prep, Gate 1, the Unreal import and Gate 2 in one command, stops at the first failure, and reuses a paid model when run again. It only shows the cost until `--pay` is added; add that once the project owner has agreed.
+
+```powershell
+python scripts\make_prop.py --name barrel --images front.png left.png back.png --height-m 0.9 --uproject "<Game>.uproject"
+```
+
+The script runs one model unless `--models` names more, and refuses to start above `--max-usd` (default `$3.00`, which the owner would pay for a clearly better model). Raise the limit only after the project owner has agreed the cost.
 
 ### Local Zero-Cost Fallback — ComfyUI Pixal3D bf16 (`1536³`)
 - **Diffusion Model:** `pixal3d_bf16.safetensors` (beats `int8_convrot` on fine relief).
@@ -57,7 +70,11 @@ python scripts\run_fal_3d.py --images front.jpg left.jpg back.jpg --slug hero_pr
 ## 3. Blender 5.3 OptiX Polish & Gate 1 Deterministic Mesh/PBR QA
 
 - Launch batch Blender jobs via `scripts/run_blender.ps1` (routes `OPTIX_CACHE_PATH` out of repo roots). When doing iterative modular kitbashing or hard-surface `bpy` assembly, pair a persistent live **`blender-mcp`** daemon (for `<50 ms` warm edits without cold restarts) with ComfyUI height/displacement stamps + `TextureCraft` smart-materials — never rely on raw `bpy` primitive-stacking alone for organic hero detail.
-- **Standard UE Prep:** Auto-level upright, snap sole cleanly to `Z = 0`, verify metric scale (`1.0 m = 100 UU`), verify yaw orientation (`+X` or `+Y` forward per game convention), remove stray floating islands, decimate cleanly to `~40k–65k` tris for LOD0, validate glTF 2.0 export (strict 3-texture PBR: BaseColor, ORM, Normal).
+- **Standard UE Prep:** Auto-level upright, snap sole cleanly to `Z = 0`, verify metric scale (`1.0 m = 100 UU`), verify yaw orientation (`+X` or `+Y` forward per game convention), remove stray floating islands, decimate to `~40k–65k` tris for LOD0, validate glTF 2.0 export (strict 3-texture PBR: BaseColor, ORM, Normal).
+- **Always do that prep with `scripts/prep_prop.py`, never with a bare Decimate modifier.** Generated GLBs store separate vertices on each side of every UV seam, so decimating them directly tears the model open along its texture seams. Even on a closed model, the original textures smear across their seams once most triangles are gone. The script welds first, re-bakes the textures from the full-quality source onto a new UV layout, and fails if it opened any edges or the colours no longer match the source:
+  ```powershell
+  python scripts\prep_prop.py --input raw.glb --out polished_hero.glb --target-tris 65000 --height-m 1.8 --yaw-deg 90
+  ```
 - **Mandatory Gate 1 Exit Check (`scripts/mesh_qa_inspect.py`) — Run BEFORE Paying for Auto-Rigging or Importing into UE 5.9:**
   ```powershell
   # Intrinsic 3D topology, clay/normal AOVs & PBR de-muddying check:
@@ -65,7 +82,7 @@ python scripts\run_fal_3d.py --images front.jpg left.jpg back.jpg --slug hero_pr
   # With 2D Reference / Turnaround Matching Optics (works on transparent PNGs or opaque FLUX.3 studio cycloramas):
   python scripts\mesh_qa_inspect.py --input polished_hero.glb --ref-front 01_front.png --ref-side 02_left.png --ref-back 03_back.png --out-dir output\qa_hero --strict
   ```
-  1. **Check `mesh_qa_report.json` Metrics First:** Must have `status != "FAIL"`, `floating_trash_island_count == 0`, `abs(sole_z_offset_mm) <= 25.0` (`> 5.0` `WARN: SOLE_SLIGHT_Z_OFFSET`, `> 25.0` `FAIL: SOLE_OFF_GROUND_Z`), `baked_ao_mud_correlation < 0.42`, and on `--mode biped` clean cross-section Z-slice loops (`>= 2` leg loops through `upper_thighs_44pct` so webbed thighs never reach the auto-rigger, and `>= 3` loops at `chest_arms_73pct`). Treat `roughness_std < 0.025` as `WARN: FLAT_DUMMY_ROUGHNESS` and bake AO/Curvature roughness in `TextureCraft` before shipping.
+  1. **Check `mesh_qa_report.json` Metrics First:** Must have `status != "FAIL"`, `floating_trash_island_count == 0`, no `TORN_UV_SEAMS` (re-prep from the full-quality source; a torn model cannot be welded shut afterwards), `abs(sole_z_offset_mm) <= 25.0` (`> 5.0` `WARN: SOLE_SLIGHT_Z_OFFSET`, `> 25.0` `FAIL: SOLE_OFF_GROUND_Z`), `baked_ao_mud_correlation < 0.42`, and on `--mode biped` clean cross-section Z-slice loops (`>= 2` leg loops through `upper_thighs_44pct` so webbed thighs never reach the auto-rigger, and `>= 3` loops at `chest_arms_73pct`). Treat `roughness_std < 0.025` as `WARN: FLAT_DUMMY_ROUGHNESS` and bake AO/Curvature roughness in `TextureCraft` before shipping.
   2. **Reference-Matching Telemetry (`reference_views` + `qa_reference_match_strip.png`):** When `--ref-front` / `--ref-side` / `--ref-back` (and optional `--ref-ortho` for strict CAD orthographic projection) are supplied, verify `silhouette_iou >= 0.80` (`< 0.65` `FAIL`), inspect the 10-band horizontal **`z_calipers`** width error table (`Z = 10%..93%`) and **Red (`TRIM INWARD`) / Cyan (`ADD VOLUME`)** diff mask on `qa_reference_match_strip.png` to converge proportions mathematically, and check `interior_crease_alignment` + perceptual CIE `L*a*b*` `chroma_delta_ab <= 18.0`. *(Blender 5.3 Gotcha: `bpy.data.images.load().pixels` already returns `sRGB [0..1]` floats on 8-bit PNG/JPEG byte images where `img.is_float == False` — only apply linear-to-sRGB gamma conversion when `img.is_float == True`.)*
   3. **Two-Pass Visual Check on `qa_mesh_aov_strip.png` (`rules/visual-sanity-validation.md`):** Inspect **Row 1 (Raw Clay — no albedo or normal-map camouflage)** and **Row 2 (Shading Normals)** across all 4 angles *before* looking at **Row 3 (Lit PBR)** so projected 2D `FLUX.3` concept-art textures never hide lumpy faces, dents, fused limbs, or seam flips.
 
