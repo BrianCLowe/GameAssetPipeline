@@ -177,7 +177,7 @@ for i, p in enumerate(parts):
         for q in range(rk.integers(1, 4) if p.scale == 1 else 0): knots[i, q] = rk.uniform(-.8, .8)*p.hw, rk.uniform(.08, .92)*p.L, rk.uniform(.007, .015)
 out = np.zeros((RES, RES, 6), np.float32)
 tex.shade(tid, P3, L3, ao.astype(np.float32), edge.astype(np.float32), np.array([p.kind for p in parts]), np.array([p.seed for p in parts], float), np.array([p.hw for p in parts], float),
-    np.array([p.L for p in parts], float), tone, knots, near.astype(np.float32), stain.astype(np.float32), x_off, px, np.array(oidx), np.array(outl), .38*RES/W, out)   # fq: finest grain the texture can hold without rippling
+    np.array([p.L for p in parts], float), tone, knots, near.astype(np.float32), stain.astype(np.float32), x_off, px, np.array(oidx), np.array(outl), .38*RES/W*np.array([p.scale for p in parts]), out)   # fq: finest grain the texture can hold without rippling
 log('shaded')
 mask = tid >= 0; _, (iy, ix) = ndi.distance_transform_edt(~mask, return_indices=True)
 # height is in metres and a texel's real size is known, so the slopes are physical

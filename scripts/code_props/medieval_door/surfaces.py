@@ -169,7 +169,7 @@ def shade(tid, P3, L3, ao, edge, kind, seed, hw, Ln, tone, knots, near, stain, x
             if kind[t] == 0:
                 fr = 1. if wd > .017 else 0.; u = (wx-x_off+.05)/px; v = wz/px
                 st = samp(stain, u, v) if fr > 0 else 0.; ne = samp(near, u, v) if fr > 0 else 0.
-                wood(lx, ld, lz, seed[t], hw[t], Ln[t], tone[t], knots[t], wx, wd, wz, ao[y,x], edge[y,x], st, ne, fr, fq, o)
+                wood(lx, ld, lz, seed[t], hw[t], Ln[t], tone[t], knots[t], wx, wd, wz, ao[y,x], edge[y,x], st, ne, fr, fq[t], o)
             elif kind[t] == 1:
                 od = 1.
                 if oidx[t] >= 0: od = samp(odist[oidx[t]], (lx+.15)/.0005, (lz+.25)/.0005)
