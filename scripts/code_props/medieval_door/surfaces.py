@@ -128,7 +128,7 @@ def wood(x, d, z, s, hw, L, tone, knots, wx, wd, wz, ao, edge, stain, near, fron
     lm = min(1., late*ringv*.85); c = c*(1-lm)+dark*lm*1.25
     c = c*(1-pores*.55)*(1-spl*.45)*(1+.38*fib)
     if tw > 0:        # photographic grain from a tile, bent round the knots, a different patch for every board
-        gx = x+(d if d > 0 else -d)*(1 if x > 0 else -1)      # carries on round the edges of the board
+        gx = x+abs(d)*x/hw      # carries on round the edges of the board, with no jump in the middle of a face
         for q in range(knots.shape[0]):
             kx, kz, kr = knots[q]; dx = x-kx
             gx -= 1.2*kr*math.exp(-((z-kz)/(3.*kr))**2-abs(dx)/(3.*kr))*math.tanh(dx/(.5*kr))
@@ -194,7 +194,7 @@ def shade(tid, P3, L3, ao, edge, kind, seed, hw, Ln, tone, knots, near, stain, x
             if kind[t] == 0:
                 fr = 1. if wd > .017 else 0.; u = (wx-x_off+.05)/px; v = wz/px
                 st = samp(stain, u, v) if fr > 0 else 0.; ne = samp(near, u, v) if fr > 0 else 0.
-                wood(lx, ld, lz, seed[t], hw[t], Ln[t], tone[t], knots[t], wx, wd, wz, ao[y,x], edge[y,x], st, ne, fr, fq[t], tile, tw, o)
+                wood(lx, ld, lz, seed[t], hw[t], Ln[t], tone[t], knots[t], wx, wd, wz, ao[y,x], edge[y,x], st, ne, fr, fq[t], tile, tw[t], o)
             elif kind[t] == 1:
                 od = 1.
                 if oidx[t] >= 0: od = samp(odist[oidx[t]], (lx+.15)/.0005, (lz+.25)/.0005)

@@ -201,7 +201,8 @@ if args.wood_tile:
     tile = np.stack(tiles); tw = args.tile_width
 out = np.zeros((RES, RES, 6), np.float32)
 tex.shade(tid, P3, L3, ao.astype(np.float32), edge.astype(np.float32), np.array([p.kind for p in parts]), np.array([p.seed for p in parts], float), np.array([p.hw for p in parts], float),
-    np.array([p.L for p in parts], float), tone, knots, near.astype(np.float32), stain.astype(np.float32), x_off, px, np.array(oidx), np.array(outl), .38*RES/W*np.array([p.scale for p in parts]), tile, tw, out)   # fq: finest grain the texture can hold without rippling
+    np.array([p.L for p in parts], float), tone, knots, near.astype(np.float32), stain.astype(np.float32), x_off, px, np.array(oidx), np.array(outl), .38*RES/W*np.array([p.scale for p in parts]), tile,
+    np.array([tw if p.scale == 1 else 0. for p in parts]), out)   # fq: finest grain the texture can hold without rippling; the coarser strips in the gaps skip the tile, which is too fine for them
 log('shaded')
 mask = tid >= 0; _, (iy, ix) = ndi.distance_transform_edt(~mask, return_indices=True)
 # height is in metres and a texel's real size is known, so the slopes are physical
