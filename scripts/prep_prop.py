@@ -78,10 +78,6 @@ def _drop_floating_crumbs(bm, diag: float, height_m: float | None) -> int:
     from mathutils import Vector
     from mathutils.bvhtree import BVHTree
 
-    # Gate 1 also allows any gap up to 15 mm at the final size, so that limit is converted to the source's units
-    heights = [v.co.z for v in bm.verts]
-    scale = height_m / max(max(heights) - min(heights), 1e-9) if height_m else 1.0
-    max_gap = max(0.015 / scale, diag * 0.015)
     bm.faces.ensure_lookup_table()
     bm.faces.index_update()
     seen = [False] * len(bm.faces)
@@ -110,6 +106,11 @@ def _drop_floating_crumbs(bm, diag: float, height_m: float | None) -> int:
     if not small:
         return 0
     small_set = set(small)
+    # Gate 1 also allows any gap up to 15 mm at the final size, so that limit is converted to the source's units.
+    # The height comes from the large parts alone, because a loose piece above or below would skew it
+    heights = [v.co.z for i, (faces, _) in enumerate(islands) if i not in small_set for f in faces for v in f.verts]
+    scale = height_m / max(max(heights) - min(heights), 1e-9) if height_m else 1.0
+    max_gap = max(0.015 / scale, diag * 0.015)
     bm.verts.index_update()
     tree = BVHTree.FromPolygons(
         [v.co.copy() for v in bm.verts],
