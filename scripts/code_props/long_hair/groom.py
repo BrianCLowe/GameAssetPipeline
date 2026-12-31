@@ -5,57 +5,22 @@ Units cm, Z up, face looks along -Y, origin at crown height. About 20 seconds on
 body and tunic, and make room for each other. 3. Every strand follows its nearest guides, then gathers into fine
 clumps and larger locks, gets waves, stray hairs and a haircut."""
 import sys,time
-import igl,numba as nb,numpy as np
+import numba as nb,numpy as np
 from scipy.spatial import cKDTree
+from head import H,PART,field,grad,hairline,sd,scalp,ss
 A=dict(bust='out/bust.npz',N=80000,NG=2600,seed=3,wave=1.15,period=11.5,locks=230,fine=3600,out='out/hair.npz',pts=60,pack=26.,mix=.9)
 for x in sys.argv[1:]:
     k,v=x.split('=');A[k]=type(A[k])(v)
 R=np.random.default_rng(A['seed']);T0=time.time()
 def log(*a):print(f'{time.time()-T0:5.1f}s',*a,flush=True)
 d=np.load(A['bust'])
-# ---------- signed distance to head, body and tunic
-H=.45;lo=np.array([-25,-25,-64.]);dim=np.array([112,92,156])
-g=np.stack(np.meshgrid(*[lo[i]+H*np.arange(dim[i]) for i in range(3)],indexing='ij'),-1).reshape(-1,3)
-S=igl.signed_distance(g,d['bv'].astype('f8'),d['bf'].astype('i8'),sign_type=igl.SIGNED_DISTANCE_TYPE_FAST_WINDING_NUMBER)[0]
-C=igl.signed_distance(g,d['cv'].astype('f8'),d['cf'].astype('i8'),sign_type=igl.SIGNED_DISTANCE_TYPE_UNSIGNED)[0]-.18
-SDF=np.minimum(S,C).reshape(dim)
-log('sdf')
-@nb.njit(cache=True,fastmath=True)
-def sd(S,x,y,z):
-    u=(x-lo_[0])/H_;v=(y-lo_[1])/H_;w=(z-lo_[2])/H_
-    u=min(max(u,0.),S.shape[0]-1.001);v=min(max(v,0.),S.shape[1]-1.001);w=min(max(w,0.),S.shape[2]-1.001)
-    i=int(u);j=int(v);k=int(w);u-=i;v-=j;w-=k
-    a=(S[i,j,k]*(1-w)+S[i,j,k+1]*w)*(1-v)+(S[i,j+1,k]*(1-w)+S[i,j+1,k+1]*w)*v
-    b=(S[i+1,j,k]*(1-w)+S[i+1,j,k+1]*w)*(1-v)+(S[i+1,j+1,k]*(1-w)+S[i+1,j+1,k+1]*w)*v
-    return a*(1-u)+b*u
-lo_=(float(lo[0]),float(lo[1]),float(lo[2]));H_=H
-@nb.njit(cache=True,fastmath=True)
-def grad(S,x,y,z):
-    e=.4;a=sd(S,x+e,y,z)-sd(S,x-e,y,z);b=sd(S,x,y+e,z)-sd(S,x,y-e,z);c=sd(S,x,y,z+e)-sd(S,x,y,z-e)
-    q=1/(np.sqrt(a*a+b*b+c*c)+1e-9);return a*q,b*q,c*q
-# ---------- roots
-ss=lambda a,b,x:(lambda t:t*t*(3-2*t))(np.clip((x-a)/(b-a),0,1))
-def hairline(p):
-    """height of the hairline at this azimuth (0 = front, 180 = back)"""
-    az=np.degrees(np.arctan2(np.abs(p[:,0]),-(p[:,1]+4.5)))
-    w=.35*np.sin(p[:,0]*2.1)+.2*np.sin(p[:,0]*5.3+1)
-    return np.interp(az,[0,12,28,40,52,62,70,80,92,104,116,130,150,180],[-3.4,-3.3,-3.3,-4.1,-5.6,-7.2,-9.6,-10.6,-8.0,-8.2,-12.5,-15.6,-17.3,-17.6])+w*(az<75)
-PART=lambda y:1.5+.12*np.sin(y*2.3)+.10*np.sin(y*5.1+.7)       # x of the parting, slightly off centre
-def scalp(n,seed):
-    r=np.random.default_rng(seed);v,f=d['bv'],d['bf'];c=v[f].mean(1);f=f[(c[:,2]>-19)&(c[:,1]>-15)]
-    a,b,c=v[f[:,0]],v[f[:,1]],v[f[:,2]];ar=np.linalg.norm(np.cross(b-a,c-a),axis=1)
-    i=r.choice(len(f),n*6,p=ar/ar.sum());u=np.sqrt(r.random((n*6,1)));w=r.random((n*6,1))
-    p=a[i]*(1-u)+b[i]*u*(1-w)+c[i]*u*w
-    m=p[:,2]-hairline(p)
-    ear=(np.abs(p[:,0])>6.9)&(p[:,1]>-6.2)&(p[:,1]<-.6)&(p[:,2]<-8)&(p[:,2]>-15)
-    keep=(m>0)&~ear&(r.random(len(p))<.25+.75*ss(0,1.0,m))
-    return p[keep][:n],m[keep][:n]
+SDF=field(d);log('sdf')
 def relax(p,n):                                           # even spacing: farthest-ish sampling
     r=np.random.default_rng(1);idx=[0];D=np.full(len(p),1e9)
     for _ in range(n-1):
         D=np.minimum(D,((p-p[idx[-1]])**2).sum(1));idx.append(int(D.argmax()))
     return np.array(idx)
-cand,_=scalp(16000,11);G0=cand[relax(cand,A['NG'])];NG=len(G0)
+cand,_=scalp(d,16000,11);G0=cand[relax(cand,A['NG'])];NG=len(G0)
 side=np.where(G0[:,0]>PART(G0[:,1]),1.,-1.)
 SK=lambda y:20*(1-ss(-1.5,.5,y))                          # the two sides only stay apart along the parting
 rank=np.clip((G0[:,2]+17)/16,0,1)*(1-.45*ss(-6,-11,G0[:,1]))
@@ -137,7 +102,7 @@ off=P-P[:,:1]
 for _ in range(2):off=.4*off+.6*off[nn].mean(1)
 P=off+P[:,:1]
 # ---------- strands
-r0,m0=scalp(A['N'],21);N=len(r0);ps=np.where(r0[:,0]>PART(r0[:,1]),1.,-1.)
+r0,m0=scalp(d,A['N'],21);N=len(r0);ps=np.where(r0[:,0]>PART(r0[:,1]),1.,-1.)
 # a hair follows only guides that pass the shoulder on its own side, front or back, or the average runs through the body
 fs=fwd[cKDTree(np.c_[G0,side*SK(G0[:,1])]).query(np.c_[r0,ps*SK(r0[:,1])])[1]]
 kg=cKDTree(np.c_[G0,side*SK(G0[:,1]),fwd*20]);dist,ii=kg.query(np.c_[r0,ps*SK(r0[:,1]),fs*20],k=5)

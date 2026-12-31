@@ -15,6 +15,7 @@ S.cycles_curves.shape='RIBBONS'
 def mat(n,col,rough,sss=0,**k):
     m=bpy.data.materials.new(n);m.use_nodes=True;b=m.node_tree.nodes.get('Principled BSDF')
     b.inputs['Base Color'].default_value=(*col,1);b.inputs['Roughness'].default_value=rough
+    b.inputs['Specular IOR Level'].default_value=.2 if sss else .5
     if sss:b.inputs['Subsurface Weight'].default_value=sss;b.inputs['Subsurface Radius'].default_value=(1,.4,.2);b.inputs['Subsurface Scale'].default_value=.6
     return m
 def mesh(n,v,f,m,sub=2):
@@ -26,11 +27,17 @@ def mesh(n,v,f,m,sub=2):
     return o
 d=np.load(a.bust)
 skin=mat('skin',(.62,.43,.34),.5,.25)
-mesh('body',d['bv'],d['bf'],skin);mesh('eyes',d['ev'],d['ef'],mat('eye',(.5,.45,.42),.25))
+body=mesh('body',d['bv'],d['bf'],skin);mesh('eyes',d['ev'],d['ef'],mat('eye',(.5,.45,.42),.25))
 if 'cv' in d:
     o=mesh('cloth',d['cv'],d['cf'],mat('cloth',(.055,.085,.075),.85),0);s=o.modifiers.new('t','SOLIDIFY');s.thickness=.25;s.offset=0
 if a.hair:
-    h=np.load(a.hair);P=h['P'][::a.sub].astype('f4');W=h['W'][::a.sub].astype('f4')*a.rad*math.sqrt(a.sub)
+    h=np.load(a.hair)
+    # tint the scalp under the hair, as a game character's skin texture would
+    from scipy.spatial import cKDTree
+    q=cKDTree(h['P'][:,0]).query(d['bv'],k=12)[0][:,-1];at=body.data.attributes.new('scalp','FLOAT','POINT');at.data.foreach_set('value',np.clip(1.6-q*2.4,0,.85).astype('f4'))
+    nt=skin.node_tree;n1=nt.nodes.new('ShaderNodeAttribute');n1.attribute_name='scalp';mx=nt.nodes.new('ShaderNodeMix');mx.data_type='RGBA'
+    mx.inputs[6].default_value=(.62,.43,.34,1);mx.inputs[7].default_value=(.10,.055,.035,1);nt.links.new(n1.outputs['Fac'],mx.inputs[0]);nt.links.new(mx.outputs[2],nt.nodes['Principled BSDF'].inputs['Base Color'])
+    P=h['P'][::a.sub].astype('f4');W=h['W'][::a.sub].astype('f4')*a.rad*math.sqrt(a.sub)
     n,k,_=P.shape
     cu=bpy.data.hair_curves.new('hair');cu.add_curves([k]*n)
     cu.attributes['position'].data.foreach_set('vector',P.ravel())
@@ -50,7 +57,7 @@ def light(loc,size,e,col=(1,1,1),to=(0,-3,-14)):
 w=bpy.data.worlds.new('w');S.world=w;w.use_nodes=True;w.node_tree.nodes['Background'].inputs[0].default_value=(.20,.21,.23,1);w.node_tree.nodes['Background'].inputs[1].default_value=.8
 cam=bpy.data.cameras.new('c');co=bpy.data.objects.new('c',cam);S.collection.objects.link(co);S.camera=co;cam.lens=85;cam.clip_end=5000
 L=None
-views={'front':(0,-5,-21,.86),'q':(38,-5,-21,.86),'side':(90,-3,-21,.86),'back':(180,-3,-24,.98),'bq':(145,-3,-24,1.1),'top':(0,0,0,.6),'face':(25,-7,-12,.55),'ends':(165,0,-42,.5)}
+views={'front':(0,-5,-21,.86),'q':(38,-5,-21,.86),'side':(90,-3,-21,.86),'back':(180,-3,-24,.98),'bq':(145,-3,-24,1.1),'top':(0,0,0,.6),'bhead':(152,-2,-11,.5),'braid':(28,-6,-22,.8),'face':(25,-7,-12,.55),'ends':(165,0,-42,.5)}
 for v in a.views.split(','):
     az,ey,ez,z=views[v];t=math.radians(az);D=190*z*a.zoom*1.0
     tgt=Vector((0,ey+1 if v!='front' else -3,ez));el=60 if v=='top' else 4
