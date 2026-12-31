@@ -58,7 +58,7 @@ def light(loc,size,e,col=(1,1,1),to=(0,-3,-14)):
 w=bpy.data.worlds.new('w');S.world=w;w.use_nodes=True;w.node_tree.nodes['Background'].inputs[0].default_value=(.20,.21,.23,1);w.node_tree.nodes['Background'].inputs[1].default_value=.8
 cam=bpy.data.cameras.new('c');co=bpy.data.objects.new('c',cam);S.collection.objects.link(co);S.camera=co;cam.lens=85;cam.clip_end=5000
 L=None
-views={'front':(0,-5,-21,.86),'q':(38,-5,-21,.86),'side':(90,-3,-21,.86),'back':(180,-3,-24,.98),'bq':(145,-3,-24,1.1),'top':(0,0,0,.6),'bhead':(152,-2,-11,.5),'braid':(28,-6,-22,.8),'face':(25,-7,-12,.55),'ends':(165,0,-42,.5)}
+views={'front':(0,-5,-21,.86),'q':(38,-5,-21,.86),'side':(90,-3,-21,.86),'back':(180,-3,-24,.98),'bq':(145,-3,-24,1.1),'top':(0,0,0,.6),'brow':(0,-5,-7,.36),'bhead':(152,-2,-11,.5),'braid':(28,-6,-22,.8),'face':(25,-7,-12,.55),'ends':(165,0,-42,.5)}
 for v in a.views.split(','):
     az,ey,ez,z=views[v];t=math.radians(az);D=190*z*a.zoom*1.0
     tgt=Vector((0,ey+1 if v!='front' else -3,ez));el=60 if v=='top' else 4

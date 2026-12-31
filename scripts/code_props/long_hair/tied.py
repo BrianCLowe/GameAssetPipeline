@@ -63,11 +63,12 @@ def disc(idx,j=.16):
     """place in the bundle: neighbours on the scalp stay neighbours"""
     q=np.random.default_rng(7);n=5000;rr=np.sqrt(q.random(n));t=q.random(n)*2*np.pi;c=np.stack([rr*np.cos(t),rr*np.sin(t)],1)[l2[idx]]+r.normal(0,j,(len(idx),2))
     return c/np.maximum(1,np.linalg.norm(c,axis=1))[:,None]
-def braid(ax,idx,W,pitch,lead,tail=5.,taper=.65,tie=True,twist=.5):
+def braid(ax,idx,W,pitch,lead,tail=5.,taper=.65,tie=True,twist=.5,slim=0):
     """three-strand braid; W is its half width"""
     n=len(idx);D=disc(idx);k=lobe(ax,idx);S=np.linspace(0,1,150)[None]*(ax['L']*np.clip(1-r.exponential(.03,n),.8,1) if tie else np.full(n,ax['L']))[:,None]
     end=ax['L']-tail if tie else ax['L']+9
     sc=1-(1-taper)*np.clip(S/ax['L'],0,1);on=ss(0,lead,S)*(1-ss(end-2.2,end-.2,S))
+    if slim:sc=sc*(.5+.5*ss(0,slim,S))      # starts slim, so it lies close at the temple
     ph=2*np.pi*(S/pitch+k[:,None]/3)
     a=.56*W*np.sin(ph)*on*sc;b=.27*W*np.sin(2*ph)*on*sc
     rad=(.54*on+.42*(1-on))*W*sc
@@ -141,8 +142,8 @@ if A['style']=='braid':
     main=axis([(2.2,4.2,-16.5),(5.4,3.6,-20.5),(8.6,.6,-24.2),(8.9,-5.,-28.5),(7.8,-9.8,-34),(7.2,-12.5,-41),(7.4,-12.4,-49)],2.0)
     log('main braid length',round(main['L'],1))
     for q in (-1,1):
-        a=axis([(q*6.6,-7.4,-5.2),(q*7.3,-3.,-6.4),(q*6.4,1.5,-8.2),(q*3.6,4.2,-10.6),(1.2+q*.7,4.9,-14.)],np.interp(np.linspace(0,1,300),[0,.18,.8,1],[1.2,2.15,2.35,1.9]))
-        gather(np.flatnonzero(front&(sgn==q)),a,lambda a,i:braid(a,i,1.2,4.3,1.5,tie=False,taper=.85),layer=.45,via=(0,.7,0),wv=.8,stop=2.0)
+        a=axis([(q*6.6,-7.4,-5.2),(q*7.3,-3.,-6.4),(q*6.4,1.5,-8.2),(q*3.6,4.2,-10.6),(1.2+q*.7,4.9,-14.)],np.interp(np.linspace(0,1,300),[0,.25,.6,.8,1],[.75,1.35,2.2,2.35,1.9]))
+        gather(np.flatnonzero(front&(sgn==q)),a,lambda a,i:braid(a,i,1.2,4.3,1.5,tie=False,taper=.85,slim=9),layer=.45,via=(0,.7,0),wv=.8,stop=2.0)
     gather(np.flatnonzero(free&~front),main,lambda a,i:braid(a,i,2.5,8.4,3.5,tail=7,taper=.6),layer=1.15,via=(0,.4,-.5),wv=.5)
     borrow(tend,lambda p:np.where(p[:,0]>0,-27.,-30.))
 else:
@@ -151,8 +152,8 @@ else:
     ring=lambda th,R,h:base+np.outer(np.cos(th)*R,u)+np.outer(np.sin(th)*R,v)+np.outer(np.broadcast_to(h,len(th)),n)
     front=free&(Y0<-7.2)&(Z0>-8.5);rest=np.flatnonzero(free&~front)
     for q in (-1,1):
-        a=axis([(q*6.4,-7.6,-4.4),(q*7.2,-3.4,-5.),(q*6.2,.6,-5.6),(q*4.3,3.4,-6.4),(q*2.2,5.2,-7.2)],np.interp(np.linspace(0,1,300),[0,.18,1],[1.2,2.1,2.3]))
-        gather(np.flatnonzero(front&(sgn==q)),a,lambda a,i:braid(a,i,1.15,4.1,1.5,tie=False,taper=.9),layer=.45,via=(0,.7,.1),wv=.8,stop=2.0)
+        a=axis([(q*6.4,-7.6,-4.4),(q*7.2,-3.4,-5.),(q*6.2,.6,-5.6),(q*4.3,3.4,-6.4),(q*2.2,5.2,-7.2)],np.interp(np.linspace(0,1,300),[0,.25,.6,1],[.75,1.35,2.1,2.3]))
+        gather(np.flatnonzero(front&(sgn==q)),a,lambda a,i:braid(a,i,1.15,4.1,1.5,tie=False,taper=.9,slim=9),layer=.45,via=(0,.7,.1),wv=.8,stop=2.0)
     th=np.linspace(0,2*np.pi*2.35,60);x=th/th[-1]
     coil=axis(np.r_[[base+n*.6],ring(th+1.2,3.0-2.35*x**1.1,1.3+1.9*x**.8)[2:],[base+n*2.4]],flat=lambda p:np.repeat(n[None],len(p),0))
     tb=np.linspace(0,2*np.pi*1.06,40);wrap=axis(np.r_[[base+n*.6],ring(tb-1.7,4.25,.75)[2:]],flat=lambda p:unit(p-base-np.outer((p-base)@n,n))*.75+n*.65)

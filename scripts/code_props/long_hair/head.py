@@ -25,8 +25,8 @@ ss=lambda a,b,x:(lambda t:t*t*(3-2*t))(np.clip((x-a)/(b-a),0,1))
 def hairline(p):
     """height of the hairline at this azimuth (0 = front, 180 = back)"""
     az=np.degrees(np.arctan2(np.abs(p[:,0]),-(p[:,1]+4.5)))
-    w=.35*np.sin(p[:,0]*2.1)+.2*np.sin(p[:,0]*5.3+1)
-    return np.interp(az,[0,12,28,40,52,62,70,80,92,104,116,130,150,180],[-3.4,-3.3,-3.3,-4.1,-5.6,-7.2,-9.6,-10.6,-8.0,-8.2,-12.5,-15.6,-17.3,-17.6])+w*(az<75)
+    w=.10*np.sin(p[:,0]*2.1)+.10*np.sin(p[:,0]*5.3+1)
+    return np.interp(az,[0,12,28,40,52,62,70,80,92,104,116,130,150,180],[-3.4,-3.4,-3.5,-4.4,-5.7,-7.2,-9.6,-10.6,-8.0,-8.2,-12.5,-15.6,-17.3,-17.6])+w*(az<75)
 PART=lambda y:1.5+.12*np.sin(y*2.3)+.10*np.sin(y*5.1+.7)       # x of the parting, slightly off centre
 def scalp(d,n,seed,close=False):
     """roots inside the hairline; close=True adds the short hair right above the ears and a softer nape, for tied-up styles"""
