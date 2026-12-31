@@ -60,7 +60,8 @@ def pack(W, m):
             if sx+sw > x+w: a = max(sx, x+w); new.append((a, sy, sx+sw-a))
         new = [n for n in new if n[2] > 1e-9]+[(x, y+h, w)]; sky = sorted(new); pos.append((x, y, rot))
     return pos
-lo, hi = 1.5, 6.
+lo, hi = .5, 3.
+while (pos := pack(hi, hi*7/2048)) is None: lo, hi = hi, hi*1.5      # grow until everything fits
 for _ in range(18):
     mid = (lo+hi)/2; r = pack(mid, mid*7/2048)
     if r: hi, pos = mid, r

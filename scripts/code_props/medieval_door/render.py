@@ -3,7 +3,9 @@ import argparse, bpy, math, os
 from mathutils import Vector
 ap = argparse.ArgumentParser(description=__doc__); ap.add_argument('--out', required=True, help='folder used with build.py')
 ap.add_argument('--views', default='front,handle', help='front, back, angle, handle, hinge, low'); ap.add_argument('--scale', type=float, default=1.); ap.add_argument('--samples', type=int, default=40)
-args = ap.parse_args(); OUT, names, K, spp = os.path.abspath(args.out), args.views.split(','), args.scale, args.samples
+args = ap.parse_args()
+if 'back' in args.views.split(',') and args.views != 'back': ap.error('render back on its own: its lights are on the other side')
+OUT, names, K, spp = os.path.abspath(args.out), args.views.split(','), args.scale, args.samples
 bpy.ops.wm.read_factory_settings(use_empty=True); bpy.ops.import_scene.gltf(filepath=f'{OUT}/SM_MedievalDoor.glb')
 sc = bpy.context.scene; sc.render.engine = 'CYCLES'; sc.cycles.samples = spp; sc.cycles.use_denoising = True; sc.cycles.max_bounces = 5
 sc.view_settings.view_transform = 'AgX'; sc.view_settings.look = 'AgX - Medium High Contrast'

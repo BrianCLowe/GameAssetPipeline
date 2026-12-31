@@ -231,7 +231,7 @@ def build():
     for cx, w in cent:                                  # middle ledge is held by nails only
         for s in (-1, 1): nails.append((min(max(cx+s*w*.25, .085), W-.085), bz[1]+s*.034+rng.normal(0, .003), front-.0004, 1.12))
     hx, hz = W-cent[-1][1]*.5, P['handle_z']
-    # move any nail that lands under the handle plate
+    # leave out nails that would sit under or behind the ring; the handle's own bolts hold that plank
     nails = [n for n in nails if math.hypot(n[0]-hx, n[1]-hz) > .16]
     sh = 0
     for nx, nz, d, k in nails:
