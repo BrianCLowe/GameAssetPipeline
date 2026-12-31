@@ -209,7 +209,7 @@ def build():
             rng.uniform(0, 100), lambda p, a0=a0, ux=ux, uz=uz: W3(a0[0]+ux*p[2]-uz*p[0], bd-p[1], a0[1]+uz*p[2]+ux*p[0]), chips=.1))
     # iron -----------------------------------------------------------------
     flat = []     # (polygon in door space, kind) for stains on the wood
-    st = strap_outline(); t = P['strap_t']
+    st = strap_outline().segmentize(.04); t = P['strap_t']
     nails = []
     for zi, z in enumerate(P['strap_z']):
         warp = rng.uniform(0, 6)
@@ -218,9 +218,11 @@ def build():
         q = plate(st, t, .0022, tw, rng.uniform(0, 100)); q.outline = st; parts.append(q)
         flat.append(affinity.translate(st, 0, z))
         # back of the strap where it leaves the door edge; the rest of its back is hidden by the planks
-        bk = Part(IRON, rng.uniform(0, 100)); bk.faces_back = True; hb = P['strap_w']/2-.001
-        for a, c in ((-.013, -hb), (-.013, hb), (.016, hb), (.016, -hb)): bk.v.append(W3(a, front+.0008, z+c)); bk.loc.append((a, 0, c))
-        bk.quad([0, 1, 2, 3], [(-.013, -hb), (-.013, hb), (.016, hb), (.016, -hb)], 0); parts.append(bk)
+        # (cut from the strap's own outline and bent the same way, so the edges meet)
+        bk = Part(IRON, rng.uniform(0, 100)); bk.faces_back = True
+        c = list(st.intersection(box(-.1, -1, .016, 1)).exterior.coords)[:-1]
+        for a, h in c: bk.v.append(tw((a, h, 0))); bk.loc.append((a, 0, h))
+        bk.quad(list(range(len(c))), c, 0); parts.append(bk)
         # knuckle round the hinge pin
         kn = Part(IRON, rng.uniform(0, 100)); R = KNUCKLE_R; hh = P['strap_w']/2
         prof = [(-hh-.017, .004), (-hh-.016, .0085), (-hh-.012, .0105), (-hh-.004, .0105), (-hh-.0035, .012), (-hh, R-.0025), (-hh+.0025, R), (0, R),

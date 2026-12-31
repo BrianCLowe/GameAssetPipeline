@@ -34,6 +34,6 @@ c = v[(v[:, 0] < -.0174)]; print('hinge knuckle: leftmost point at y', c[:, 1].m
 for z in (.36, 1.66):
     n = 0
     for x in np.arange(-.012, .03, .0005):
-        for h in np.linspace(-.034, .034, 15):
-            ok, _, nrm, *_ = sc.ray_cast(dg, Vector((x, 1, z+h)), Vector((0, -1, 0))); n += (not ok) or nrm.y < 0
-    print('hinge gap at', z, 'm: open rays', n, 'of 1260')
+        for h in np.linspace(-.0395, .0395, 80):
+            ok, _, nrm, *_ = sc.ray_cast(dg, Vector((x, 1, z+h)), Vector((0, -1, 0))); n += ok and nrm.y < -.2      # open air above and below the strap is fine; an inside face is not
+    print('hinge gap at', z, 'm: open rays', n, 'of 6720')

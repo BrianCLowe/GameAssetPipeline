@@ -14,7 +14,7 @@ python render.py --out out/door --views front,handle
 - `surfaces.py`: wood and iron. Colour, roughness and height are computed per texel from the 3D position, and the normal map comes from the height in real metres.
 - `build.py`: UV packing, occlusion and edge masks, textures, export.
 
-About 21,700 triangles, one material, 4K. Real-world scale, front faces -Y in Blender, origin on the centre of the hinge pin at floor level
+About 22,200 triangles, one material, 4K. Real-world scale, front faces -Y in Blender, origin on the centre of the hinge pin at floor level
 (front faces +Y in Unreal).
 
 Unreal's import turns Nanite on and makes a backup mesh of about 2,100 triangles, which looks faceted wherever Nanite
