@@ -27,8 +27,9 @@ def mesh(n,v,f,m,sub=2):
     return o
 d=np.load(a.bust)
 skin=mat('skin',(.62,.43,.34),.5,.25)
-body=mesh('body',d['bv'],d['bf'],skin);mesh('eyes',d['ev'],d['ef'],mat('eye',(.5,.45,.42),.25))
-if 'cv' in d:
+body=mesh('body',d['bv'],d['bf'],skin)
+if len(d['ef']):mesh('eyes',d['ev'],d['ef'],mat('eye',(.5,.45,.42),.25))
+if len(d['cf']):
     o=mesh('cloth',d['cv'],d['cf'],mat('cloth',(.055,.085,.075),.85),0);s=o.modifiers.new('t','SOLIDIFY');s.thickness=.25;s.offset=0
 if a.hair:
     h=np.load(a.hair)

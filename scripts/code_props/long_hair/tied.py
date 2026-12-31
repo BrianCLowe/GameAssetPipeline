@@ -6,7 +6,7 @@ import sys,time
 import numba as nb,numpy as np
 from scipy.spatial import cKDTree
 from scipy.interpolate import CubicSpline
-from head import field,grad,hairline,sd,scalp,ss
+from head import babies,field,grad,hairline,sd,scalp,ss
 A=dict(style='braid',bust='out/bust.npz',loose='out/hair.npz',out='out/tied.npz',N=80000,pts=100,seed=4)
 for x in sys.argv[1:]:
     k,v=x.split('=');A[k]=type(A[k])(v)
@@ -31,7 +31,7 @@ def comb(R0,tgt,via,wv,top,stop,S,P,cnt):
             q=1/(np.sqrt(dx*dx+dy*dy+dz*dz)+1e-6);k=1. if i==1 else .35
             hx+=k*(dx*q-hx);hy+=k*(dy*q-hy);hz+=k*(dz*q-hz);q=STEP/(np.sqrt(hx*hx+hy*hy+hz*hz)+1e-6)
             x+=hx*q;y+=hy*q;z+=hz*q
-            want=.06+(top[a]-.06)*min(i*STEP/3.,1.)
+            want=.06+(top[a]-.06)*min(i*STEP/(1.6 if R0[a,2]>-5 else 3.),1.)
             nx,ny,nz=grad(S,x,y,z);e=want-sd(S,x,y,z)
             e=e if e>0 else e*.35
             x+=nx*e;y+=ny*e;z+=nz*e
@@ -163,4 +163,5 @@ else:
 Y=np.concatenate(OUT);L=np.concatenate(LEN);settle(Y,SDF);n=len(Y)
 jump=(np.linalg.norm(np.diff(Y,axis=1),axis=2)>3.*L[:,None]/K).any(1);log('dropped',jump.sum());Y=Y[~jump];n=len(Y)
 W=.0085*np.clip(r.normal(1,.12,n),.6,1.4)[:,None]*(1-.6*np.linspace(0,1,K)[None]**5)
+B,BW=babies(d,1800,41,K,SDF,True);Y=np.r_[Y,B];W=np.r_[W,BW]
 np.savez(A['out'],P=Y.astype('f4'),W=W.astype('f4'));log('done',n,K,'finite',np.isfinite(Y).all())

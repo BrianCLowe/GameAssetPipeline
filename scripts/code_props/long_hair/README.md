@@ -25,4 +25,10 @@ length in cm, number of locks, variation).
 - Units are cm, Z up, the face looks along -Y, and the origin is at crown height, not at the feet.
 - The Alembic file carries `groom_guide`, `groom_width`, `groom_root_uv`, `groom_id` and `groom_group_id` for Unreal's groom
   importer (enable the Alembic Groom Importer plugin).
-- The hairline and parting are written for this head. Another head needs those numbers fitted to it first.
+- The styles are written for the stand-in head. For another character, line its head up first, then style and export as usual:
+
+```
+python fit.py out/bust.npz character.npz out/fitted.npz              # what character.npz holds is described in fit.py
+python groom.py bust=out/fitted.npz out=out/hair.npz
+python export_abc.py out/hair.npz out/LongHair.abc 40 1200 --bust out/fitted.npz
+```
