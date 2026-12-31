@@ -72,6 +72,10 @@ def main() -> int:
         expect("a Gate 1 failure must stop it before Unreal", [*picture, "--uproject", str(project)], 1, checks)
         exit_codes.clear()
         expect("with a project it must go through to Gate 2", [*picture, "--uproject", str(project)], 0, [*checks, *unreal])
+        (Path(tmp) / "Content" / "Props" / "barrel").mkdir(parents=True)
+        expect("an existing asset must stop it before any work", [*picture, "--uproject", str(project)], 2, [])
+        expect("--replace must allow an existing asset", [*picture, "--uproject", str(project), "--replace"], 0, [*checks, *unreal])
+        expect("--model must reach the generator", [*picture, "--model", "meshy"], 3, [fal], "meshy")
         expect("--glb must skip generation", ["--glb", str(glb)], 0, checks)
 
     if failures:
@@ -79,7 +83,7 @@ def main() -> int:
         for failure in failures:
             print(f"  - {failure}", file=sys.stderr)
         return 1
-    print("make_prop check OK (8 scenarios)")
+    print("make_prop check OK (11 scenarios)")
     return 0
 
 

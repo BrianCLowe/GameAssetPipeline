@@ -21,7 +21,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from ue_import_prop import mesh_asset_path, name_problem
+from ue_import_prop import asset_root, mesh_asset_path, name_problem
 
 SCRIPTS = Path(__file__).resolve().parent
 
@@ -36,7 +36,7 @@ def run_step(title: str, script: str, *args: object) -> int:
 
 def generated_model(args: argparse.Namespace, out: Path) -> tuple[int, Path]:
     """The raw model from FAL: the saved one, the paid job collected, or a new one when --pay is given."""
-    model = "tripo_mv" if args.images else "tripo"
+    model = args.model or ("tripo_mv" if args.images else "tripo")
     fal_root = out / "fal"
     folder = fal_root / args.name / model
     glb = folder / f"{args.name}_{model}.glb"
@@ -63,6 +63,7 @@ def main() -> int:
     source.add_argument("--glb", help="Start from an existing full-quality model instead of generating one")
     parser.add_argument("--name", required=True, help="Prop name in letters, digits and underscores, e.g. barrel")
     parser.add_argument("--pay", action="store_true", help="Allow the paid generation; without it only the cost is shown")
+    parser.add_argument("--model", default="", help="Another model key from run_fal_3d.py (default: tripo_mv with --images, tripo with --image)")
     parser.add_argument("--target-tris", type=int, default=65000, help="Triangle budget (default: 65000)")
     parser.add_argument("--height-m", type=float, required=True, help="Real height in metres")
     parser.add_argument("--yaw-deg", type=float, default=0.0, help="Turn the model so that it faces the way your project expects")
@@ -77,9 +78,13 @@ def main() -> int:
     mesh_name = f"SM_{args.name}"
     problem = "" if re.fullmatch(r"[A-Za-z0-9_]+", args.name) else "--name may only hold letters, digits and underscores"
     problem = problem or name_problem(args.dest, prepped, mesh_name)
-    # Checked before paying, so a wrong path does not cost a model
+    # Checked first, so a wrong path costs neither money nor time
     if not problem and args.uproject and not Path(args.uproject).is_file():
         problem = f"Unreal project not found: {args.uproject}"
+    if not problem and args.uproject and not args.replace:
+        folder = asset_root(args.dest, prepped)
+        if (Path(args.uproject).parent / "Content" / folder.removeprefix("/Game/")).is_dir():
+            problem = f"{folder} is already in that project; pass --replace to overwrite it"
     if not problem and args.glb and not Path(args.glb).is_file():
         problem = f"model not found: {args.glb}"
     if problem:
