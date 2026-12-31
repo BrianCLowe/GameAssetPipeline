@@ -1,0 +1,6 @@
+bpy>=5.3,<5.4
+numba
+shapely
+scipy
+pillow
+numpy
