@@ -127,14 +127,20 @@ for it in range(45):
     Q=P.copy() if it==0 else Q+(.35 if it<30 else .15)*(P-Q);splat(Q,D)
 P=Q.copy()
 log('drape',D.max(),'tip z',np.percentile(P[:,-1,2],[5,50,95]).round(1))
+went=np.where(P[np.arange(NG),(P[:,:,2]<-33).argmax(1),1]<-3,1.,-1.);log('guides that ended on the other side',(went!=fwd).sum());fwd=went
+stuck=((np.diff(P[...,2],axis=1)>.05)&(P[:,1:,2]<-19)).sum(1)>1;log('guides caught on the shoulder',stuck.sum())
+near=cKDTree(np.c_[G0,side*20,fwd*20][~stuck]).query(np.c_[G0,side*20,fwd*20][stuck])[1]
+P[stuck]=P[~stuck][near]+(G0[stuck]-G0[~stuck][near])[:,None]
 # smooth guides against their neighbours, which removes crossings
-q=np.c_[G0,side*SK(G0[:,1]),fwd*2];_,nn=cKDTree(q).query(q,k=7)
+q=np.c_[G0,side*SK(G0[:,1]),fwd*20];_,nn=cKDTree(q).query(q,k=7)
 off=P-P[:,:1]
 for _ in range(2):off=.4*off+.6*off[nn].mean(1)
 P=off+P[:,:1]
 # ---------- strands
 r0,m0=scalp(A['N'],21);N=len(r0);ps=np.where(r0[:,0]>PART(r0[:,1]),1.,-1.)
-kg=cKDTree(np.c_[G0,side*SK(G0[:,1])]);dist,ii=kg.query(np.c_[r0,ps*SK(r0[:,1])],k=5)
+# a hair follows only guides that pass the shoulder on its own side, front or back, or the average runs through the body
+fs=fwd[cKDTree(np.c_[G0,side*SK(G0[:,1])]).query(np.c_[r0,ps*SK(r0[:,1])])[1]]
+kg=cKDTree(np.c_[G0,side*SK(G0[:,1]),fwd*20]);dist,ii=kg.query(np.c_[r0,ps*SK(r0[:,1]),fs*20],k=5)
 w=1/(dist+.12)**2;w/=w.sum(1)[:,None]
 K=A['pts']
 def guidecurve(ii,w,root):
@@ -143,8 +149,8 @@ def guidecurve(ii,w,root):
     return o+root[:,None].astype('f4')
 X=guidecurve(ii,w,r0)
 def assign(n,seed,jit):
-    r=np.random.default_rng(seed);c=r.choice(N,n,replace=False);q=np.c_[r0,ps*SK(r0[:,1])]
-    return c,cKDTree(q[c]).query(q+np.c_[r.normal(0,jit,(N,3)),np.zeros(N)])[1]
+    r=np.random.default_rng(seed);c=r.choice(N,n,replace=False);q=np.c_[r0,ps*SK(r0[:,1]),fs*20]
+    return c,cKDTree(q[c]).query(q+np.c_[r.normal(0,jit,(N,3)),np.zeros((N,2))])[1]
 c1,l1=assign(A['locks'],5,.18);c2,l2=assign(A['fine'],6,.05)
 s=np.arange(NP)*SEG
 r=np.random.default_rng(8);fly=(r.random(N)<.035)&((np.abs(np.degrees(np.arctan2(r0[:,0],-(r0[:,1]+4.5))))>80)|(r0[:,2]>-6));fk=np.where(fly,.25,1)[:,None]
@@ -198,7 +204,8 @@ def settle(Y,S,L):
                     for m in range(3):Y[a,i,m]+=n[m]*(need-q)
 settle(Y,SDF,L)
 # drop the few hairs that crossed the bare throat or the middle of the chest
-bad=((np.abs(Y[...,0])<3.0)&(Y[...,1]<-3)&(Y[...,2]<-19)&(Y[...,2]>-34)).any(1);log('dropped',bad.sum())
+bad=((np.abs(Y[...,0])<3.0)&(Y[...,1]<-3)&(Y[...,2]<-19)&(Y[...,2]>-34)).any(1);jump=(np.linalg.norm(np.diff(Y,axis=1),axis=2)>2.2*L[:,None]/K).any(1)
+log('dropped: throat',bad.sum(),'pushed through the body',(jump&~bad).sum());bad|=jump
 Y,r0,m0,l1,l2,ps,L=[q[~bad] for q in (Y,r0,m0,l1,l2,ps,L)];N=len(Y)
 u=np.linspace(0,1,K)[None]
 W=.0085*np.clip(r.normal(1,.12,N),.6,1.4)[:,None]*np.where(m0<1,.7,1)[:,None]*(1-.65*u**4)
