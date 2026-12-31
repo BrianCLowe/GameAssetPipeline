@@ -22,6 +22,8 @@ length in cm, number of locks, variation).
 
 - In Unreal, import with rotation (90, 0, 0) and scale (1, -1, 1); the face then looks along +Y. Tint the scalp under the hair in
   the skin texture, or bright skin shows through at the crown.
+- For Unreal, thin the tied styles with `N=45000` (strands get thicker to match) and export all 150 points, so the small braids stay
+  crisp.
 - Units are cm, Z up, the face looks along -Y, and the origin is at crown height, not at the feet.
 - The Alembic file carries `groom_guide`, `groom_width`, `groom_root_uv`, `groom_id` and `groom_group_id` for Unreal's groom
   importer (enable the Alembic Groom Importer plugin).
