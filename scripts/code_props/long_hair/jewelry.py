@@ -1,15 +1,20 @@
 """Gold hair jewelry fitted to a braided or tied-up style. Usage: jewelry.py bust=out/bust.npz hair=out/braid.npz out=out/braid_gold [glb=1]
 
 Make the hair with tied.py jewels=1 first. Pieces: engraved cuffs round the braids, a vine with leaves and berries round the
-bun, and fine chains with drops that hang by gravity and rest on the hair. Sizes come from the hair itself. Writes .npz for render.py and, with glb=1, a .glb."""
+bun, and fine chains with drops that hang by gravity and rest on the hair. Sizes come from the hair itself. Writes .npz for render.py and, with glb=1, a .glb.
+
+split=N also writes each cuff of braid N, and the chain on its first cuff, as its own piece (OUT_cuff0 ...), in the same place as in
+the full set, so an engine can hang each one on the braid's nearest bone. OUT_pieces.npz holds where each sits: origin and axes."""
 import sys
 import numpy as np
 from scipy.ndimage import distance_transform_edt,gaussian_filter
 from head import H,dim,field,grad,lo,sd
-A=dict(bust='out/bust.npz',hair='out/braid.npz',out='out/gold',glb=0,seed=5)
+A=dict(bust='out/bust.npz',hair='out/braid.npz',out='out/gold',glb=0,seed=5,split=-1)
 for x in sys.argv[1:]:
     k,v=x.split('=');A[k]=type(A[k])(v)
-h=np.load(A['hair']);P=h['P'].astype('f8');GR=h['group'];style=str(h['style']);b=np.load(A['bust']);r=np.random.default_rng(A['seed']);V=[];F=[];n0=0
+h=np.load(A['hair']);P=h['P'].astype('f8');GR=h['group'];style=str(h['style']);b=np.load(A['bust']);r=np.random.default_rng(A['seed']);V=[];F=[];n0=0;PC={}
+def piece(i,name,k,p,*axes):
+    if i==A['split']:PC[name]=(k,len(V),np.array([p,*axes]))
 def unit(v):return v/(np.linalg.norm(v,axis=-1,keepdims=True)+1e-9)
 def add(v,f):
     global n0
@@ -127,9 +132,9 @@ if 'bun' in h:
         for i,L in ((2,1.6),(3,1.35),(4,1.2)):
             a=ax(i)
             for j,s in enumerate(a['cuffs']):
-                p,T,O,B,ra,rb=cuff(a,s,L)
-                if j==0:e=p+T*L*.42+O*(rb+.14);q=hang(e,1.9);chain(q,.16);drop(q[-1],.7)
-            cuff(a,float(a['end'])+.1,1.1)
+                k=len(V);p,T,O,B,ra,rb=cuff(a,s,L);piece(i,f'cuff{j}',k,p,T,O,B)
+                if j==0:k=len(V);e=p+T*L*.42+O*(rb+.14);q=hang(e,1.9);chain(q,.16);drop(q[-1],.7);piece(i,'chain',k,e,T,O,B)
+            k=len(V);p,T,O,B,ra,rb=cuff(a,float(a['end'])+.1,1.1);piece(i,'end',k,p,T,O,B)
 else:
     top=[]
     for i in (0,1):
@@ -144,11 +149,14 @@ else:
     p,T,O,B,ra,rb=cuff(a,float(a['end'])+.1,1.5)
 np.savez(A['out']+'_hair.npz',**{**dict(h),'P':P.astype('f4')})
 v=np.concatenate(V).astype('f4');f=np.concatenate(F).astype('i4');np.savez(A['out']+'.npz',v=v,f=f);print('jewelry',len(v),'vertices',len(f),'triangles')
+OUT=[('',v,f)]+[('_'+k,np.concatenate(V[i:j]).astype('f4'),np.concatenate(F[i:j]).astype('i4')-sum(map(len,V[:i]))) for k,(i,j,_) in PC.items()]
+if PC:np.savez(A['out']+'_pieces.npz',names=np.array(list(PC)),frames=np.array([x[2] for x in PC.values()]));[np.savez(A['out']+k+'.npz',v=v,f=f) for k,v,f in OUT[1:]];print('pieces',{k[1:]:len(v) for k,v,_ in OUT[1:]})
 if A['glb']:
     import bpy
-    if 'q' in b:
-        from fit import backward
-        v=backward(v.astype('f8'),b['q']).astype('f4')
-    bpy.ops.wm.read_factory_settings(use_empty=True);me=bpy.data.meshes.new('HairJewelry');me.from_pydata((v*.01).tolist(),[],f.tolist());me.polygons.foreach_set('use_smooth',[True]*len(f))
-    m=bpy.data.materials.new('AntiqueGold');m.use_nodes=True;q=m.node_tree.nodes['Principled BSDF'];q.inputs['Base Color'].default_value=(.80,.50,.17,1);q.inputs['Metallic'].default_value=1;q.inputs['Roughness'].default_value=.27;me.materials.append(m)
-    o=bpy.data.objects.new('HairJewelry',me);bpy.context.scene.collection.objects.link(o);bpy.ops.export_scene.gltf(filepath=A['out']+'.glb')
+    for tag,v,f in OUT:
+        if 'q' in b:
+            from fit import backward
+            v=backward(v.astype('f8'),b['q']).astype('f4')
+        bpy.ops.wm.read_factory_settings(use_empty=True);me=bpy.data.meshes.new('HairJewelry');me.from_pydata((v*.01).tolist(),[],f.tolist());me.polygons.foreach_set('use_smooth',[True]*len(f))
+        m=bpy.data.materials.new('AntiqueGold');m.use_nodes=True;q=m.node_tree.nodes['Principled BSDF'];q.inputs['Base Color'].default_value=(.80,.50,.17,1);q.inputs['Metallic'].default_value=1;q.inputs['Roughness'].default_value=.27;me.materials.append(m)
+        o=bpy.data.objects.new('HairJewelry',me);bpy.context.scene.collection.objects.link(o);bpy.ops.export_scene.gltf(filepath=A['out']+tag+'.glb')
