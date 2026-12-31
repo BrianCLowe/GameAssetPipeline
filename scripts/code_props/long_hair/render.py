@@ -5,7 +5,7 @@ ap=argparse.ArgumentParser()
 ap.add_argument('--bust',default='out/bust.npz')
 ap.add_argument('--hair',default='');ap.add_argument('--out',default='out/');ap.add_argument('--views',default='front,q,side,back')
 ap.add_argument('--res',type=int,default=700);ap.add_argument('--spp',type=int,default=48);ap.add_argument('--sub',type=int,default=1)
-ap.add_argument('--color',default='brown');ap.add_argument('--zoom',type=float,default=1);ap.add_argument('--rad',type=float,default=1.)
+ap.add_argument('--color',default='brown');ap.add_argument('--jewels',default='');ap.add_argument('--zoom',type=float,default=1);ap.add_argument('--rad',type=float,default=1.)
 a=ap.parse_args()
 bpy.ops.wm.read_factory_settings(use_empty=True)
 S=bpy.context.scene;S.render.engine='CYCLES';C=S.cycles
@@ -27,8 +27,9 @@ def mesh(n,v,f,m,sub=2):
     return o
 d=np.load(a.bust)
 skin=mat('skin',(.62,.43,.34),.5,.25)
-body=mesh('body',d['bv'],d['bf'],skin);mesh('eyes',d['ev'],d['ef'],mat('eye',(.5,.45,.42),.25))
-if 'cv' in d:
+body=mesh('body',d['bv'],d['bf'],skin)
+if len(d['ef']):mesh('eyes',d['ev'],d['ef'],mat('eye',(.5,.45,.42),.25))
+if len(d['cf']):
     o=mesh('cloth',d['cv'],d['cf'],mat('cloth',(.055,.085,.075),.85),0);s=o.modifiers.new('t','SOLIDIFY');s.thickness=.25;s.offset=0
 if a.hair:
     h=np.load(a.hair)
@@ -46,18 +47,24 @@ if a.hair:
     m=bpy.data.materials.new('hair');m.use_nodes=True;nt=m.node_tree;nt.nodes.clear()
     b=nt.nodes.new('ShaderNodeBsdfHairPrincipled');out=nt.nodes.new('ShaderNodeOutputMaterial');nt.links.new(b.outputs[0],out.inputs[0])
     b.parametrization='MELANIN'
-    mel,red,tint={'brown':(.56,.3,None),'dark':(.85,.35,None),'blonde':(.22,.45,None),'auburn':(.5,.9,None)}[a.color]
+    mel,red,tint={'brown':(.56,.3,None),'dark':(.85,.35,None),'blonde':(.22,.45,None),'auburn':(.5,.9,None),'midnight':(.8,.3,None)}[a.color]
     b.inputs['Melanin'].default_value=mel;b.inputs['Melanin Redness'].default_value=red
     b.inputs['Roughness'].default_value=.28;b.inputs['Radial Roughness'].default_value=.38;b.inputs['Coat'].default_value=.05
     b.inputs['Random Color'].default_value=.35;b.inputs['Random Roughness'].default_value=.2
+    if a.color=='midnight':b.parametrization='COLOR';b.inputs['Color'].default_value=(.018,.034,.068,1)
     cu.materials.append(m)
+if a.jewels:
+    j=np.load(a.jewels);g=mat('gold',(.80,.50,.17),.27);nt=g.node_tree;b=nt.nodes['Principled BSDF'];b.inputs['Metallic'].default_value=1
+    ao=nt.nodes.new('ShaderNodeAmbientOcclusion');ao.inputs['Distance'].default_value=.25;mx=nt.nodes.new('ShaderNodeMix');mx.data_type='RGBA'
+    mx.inputs[6].default_value=(.10,.05,.02,1);mx.inputs[7].default_value=(.80,.50,.17,1);nt.links.new(ao.outputs['AO'],mx.inputs[0]);nt.links.new(mx.outputs[2],b.inputs['Base Color'])   # antique: dark in the crevices
+    mesh('jewels',j['v'],j['f'],g,0)
 def light(loc,size,e,col=(1,1,1),to=(0,-3,-14)):
     l=bpy.data.lights.new('l','AREA');l.size=size;l.energy=e;l.color=col;o=bpy.data.objects.new('l',l);S.collection.objects.link(o)
     o.location=loc;o.rotation_euler=(Vector(to)-Vector(loc)).to_track_quat('-Z','Y').to_euler();return o
 w=bpy.data.worlds.new('w');S.world=w;w.use_nodes=True;w.node_tree.nodes['Background'].inputs[0].default_value=(.20,.21,.23,1);w.node_tree.nodes['Background'].inputs[1].default_value=.8
 cam=bpy.data.cameras.new('c');co=bpy.data.objects.new('c',cam);S.collection.objects.link(co);S.camera=co;cam.lens=85;cam.clip_end=5000
 L=None
-views={'front':(0,-5,-21,.86),'q':(38,-5,-21,.86),'side':(90,-3,-21,.86),'back':(180,-3,-24,.98),'bq':(145,-3,-24,1.1),'top':(0,0,0,.6),'bhead':(152,-2,-11,.5),'braid':(28,-6,-22,.8),'face':(25,-7,-12,.55),'ends':(165,0,-42,.5)}
+views={'front':(0,-5,-21,.86),'q':(38,-5,-21,.86),'side':(90,-3,-21,.86),'back':(180,-3,-24,.98),'bq':(145,-3,-24,1.1),'top':(0,0,0,.6),'bun':(150,2,-8,.36),'drape':(38,-6,-26,.62),'cuffs':(28,-10,-33,.34),'join':(172,2,-15,.3),'brow':(0,-5,-7,.36),'bhead':(152,-2,-11,.5),'braid':(28,-6,-22,.8),'face':(25,-7,-12,.55),'ends':(165,0,-42,.5)}
 for v in a.views.split(','):
     az,ey,ez,z=views[v];t=math.radians(az);D=190*z*a.zoom*1.0
     tgt=Vector((0,ey+1 if v!='front' else -3,ez));el=60 if v=='top' else 4

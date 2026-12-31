@@ -7,7 +7,7 @@ clumps and larger locks, gets waves, stray hairs and a haircut."""
 import sys,time
 import numba as nb,numpy as np
 from scipy.spatial import cKDTree
-from head import H,PART,field,grad,hairline,sd,scalp,ss
+from head import H,PART,babies,field,grad,hairline,sd,scalp,ss
 A=dict(bust='out/bust.npz',N=80000,NG=2600,seed=3,wave=1.15,period=11.5,locks=230,fine=3600,out='out/hair.npz',pts=60,pack=26.,mix=.9)
 for x in sys.argv[1:]:
     k,v=x.split('=');A[k]=type(A[k])(v)
@@ -55,8 +55,8 @@ def grow(P,Q,S,D,side,rank,fr,fwd,rest,push):
             fx,fy,fz=flow(x,y,z,side[g],a,b,c,fr[g])
             lift=.13*np.exp(-(i-1)*.7)*(.4+rank[g])
             gx=0.;gy=0.;gz=-1.
-            if z<-17 and z>-37: gy=-.22*fwd[g]
-            if z<-17: gx=-.3*min(max((abs(x)-9.)/4.,0.),1.)*(1. if x>0 else -1.)
+            if z<-17 and z>-37: gy=-(.22 if fwd[g]>0 or z<-27 else .4)*fwd[g]
+            if z<-15: gx=-(.3*min(max((abs(x)-9.)/4.,0.),1.) if fwd[g]>0 else .40*min(max((abs(x)-7.)/4.,0.),1.))*(1. if x>0 else -1.)
             tx=on*(fx+lift*a)+(1-on)*gx;ty=on*(fy+lift*b)+(1-on)*gy;tz=on*(fz+lift*c)+(1-on)*gz
             if i==1: hx,hy,hz=tx,ty,tz
             # crowding, looked up where this guide lay last time
@@ -87,9 +87,11 @@ split=np.where(side>0,88,62)+14*coh                        # more hair forward o
 fwd=np.where(az<split,1.,-1.)
 P=np.repeat(G0[:,None],NP,1);D=np.zeros((62,62,84));Q=P.copy()
 for it in range(45):
-    push=0 if it==0 else .22
+    if it==1:   # hair already hanging in front of the shoulder's ridge goes forward; sending it back piles it up there
+        neck=P[np.arange(NG),(P[:,:,2]<-19).argmax(1),1];fwd=np.where(neck<np.where(side>0,.6,-.6)+.5*coh,1.,-1.)
+    push=0 if it<2 else .22
     grow(P,Q,SDF,D,side,rank,fr,fwd,A['pack'],push)
-    Q=P.copy() if it==0 else Q+(.35 if it<30 else .15)*(P-Q);splat(Q,D)
+    Q=P.copy() if it<2 else Q+(.35 if it<30 else .15)*(P-Q);splat(Q,D)
 P=Q.copy()
 log('drape',D.max(),'tip z',np.percentile(P[:,-1,2],[5,50,95]).round(1))
 went=np.where(P[np.arange(NG),(P[:,:,2]<-33).argmax(1),1]<-3,1.,-1.);log('guides that ended on the other side',(went!=fwd).sum());fwd=went
@@ -174,5 +176,6 @@ log('dropped: throat',bad.sum(),'pushed through the body',(jump&~bad).sum());bad
 Y,r0,m0,l1,l2,ps,L=[q[~bad] for q in (Y,r0,m0,l1,l2,ps,L)];N=len(Y)
 u=np.linspace(0,1,K)[None]
 W=.0085*np.clip(r.normal(1,.12,N),.6,1.4)[:,None]*np.where(m0<1,.7,1)[:,None]*(1-.65*u**4)
-np.savez(A['out'],P=Y.astype('f4'),W=np.broadcast_to(W,(N,K)).astype('f4'),lock=l1,fine=l2,G=P.astype('f4'),side=ps)
+B,BW=babies(d,1800,41,K,SDF);Y=np.r_[Y,B].astype('f4');W=np.r_[np.broadcast_to(W,(N,K)),BW].astype('f4');l1,l2,ps=[np.r_[q,np.full(len(B),-1)] for q in (l1,l2,ps)]
+np.savez(A['out'],P=Y,W=W,lock=l1,fine=l2,G=P.astype('f4'),side=ps)
 log('done',N,K,'mean length',L.mean().round(1),'finite',np.isfinite(Y).all())
