@@ -144,7 +144,7 @@ def wood(x, d, z, s, hw, L, tone, knots, wx, wd, wz, ao, edge, stain, near, fron
         c = np.array((t0, t1, t2))*g*(1-kn)+c*kn
         th = 1.5*math.tanh(th/1.5)      # deep pits read as rough plaster from a few steps back
         h = .00011*th+.00050*(late*ringv-.26)+.00025*fib2-.0032*crack-.0008*hair+adze-.0016*dent+.0007*kn-.0004*damp*(th*.165+.5)
-    wea = ss(-.12, .42, fbm(wx*2.6+s, wd*3, wz*1.8, 4)+.12*fib+.28*(late-.3)+.18*(wz-.9))*(.78 if tw <= 0 else .34)     # sun-bleached ridges
+    wea = ss(-.12, .42, fbm(wx*2.6+s, wd*3, wz*1.8, 4)+.12*fib+.28*(late-.3)+.18*(wz-.9))*(.78 if tw <= 0 else .56)     # sun-bleached ridges
     c = c*(1-wea)+grey*wea*(.80+.35*fib2+.55*fib-.38*late)
     c = c*(1-kn*.62)+np.array((.052, .024, .011))*kn*.62
     c = c*tone
