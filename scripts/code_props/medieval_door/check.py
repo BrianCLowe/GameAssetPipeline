@@ -18,3 +18,15 @@ for o in bpy.data.objects:
         k=np.logical_and.reduce([x>1e-6 for x in e])|np.logical_and.reduce([x<-1e-6 for x in e]); c[lo[1]:hi[1],lo[0]:hi[0]]+=k.astype(np.uint8)
     print(o.name,'tris',n,'verts',len(v),'size',np.ptp(v,0).round(3),'min',v.min(0).round(3),'uv',uv.min().round(4),uv.max().round(4),'mats',len(m.materials),'overlap texels',(c>1).sum(),'of',(c>0).sum())
     d=np.sqrt(a2/a3.clip(1e-12))*4096/1000; print('texel density px/mm p1,p50,p99',np.percentile(d[a3>1e-9],[1,50,99]).round(2))
+# with one-sided materials, nothing seen from outside may show its back
+from mathutils import Vector
+bpy.context.view_layer.update(); dg = bpy.context.evaluated_depsgraph_get(); sc = bpy.context.scene
+for name, s, tilt in (('front', -1, 0), ('back', 1, 0), ('front from left', -1, .6), ('front from right', -1, -.6), ('back from left', 1, .6), ('back from right', 1, -.6)):
+    bad = hit = 0; d = Vector((tilt, -s, -.15)).normalized()
+    for x in np.arange(-.02, v[:, 0].max(), .004):
+        for z in np.arange(.02, v[:, 2].max(), .006):
+            ok, loc, nrm, *_ = sc.ray_cast(dg, Vector((x, 0, z))-d*2, d)
+            if ok: hit += 1; bad += nrm.dot(d) > 1e-3
+    print('facing check', name, 'back faces', bad, 'of', hit)
+g = [o for o in bpy.data.objects if o.type == 'MESH'][0].data
+c = v[(v[:, 0] < -.0174)]; print('hinge knuckle: leftmost point at y', c[:, 1].mean().round(4), '(0 means the pin is on the pivot)')

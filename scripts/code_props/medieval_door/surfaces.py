@@ -71,7 +71,7 @@ def raster(res, tris, pos, loc, pid, tid, P3, L3, N):
                             L3[y,x,c] = w0*loc[t,0,c]+w1*loc[t,1,c]+w2*loc[t,2,c]
 
 @njit(**F)
-def wood(x, d, z, s, hw, L, tone, knots, wx, wd, wz, ao, edge, stain, near, front, out):
+def wood(x, d, z, s, hw, L, tone, knots, wx, wd, wz, ao, edge, stain, near, front, fq, out):
     # x across, d depth, z along the grain
     drift = .05*pn(z*.7, s, 1.5)+.012*pn(z*2.6, s, 7.7)
     px = hw*1.1*math.sin(s*12.9)+drift; py = -(.035+.05*abs(math.sin(s*7.7)))*(1 if math.sin(s*3) > 0 else -1)
@@ -84,12 +84,13 @@ def wood(x, d, z, s, hw, L, tone, knots, wx, wd, wz, ao, edge, stain, near, fron
         r += kr*1.5*math.exp(-(e/(kr*2.1))**2)
         if e/kr < kd: kd = e/kr
     kn = 1-ss(.75, 1.15, kd)
-    sp = .0052*(1+.35*pn(r*40, s, 3.3)); ph = r/sp; f = ph-math.floor(ph)
-    late = ss(.35, .86, f)*(1-ss(.90, 1., f))            # dark hard latewood band
+    ph = r/.0052+1.3*pn(r*40, s, 3.3); f = ph-math.floor(ph)
+    # ring spacing varies by shifting the phase: dividing by a varying width squeezes outer rings below a texel
+    late = ss(.35, .86, f)*(1-ss(.84, 1., f))            # dark hard latewood band
     ringv = .75+.5*pn(math.floor(ph)*.77, s, 9.1)
-    fib = .55*pn(x*420, d*260+s, z*7)+.45*pn(x*900, d*260+s, z*16)
+    fib = .55*pn(x*min(420., fq), d*260+s, z*7)+.45*pn(x*min(900., fq*1.1), d*260+s, z*16)
     fib2 = fbm(x*110, d*110+s, z*2.4, 3)
-    pores = ss(.16, .42, pn(x*760, d*260+s, z*34))*(1-.8*late); spl = ss(.18, .5, pn(x*330, d*200+s, z*4.5))*ss(-.05, .3, pn(x*14, s+6, z*3))
+    pores = ss(.16, .42, pn(x*min(760., fq), d*260+s, z*34))*(1-.8*late); spl = ss(.18, .5, pn(x*min(330., fq), d*200+s, z*4.5))*ss(-.05, .3, pn(x*14, s+6, z*3))
     if kn > 0:
         kf = kd*7+.8*pn(x*70, z*70, s); kf -= math.floor(kf)
         late = late*(1-kn)+kn*(.55+.45*kf); fib *= (1-kn*.7)
@@ -157,7 +158,7 @@ def iron(x, d, z, s, wx, wd, wz, ao, edge, od, out):
     out[0], out[1], out[2] = c[0], c[1], c[2]; out[3] = min(.95, max(.22, ro)); out[4] = met; out[5] = h
 
 @njit(parallel=True, **F)
-def shade(tid, P3, L3, ao, edge, kind, seed, hw, Ln, tone, knots, near, stain, x_off, px, oidx, odist, out):
+def shade(tid, P3, L3, ao, edge, kind, seed, hw, Ln, tone, knots, near, stain, x_off, px, oidx, odist, fq, out):
     H, W = tid.shape
     for y in prange(H):
         o = np.zeros(6)
@@ -168,7 +169,7 @@ def shade(tid, P3, L3, ao, edge, kind, seed, hw, Ln, tone, knots, near, stain, x
             if kind[t] == 0:
                 fr = 1. if wd > .017 else 0.; u = (wx-x_off+.05)/px; v = wz/px
                 st = samp(stain, u, v) if fr > 0 else 0.; ne = samp(near, u, v) if fr > 0 else 0.
-                wood(lx, ld, lz, seed[t], hw[t], Ln[t], tone[t], knots[t], wx, wd, wz, ao[y,x], edge[y,x], st, ne, fr, o)
+                wood(lx, ld, lz, seed[t], hw[t], Ln[t], tone[t], knots[t], wx, wd, wz, ao[y,x], edge[y,x], st, ne, fr, fq, o)
             elif kind[t] == 1:
                 od = 1.
                 if oidx[t] >= 0: od = samp(odist[oidx[t]], (lx+.15)/.0005, (lz+.25)/.0005)

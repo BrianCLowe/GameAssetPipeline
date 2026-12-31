@@ -14,6 +14,7 @@ P = dict(
     handle_z=1.10, ring_r=0.068, nail_r=0.0155,
 )
 WOOD, IRON, VOID = 0, 1, 2
+KNUCKLE_R = .0175
 
 class Part:
     def __init__(s, kind, seed, grain_len=1.0, scale=1.0, half_w=.1):
@@ -217,7 +218,7 @@ def build():
         q = plate(st, t, .0022, tw, rng.uniform(0, 100)); q.outline = st; parts.append(q)
         flat.append(affinity.translate(st, 0, z))
         # knuckle round the hinge pin
-        kn = Part(IRON, rng.uniform(0, 100)); R = .0175; hh = P['strap_w']/2
+        kn = Part(IRON, rng.uniform(0, 100)); R = KNUCKLE_R; hh = P['strap_w']/2
         prof = [(-hh-.017, .004), (-hh-.016, .0085), (-hh-.012, .0105), (-hh-.004, .0105), (-hh-.0035, .012), (-hh, R-.0025), (-hh+.0025, R), (0, R),
                 (hh-.0025, R), (hh, R-.0025), (hh+.0035, .012), (hh+.004, .0105), (hh+.012, .0105), (hh+.016, .0085), (hh+.017, .004)]
         rings = [[(r*math.cos(2*math.pi*i/18), r*math.sin(2*math.pi*i/18), h) for i in range(18)] for h, r in prof]
