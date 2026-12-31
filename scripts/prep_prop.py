@@ -34,10 +34,13 @@ if _SCRIPTS_DIR not in sys.path:
 
 import blender_launch  # noqa: E402
 
-# Share of the surface whose colour may differ clearly from the source at the same spot.
-MAX_COLOR_MISMATCH_PCT = 0.5
-# Smallest bake cage as a share of the bounding-box diagonal (proven on the ChessMatch3 pieces as 3 mm at ~2 m).
-MIN_CAGE = 0.0015
+# Share of the surface whose colour may differ from the source at the same spot by more than the tolerance.
+# On four ChessMatch3 pieces, smeared versions scored 0.62-1.89% and good ones 0.05-0.12%.
+COLOR_TOLERANCE = 0.04
+MAX_COLOR_MISMATCH_PCT = 0.3
+# Bake cages as a share of the bounding-box diagonal (the wide one is proven on the same pieces, 3 mm at ~2 m).
+MIN_TIGHT_CAGE = 0.0002
+MIN_WIDE_CAGE = 0.0015
 
 
 def parse_cli_args(argv: list[str]) -> argparse.Namespace:
@@ -174,12 +177,21 @@ def _glows(mat) -> bool:
     return color.is_linked or max(color.default_value[:3]) > 0.0
 
 
-def _cage_size(source, obj, diag: float) -> float:
-    """Far enough out to clear the source everywhere, so no bake ray starts inside it and misses."""
+def _cage_sizes(source, obj, diag: float) -> tuple[float, float]:
+    """A tight cage for most of the surface and a wide one that clears the source everywhere.
+
+    A wide cage alone reaches through thin walls and across narrow gaps (ears, nostrils) and picks up the
+    colour of the other side, so it only fills what the tight one misses.
+    """
+    import numpy as np
     from mathutils.bvhtree import BVHTree
 
     tree = BVHTree.FromPolygons([v.co for v in source.data.vertices], [p.vertices for p in source.data.polygons])
-    return max(diag * MIN_CAGE, 1.2 * max(tree.find_nearest(p.center)[3] for p in obj.data.polygons))
+    gaps = np.array([tree.find_nearest(p.center)[3] for p in obj.data.polygons])
+    return (
+        max(diag * MIN_TIGHT_CAGE, 1.2 * float(np.percentile(gaps, 95))),
+        max(diag * MIN_WIDE_CAGE, 1.2 * float(gaps.max())),
+    )
 
 
 def _bake(source, obj, size: int, diag: float) -> dict:
@@ -210,7 +222,7 @@ def _bake(source, obj, size: int, diag: float) -> dict:
     obj.data.materials.clear()
     obj.data.materials.append(mat)
 
-    cage = _cage_size(source, obj, diag)
+    tight, wide = _cage_sizes(source, obj, diag)
     originals = list(source.data.materials)
     channels = ["normal", "basecolor", "orm"]
     if any(_glows(m) for m in originals):
@@ -222,31 +234,34 @@ def _bake(source, obj, size: int, diag: float) -> dict:
             source.data.materials[i] = m if ch == "normal" else m.copy()
             if ch != "normal":
                 _emit(source.data.materials[i], ch)
-        img = bpy.data.images.new(f"T_{obj.name}_{ch}", size, size, alpha=True, is_data=is_data)
-        img.generated_color = (0.0, 0.0, 0.0, 0.0)
-        target.image = img
-        nt.nodes.active = target
         source.hide_render = False
         source.select_set(True)
         obj.select_set(True)
         bpy.context.view_layer.objects.active = obj
-        bpy.ops.object.bake(
-            type="NORMAL" if ch == "normal" else "EMIT", use_selected_to_active=True, normal_space="TANGENT",
-            cage_extrusion=cage, max_ray_distance=cage * 2.3,
-            margin=max(8, size // 128), margin_type="EXTEND",
-        )
-        px = np.empty(size * size * 4, dtype=np.float32)
-        img.pixels.foreach_get(px)
-        px = px.reshape(-1, 4)
-        if ch == "normal":
-            px[px[:, 3] <= 0.0, :3] = (0.5, 0.5, 1.0)
+        layers = []
+        for cage, margin in ((tight, 0), (wide, max(8, size // 128))):
+            img = bpy.data.images.new("_bake", size, size, alpha=True, is_data=is_data)
+            img.generated_color = (0.0, 0.0, 0.0, 0.0)
+            target.image = img
+            nt.nodes.active = target
+            bpy.ops.object.bake(
+                type="NORMAL" if ch == "normal" else "EMIT", use_selected_to_active=True, normal_space="TANGENT",
+                cage_extrusion=cage, max_ray_distance=cage * 2.3, margin=margin, margin_type="EXTEND",
+            )
+            px = np.empty(size * size * 4, dtype=np.float32)
+            img.pixels.foreach_get(px)
+            layers.append(px.reshape(-1, 4))
+            bpy.data.images.remove(img)
+        hit, px = layers[0][:, 3] > 0.0, layers[1]
+        px[hit] = layers[0][hit]
+        # Unused texture space gets a neutral fill, so distant mips do not darken towards black
+        empty = px[:, 3] <= 0.0
+        px[empty, :3] = (0.5, 0.5, 1.0) if ch == "normal" else px[~empty, :3].mean(0)
         px[:, 3] = 1.0
-        final = bpy.data.images.new(img.name + "_out", size, size, alpha=False, is_data=is_data)
+        final = bpy.data.images.new(f"T_{obj.name}_{ch}", size, size, alpha=False, is_data=is_data)
         final.pixels.foreach_set(px.ravel())
         final.update()
         final.pack()
-        bpy.data.images.remove(img)
-        final.name = f"T_{obj.name}_{ch}"
         images[ch] = final
         print(f"[prep] baked {ch}", flush=True)
     for i, m in enumerate(originals):
@@ -352,7 +367,7 @@ def _color_mismatch_pct(source, obj, baked_color) -> float | None:
             found = lookup(px, hit_uv[sel])
             low[sel], high[sel] = np.minimum(low[sel], found), np.maximum(high[sel], found)
     off = np.maximum(low - shown, shown - high).max(1)
-    return float((off > 0.12).mean() * 100.0)
+    return float((off > COLOR_TOLERANCE).mean() * 100.0)
 
 
 def main() -> int:
