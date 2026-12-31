@@ -54,8 +54,11 @@ def cuff(a,s,L,wall=.07,beads=True):
     u=Th*N/2;w1=np.sin(u*2)*.42;scroll=np.exp(-((Z-w1)/.085)**2)+np.exp(-((Z+w1)/.085)**2)+.9*np.exp(-(((Z)/.13)**2+((np.mod(u*2/np.pi+.5,1)-.5)/.11)**2))
     d=.055*rim+.045*np.clip(scroll,0,1.1)*(np.abs(Z)<.6)-.02*(np.abs(Z)<.6);d*=np.clip(L/1.3,.6,1.2);bulge=.05*(1-Z**2)
     co,si=np.cos(Th),np.sin(Th);R=lambda e:p+((ra+e)*co)[...,None]*B+((rb+e)*si)[...,None]*O+(Z*L/2)[...,None]*T
-    out=R(d+bulge);inn=R(np.full_like(Z,-wall));f=grid(n,k);add(out.reshape(-1,3),f);add(inn.reshape(-1,3),f[:,::-1])
-    for e in (0,k-1):add(np.stack([out[:,e],inn[:,e]],1).reshape(-1,3),grid(n,2) if e else grid(n,2)[:,::-1])
+    out=R(d+bulge);inn=R(np.full_like(Z,-wall));f=grid(n,k);o_=out.reshape(-1,3);tri=o_[f[:,:3]]
+    # faces must point away from the braid: engines draw only their front side
+    fl=-1 if (np.cross(tri[:,1]-tri[:,0],tri[:,2]-tri[:,0])*(tri.mean(1)-p)).sum()<0 else 1
+    add(o_,f[:,::fl]);add(inn.reshape(-1,3),f[:,::-fl])
+    for e in (0,k-1):add(np.stack([out[:,e],inn[:,e]],1).reshape(-1,3),grid(n,2)[:,::fl if e else -fl])
     if beads:
         for t in np.arange(N)*2*np.pi/N+np.pi/N/2:ball(p+(ra+.06)*np.cos(t)*B+(rb+.06)*np.sin(t)*O,.075*np.clip(L/1.3,.7,1.2),k=7)
     return p,T,O,B,ra,rb
