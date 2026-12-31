@@ -128,7 +128,7 @@ def wood(x, d, z, s, hw, L, tone, knots, wx, wd, wz, ao, edge, stain, near, fron
     lm = min(1., late*ringv*.85); c = c*(1-lm)+dark*lm*1.25
     c = c*(1-pores*.55)*(1-spl*.45)*(1+.38*fib)
     if tw > 0:        # photographic grain from a tile, bent round the knots, a different patch for every board
-        gx = x+abs(d)*x/hw      # carries on round the edges of the board, with no jump in the middle of a face
+        gx = x+d      # carries on round the edges of the board, true to scale on faces and edges alike
         for q in range(knots.shape[0]):
             kx, kz, kr = knots[q]; dx = x-kx
             gx -= 1.2*kr*math.exp(-((z-kz)/(3.*kr))**2-abs(dx)/(3.*kr))*math.tanh(dx/(.5*kr))
