@@ -7,7 +7,7 @@ import numba as nb,numpy as np
 from scipy.spatial import cKDTree
 from scipy.interpolate import CubicSpline
 from head import babies,field,grad,hairline,sd,scalp,ss
-A=dict(style='braid',bust='out/bust.npz',loose='out/hair.npz',out='out/tied.npz',N=80000,pts=150,seed=4)
+A=dict(style='braid',bust='out/bust.npz',loose='out/hair.npz',out='out/tied.npz',N=80000,pts=150,seed=4,jewels=0)          # jewels=1 narrows the braids where jewelry.py puts its cuffs
 for x in sys.argv[1:]:
     k,v=x.split('=');A[k]=type(A[k])(v)
 T0=time.time();log=lambda *a:print(f'{time.time()-T0:5.1f}s',*a,flush=True)
@@ -63,16 +63,19 @@ def disc(idx,j=.16):
     """place in the bundle: neighbours on the scalp stay neighbours"""
     q=np.random.default_rng(7);n=5000;rr=np.sqrt(q.random(n));t=q.random(n)*2*np.pi;c=np.stack([rr*np.cos(t),rr*np.sin(t)],1)[l2[idx]]+r.normal(0,j,(len(idx),2))
     return c/np.maximum(1,np.linalg.norm(c,axis=1))[:,None]
-def braid(ax,idx,W,pitch,lead,tail=5.,taper=.65,tie=True,twist=.5,slim=0,k=None,neck=.42):
+def braid(ax,idx,W,pitch,lead,tail=5.,taper=.65,tie=True,twist=.5,slim=0,k=None,neck=.42,cuffs=(),squeeze=.56):
     """three-strand braid; W is its half width"""
     n=len(idx);D=disc(idx);k=lobe(ax,idx) if k is None else np.full(n,k);S=np.linspace(0,1,150)[None]*(ax['L']*np.clip(1-r.exponential(.03,n),.8,1) if tie else np.full(n,ax['L']))[:,None]
     end=ax['L']-tail if tie else ax['L']+9
     sc=1-(1-taper)*np.clip(S/ax['L'],0,1);on=ss(0,lead,S)*(1-ss(end-2.2,end-.2,S))
     if slim:sc=sc*(.5+.5*ss(0,slim,S))      # starts slim, so it lies close at the temple
+    for c in (cuffs if A['jewels'] else ()):sc=sc*(1-(1-squeeze)*np.exp(-((S-c*ax['L'])/(.62*W+.35))**4))
     ph=2*np.pi*(S/pitch+k[:,None]/3)
     a=.56*W*np.sin(ph)*on*sc;b=.27*W*np.sin(2*ph)*on*sc
     rad=(.54*on+neck*(1-on))*W*sc
+    ax['cuffs']=[c*ax['L'] for c in cuffs]
     if tie:
+        ax['end']=end
         g=np.clip((S-end)/tail,0,1);rad=np.where(S>end-.3,W*sc*(.30+.55*np.sin(np.pi*np.minimum(g*1.15,1))**.8*(1-.4*g)),rad)
     t=twist*2*np.pi*S/pitch;u=D[:,:1]*np.cos(t)-D[:,1:]*np.sin(t);v=D[:,:1]*np.sin(t)+D[:,1:]*np.cos(t)
     return follow(ax,S,a+rad*u,b+rad*.80*v)
@@ -108,13 +111,14 @@ def bridge(P,c,Q,J,join):
     a=np.arange(len(P));e=P[a,c-1];e0=P[a,np.maximum(c-4,0)];q0=Q[:,J];tq=unit(Q[:,J+2]-Q[:,J]);g=np.linalg.norm(q0-e,axis=1)[:,None];te=unit(e-e0+1e-6*(q0-e))
     t=np.linspace(0,1,join)[None,1:-1,None];h=lambda x:x[:,None]
     return (2*t**3-3*t**2+1)*h(e)+(t**3-2*t**2+t)*h(te*g)+(-2*t**3+3*t**2)*h(q0)+(t**3-t**2)*h(tq*g)
+AXES=[]
 def gather(idx,ax,make,layer=.9,via=(0,0,0),wv=0.,stop=2.6,rough=.05,join=16,fly=.03,dense=0):
     """comb the strands in idx to the start of ax, then run them along make(ax)"""
     R0=r0[idx];tgt=np.repeat(ax['p'][:1],len(idx),0);dist=np.linalg.norm(R0-tgt,axis=1)
     top=.12+layer*np.clip(dist/dist.max(),0,1)*r.uniform(.55,1.1,420)[l1[idx]]+.12*r.random(5000)[l2[idx]]
     P=np.empty((len(idx),M,3));c=np.empty(len(idx),'i8');v=np.broadcast_to(np.array(via,float),(3,)) if np.ndim(via)==1 else None
     V=np.repeat(v[None],len(idx),0) if v is not None else via
-    comb(R0,tgt,V,wv,top,stop,SDF,P,c);Q=make(ax,idx)
+    comb(R0,tgt,V,wv,top,stop,SDF,P,c);Q=make(ax,idx);AXES.append(ax)
     J=4;br=bridge(P,c,Q,J,join)
     F,Ln=resample(np.concatenate([P,br,Q[:,J:]],1),K,dense)
     for _ in range(2):F[:,1:-1]=.5*F[:,1:-1]+.25*(F[:,2:]+F[:,:-2])
@@ -146,23 +150,23 @@ if A['style']=='braid':
     front=free&(Y0<-7.2)&(Z0>-8.5)
     main=axis([(1.3,4.9,-13.6),(2.7,4.7,-17.),(5.6,3.7,-20.8),(8.6,.6,-24.2),(8.9,-5.,-28.5),(7.8,-9.8,-34),(7.2,-12.5,-41),(7.4,-12.4,-49)],np.interp(np.linspace(0,1,300),[0,.08,1],[1.7,2.0,2.0]))
     log('main braid length',round(main['L'],1))
-    heavy=lambda i,k=None:braid(main,i,2.5,8.4,1.6,tail=7,taper=.6,k=k,neck=.62)
+    heavy=lambda i,k=None:braid(main,i,2.5,8.4,1.6,tail=7,taper=.6,k=k,neck=.62,cuffs=(.30,.52,.71))
     for q in (-1,1):
         a=axis([(q*6.6,-7.4,-5.2),(q*7.3,-3.,-6.4),(q*6.4,1.5,-8.2),(q*3.9,4.2,-10.2),(1.3+q*1.7,5.2,-12.6),(1.5+q*1.1,5.3,-14.6)],np.interp(np.linspace(0,1,300),[0,.25,.6,.8,1],[.75,1.35,2.2,2.5,2.6]))
         def into(a,i,q=q):   # the slim braid runs on into the heavy one and becomes part of one of its three bundles
-            S1=braid(a,i,1.2,4.3,1.5,tie=False,taper=.85,slim=9);S2=heavy(i,1 if q*main['B'][0][0]>0 else 2);n=np.full(len(i),138)
+            S1=braid(a,i,1.2,4.3,1.5,tie=False,taper=.85,slim=9,cuffs=(.62,));S2=heavy(i,1 if q*main['B'][0][0]>0 else 2);n=np.full(len(i),138)
             return np.concatenate([S1[:,:138],bridge(S1,n,S2,9,14),S2[:,9:]],1)
         gather(np.flatnonzero(front&(sgn==q)),a,into,dense=36,layer=.45,via=(0,.7,0),wv=.8,stop=2.0)
     gather(np.flatnonzero(free&~front),main,lambda a,i:heavy(i),layer=1.15,via=(0,.4,-.3),wv=.5,stop=3.)
     borrow(tend,lambda p:np.where(p[:,0]>0,-27.,-30.))
 else:
     # swept up into a coiled bun, with a braid round its base and slim braids from the temples
-    c=np.array([0.,4.6,-6.2]);n=unit(np.array([0,.86,.50]));u=np.array([1.,0,0]);v=np.cross(n,u);base=c+n*.2
+    c=np.array([0.,4.6,-6.2]);n=unit(np.array([0,.86,.50]));n0=n;u=np.array([1.,0,0]);v=np.cross(n,u);base=c+n*.2
     ring=lambda th,R,h:base+np.outer(np.cos(th)*R,u)+np.outer(np.sin(th)*R,v)+np.outer(np.broadcast_to(h,len(th)),n)
     front=free&(Y0<-7.2)&(Z0>-8.5);rest=np.flatnonzero(free&~front)
     for q in (-1,1):
         a=axis([(q*6.4,-7.6,-4.4),(q*7.2,-3.4,-5.),(q*6.2,.6,-5.6),(q*4.3,3.4,-6.4),(q*2.2,5.2,-7.2)],np.interp(np.linspace(0,1,300),[0,.25,.6,1],[.75,1.35,2.1,2.3]))
-        gather(np.flatnonzero(front&(sgn==q)),a,lambda a,i:braid(a,i,1.15,4.1,1.5,tie=False,taper=.9,slim=9),layer=.45,via=(0,.7,.1),wv=.8,stop=2.0)
+        gather(np.flatnonzero(front&(sgn==q)),a,lambda a,i:braid(a,i,1.15,4.1,1.5,tie=False,taper=.9,slim=9,cuffs=(.55,)),layer=.45,via=(0,.7,.1),wv=.8,stop=2.0)
     th=np.linspace(0,2*np.pi*2.35,60);x=th/th[-1]
     coil=axis(np.r_[[base+n*.6],ring(th+1.2,3.0-2.35*x**1.1,1.3+1.9*x**.8)[2:],[base+n*2.4]],flat=lambda p:np.repeat(n[None],len(p),0))
     tb=np.linspace(0,2*np.pi*1.06,40);wrap=axis(np.r_[[base+n*.6],ring(tb-1.7,4.25,.75)[2:]],flat=lambda p:unit(p-base-np.outer((p-base)@n,n))*.75+n*.65)
@@ -170,8 +174,11 @@ else:
     gather(rest[pick],coil,lambda a,i:rope(a,i,1.4,7),layer=1.15,stop=2.8)
     gather(rest[~pick],wrap,lambda a,i:braid(a,i,1.25,4.6,2.5,tie=False,taper=.9),layer=1.15,stop=2.8)
     borrow(tend,lambda p:np.where(p[:,0]>0,-19.,-22.))
-Y=np.concatenate(OUT);L=np.concatenate(LEN);settle(Y,SDF);n=len(Y)
-jump=(np.linalg.norm(np.diff(Y,axis=1),axis=2)>5.*L[:,None]/K).any(1);log('dropped',jump.sum());Y=Y[~jump];n=len(Y)
+GR=np.concatenate([np.full(len(o),i) for i,o in enumerate(OUT)]);Y=np.concatenate(OUT);L=np.concatenate(LEN);settle(Y,SDF);n=len(Y)
+jump=(np.linalg.norm(np.diff(Y,axis=1),axis=2)>5.*L[:,None]/K).any(1);log('dropped',jump.sum());Y=Y[~jump];GR=GR[~jump];n=len(Y)
 W=.0085*(80000/A['N'])**.5*np.clip(r.normal(1,.12,n),.6,1.4)[:,None]*(1-.6*np.linspace(0,1,K)[None]**5)
 B,BW=babies(d,1800,41,K,SDF,True);Y=np.r_[Y,B];W=np.r_[W,BW]
-np.savez(A['out'],P=Y.astype('f4'),W=W.astype('f4'));log('done',n,K,'finite',np.isfinite(Y).all())
+ex=dict(group=np.r_[GR,np.full(len(B),-1)])
+for i,a in enumerate(AXES):ex|={f'ax{i}_{k}':a[k] for k in 'pTOBs'}|{f'ax{i}_cuffs':np.array(a.get('cuffs',[])),f'ax{i}_end':np.array(a.get('end',-1.))}
+if A['style']=='updo':ex|=dict(bun=c,bun_n=n0)
+np.savez(A['out'],P=Y.astype('f4'),W=W.astype('f4'),**ex);log('done',n,K,'finite',np.isfinite(Y).all())

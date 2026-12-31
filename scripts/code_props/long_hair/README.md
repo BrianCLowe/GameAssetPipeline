@@ -22,6 +22,9 @@ length in cm, number of locks, variation).
 
 - In Unreal, import with rotation (90, 0, 0) and scale (1, -1, 1); the face then looks along +Y. Tint the scalp under the hair in
   the skin texture, or bright skin shows through at the crown.
+- Gold jewelry (`jewelry.py`): engraved cuffs, chains with drops, and a leaf vine for the bun, sized from the hair. Make the hair with
+  `tied.py ... jewels=1`, then `python jewelry.py bust=out/bust.npz hair=out/braid.npz out=out/braid_gold glb=1`, and preview with
+  `render.py --jewels out/braid_gold.npz`. The meshes are dense (150,000 to 380,000 triangles); use Nanite or reduce them.
 - For Unreal, thin the tied styles with `N=45000` (strands get thicker to match) and export all 150 points, so the small braids stay
   crisp.
 - Units are cm, Z up, the face looks along -Y, and the origin is at crown height, not at the feet.
