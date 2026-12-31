@@ -12,7 +12,7 @@ g=c[g]
 A=np.concatenate([P,P[g]]);AW=np.concatenate([W,W[g]]);N=len(A);gd=np.r_[np.zeros(n,'i4'),np.ones(len(g),'i4')]
 az=np.arctan2(A[:,0,0],-(A[:,0,1]+4.5))/(2*np.pi)+.5;uv=np.stack([az,np.clip(-A[:,0,2]/20,0,1)],1).astype('f4')
 bpy.ops.wm.read_factory_settings(use_empty=True)
-cu=bpy.data.hair_curves.new('LongHair');cu.add_curves([K]*N)
+cu=bpy.data.hair_curves.new('LongHair');cu.add_curves([K]*N);cu.set_types(type='POLY')   # straight segments: Unreal's importer rejects smooth curves without knots
 cu.attributes['position'].data.foreach_set('vector',A.astype('f4').ravel())
 def at(nm,ty,dom,v,key='value'):
     a=cu.attributes.get(nm) or cu.attributes.new(nm,ty,dom);a.data.foreach_set(key,v.ravel())
