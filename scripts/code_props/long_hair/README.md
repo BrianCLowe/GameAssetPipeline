@@ -28,6 +28,12 @@ length in cm, number of locks, variation).
   `render.py --hair out/braid_gold_hair.npz --jewels out/braid_gold.npz` (that hair file has stray strands tucked into the cuffs). The meshes are dense (150,000 to 380,000 triangles); use Nanite or reduce them.
 - For Unreal, thin the tied styles with `N=45000` (strands get thicker to match) and export all 150 points, so the small braids stay
   crisp.
+- To give each part its own physics, add `--parts` to `export_abc.py`: the bun, each braid, the loose waves and the face strands
+  become separate groom groups. Make the hair with `tied.py`. With it, `--rope 1` cuts each hanging braid from its strands at the tie and gives it one
+  guide down its middle (import that group with interpolation distance Index), and `--only 1` writes just the listed groups, so one
+  braid can be a groom of its own that follows bones.
+- `jewelry.py ... split=2` also writes each cuff of the cascade's braid 2 (3 and 4 are the back braids), and the chain on its first
+  cuff, as separate pieces to hang on the braid's bones. `OUT_pieces.npz` holds where each sits, in the same space as the `.npz` meshes.
 - Units are cm, Z up, the face looks along -Y, and the origin is at crown height, not at the feet.
 - The Alembic file carries `groom_guide`, `groom_width`, `groom_root_uv`, `groom_id` and `groom_group_id` for Unreal's groom
   importer (enable the Alembic Groom Importer plugin).

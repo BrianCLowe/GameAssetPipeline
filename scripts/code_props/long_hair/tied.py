@@ -39,19 +39,22 @@ def comb(R0,tgt,via,wv,top,stop,S,P,cnt):
         cnt[a]=n
         for i in range(n,P.shape[1]):P[a,i]=P[a,n-1]
 def unit(v):return v/(np.linalg.norm(v,axis=-1,keepdims=True)+1e-9)
-def ondist(p,h):
-    """move points to distance h from the body"""
+def ondist(p,h,least=False):
+    """move points to distance h from the body, or only the ones that are closer than that"""
     p=np.array(p,float);h=np.broadcast_to(h,len(p))
     for _ in range(4):
-        for i in range(len(p)):p[i]+=np.array(grad(SDF,*p[i]))*(h[i]-sd(SDF,*p[i]))
+        for i in range(len(p)):
+            e=h[i]-sd(SDF,*p[i])
+            if e>0 or not least:p[i]+=np.array(grad(SDF,*p[i]))*e
     return p
-def axis(way,h=None,n=300,flat=None):
-    """smooth path through waypoints with frames; h keeps it that far off the body"""
+def axis(way,h=None,n=300,flat=None,hang=False):
+    """smooth path through waypoints with frames; h keeps it that far off the body, or at least that far if it hangs"""
     way=np.array(way,float);t=np.r_[0,np.cumsum(np.linalg.norm(np.diff(way,axis=0),axis=1)**.7)]
     p=CubicSpline(t,way)(np.linspace(0,t[-1],n))
     if h is not None:
-        p=ondist(p,h)
-        for _ in range(40):p[1:-1]=.5*p[1:-1]+.25*(p[2:]+p[:-2])
+        for _ in range(6 if hang else 1):
+            p=ondist(p,h,hang)
+            for _ in range(40):p[1:-1]=.5*p[1:-1]+.25*(p[2:]+p[:-2])
     s=np.r_[0,np.cumsum(np.linalg.norm(np.diff(p,axis=0),axis=1))];u=np.linspace(0,s[-1],n);p=np.stack([np.interp(u,s,p[:,i]) for i in range(3)],1)
     T=unit(np.gradient(p,axis=0));O=np.array([grad(SDF,*q) for q in p]) if flat is None else flat(p)
     for _ in range(30):O[1:-1]=.5*O[1:-1]+.25*(O[2:]+O[:-2])
@@ -164,7 +167,7 @@ if A['style']=='cascade':
     gather(g_loop,loop,lambda a,i:rope(a,i,1.35,3,taper=.8),layer=1.5,stop=2.8,rough=.06,fly=.04)
     part=lab;h=lambda *a:np.interp(np.linspace(0,1,300),[0,.12,.3,.6,1],a)
     fall=axis([(0,6.2,-4.6),(0,7.6,-8.),(-.3,7.4,-15),(-.8,6.6,-22),(-1.2,8.5,-30),(-1.4,10.,-40),(-1.4,9.6,-54)],h(1.6,2.2,2.0,1.9,1.9))
-    b1=axis([(1.5,5.9,-4.4),(3.8,6.8,-7.6),(6.6,4.8,-13),(8.6,2.6,-20),(9.6,-1.5,-25.6),(8.6,-8,-32),(7.6,-12.2,-39),(7.6,-12.6,-47)],h(1.5,2.4,2.4,1.7,1.7))
+    b1=axis([(1.5,5.9,-4.4),(3.8,7.2,-7.6),(6.2,7.,-13),(8.,5.4,-18.5),(9.2,1.6,-22.6),(9.4,-3.6,-25.6),(9.4,-9.4,-30.5),(9.8,-13.,-37.5),(10.,-14.2,-47)],h(1.5,2.2,2.0,1.7,1.7),hang=True)
     b2=axis([(-1.2,6.3,-4.6),(-2.6,8.6,-8.6),(-3.2,9.6,-16),(-3.8,9.4,-24),(-4.4,11.,-33),(-4.6,12.2,-46)],h(2.2,3.6,3.9,3.9,3.9))
     b3=axis([(.8,6.4,-4.6),(1.6,8.6,-9),(2.2,9.4,-17),(2.6,9.3,-25),(2.6,11.,-34),(2.4,11.8,-42)],h(2.2,3.6,3.9,3.8,3.8))
     for a,q,W,p,cf in ((b1,low&(part<.26),1.35,5.0,(.22,.42,.62)),(b2,low&(part>=.26)&(part<.41),1.1,4.2,(.35,.66)),(b3,low&(part>=.41)&(part<.52),.95,3.7,(.5,))):
