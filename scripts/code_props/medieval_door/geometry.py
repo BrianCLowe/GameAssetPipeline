@@ -217,6 +217,10 @@ def build():
             return W3(p[0], front+p[2]-.0005+.0009*math.sin(p[0]*17+warp), z+p[1]+.0012*math.sin(p[0]*9+warp))
         q = plate(st, t, .0022, tw, rng.uniform(0, 100)); q.outline = st; parts.append(q)
         flat.append(affinity.translate(st, 0, z))
+        # back of the strap where it leaves the door edge; the rest of its back is hidden by the planks
+        bk = Part(IRON, rng.uniform(0, 100)); bk.faces_back = True; hb = P['strap_w']/2-.001
+        for a, c in ((-.013, -hb), (-.013, hb), (.016, hb), (.016, -hb)): bk.v.append(W3(a, front+.0008, z+c)); bk.loc.append((a, 0, c))
+        bk.quad([0, 1, 2, 3], [(-.013, -hb), (-.013, hb), (.016, hb), (.016, -hb)], 0); parts.append(bk)
         # knuckle round the hinge pin
         kn = Part(IRON, rng.uniform(0, 100)); R = KNUCKLE_R; hh = P['strap_w']/2
         prof = [(-hh-.017, .004), (-hh-.016, .0085), (-hh-.012, .0105), (-hh-.004, .0105), (-hh-.0035, .012), (-hh, R-.0025), (-hh+.0025, R), (0, R),

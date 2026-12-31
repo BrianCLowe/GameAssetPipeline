@@ -97,20 +97,21 @@ def wood(x, d, z, s, hw, L, tone, knots, wx, wd, wz, ao, edge, stain, near, fron
     # drying cracks: long ridged noise that follows the grain, only in patches
     wob = .004*pn(z*4, s, 2.)+.0010*pn(z*23, s, 5.)
     # distance to each crack is measured in metres so widths stay believable
+    tx = .3/fq     # a little under one texel: thinner lines would break into dots
     so = s+(0. if d > 0 else 40.); e_ = .0004
     n1 = pn((x+wob)*24, so, z*.8); q1 = (pn((x+wob+e_)*24, so, z*.8)-n1)/e_; d1 = abs(n1)/(abs(q1)+2.)   # one-sided: no hairpins
     m1 = ss(.10, .42, pn(x*5, so+9, z*.9)+.60*ss(.38, 0., min(z, L-z))); w1 = .0013*m1
-    w1 *= ss(5., 14., q1); crack = (1-ss(w1*.5, w1+.0003, d1))*ss(.0002, .0007, w1)
+    w1 *= ss(5., 14., q1); crack = (1-ss(w1*.5, w1+max(.0003, tx), d1))*ss(.0002, .0007, w1)
     n2 = pn((x+wob*.5)*95, so+17, z*1.3); q2 = (pn((x+wob*.5+e_)*95, so+17, z*1.3)-n2)/e_; d2 = abs(n2)/(abs(q2)+9.)
-    m2 = ss(.02, .40, pn(x*11, so+3, z*1.6)); hair = (1-ss(.0001, .00055, d2))*m2*.8*ss(25., 60., q2)
+    m2 = ss(.02, .40, pn(x*11, so+3, z*1.6)); hair = (1-ss(.0001, max(.00055, 1.3*tx), d2))*m2*.8*ss(25., 60., q2)
     if kd < 1.6:
         hair = max(hair, kn*(1-ss(0., .10, abs(pn(x*55, z*30, s+31)))))
     # adze facets, dents, softened lower end
     adze = pn(x*9+s, 4.4, z*8.5)*.0014+.0005*pn(x*22+s, 1.4, z*15)
-    f1, f2 = cell(x*21+s, 0.5, z*17); dent = (1-ss(.05, .22, f1))*(1 if pn(x*5+s, z*5, 8.8) > .12 else 0)
+    f1, f2 = cell(x*21+s, 0.5, z*17); dent = (1-ss(.05, .22, f1))*ss(.10, .22, pn(x*5+s, z*5, 8.8))
     worn = ss(.35, .85, edge+.35*fbm(wx*30, wd*30, wz*30, 3))
     damp = ss(.40, -.05, wz+.75*fbm(wx*9, 2.2, wz*2.2+s, 4))
-    h = .00070*(late-.35)*ringv+.00022*fib+.0004*fib2-.00034*pores-.00055*spl-.0032*crack-.0011*hair+adze-.0016*dent+.0007*kn
+    h = .00070*(late*ringv-.26)+.00022*fib+.0004*fib2-.00034*pores-.00055*spl-.0032*crack-.0011*hair+adze-.0016*dent+.0007*kn
     h -= .0006*damp*(fib2+.5)*(1-late)
     # colour (linear)
     c = np.array((.150, .094, .055))

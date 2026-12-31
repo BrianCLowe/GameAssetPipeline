@@ -30,3 +30,10 @@ for name, s, tilt in (('front', -1, 0), ('back', 1, 0), ('front from left', -1, 
     print('facing check', name, 'back faces', bad, 'of', hit)
 g = [o for o in bpy.data.objects if o.type == 'MESH'][0].data
 c = v[(v[:, 0] < -.0174)]; print('hinge knuckle: leftmost point at y', c[:, 1].mean().round(4), '(0 means the pin is on the pivot)')
+# from behind, the strip between the door edge and each hinge barrel must be closed by something facing the viewer
+for z in (.36, 1.66):
+    n = 0
+    for x in np.arange(-.012, .03, .0005):
+        for h in np.linspace(-.034, .034, 15):
+            ok, _, nrm, *_ = sc.ray_cast(dg, Vector((x, 1, z+h)), Vector((0, -1, 0))); n += (not ok) or nrm.y < 0
+    print('hinge gap at', z, 'm: open rays', n, 'of 1260')

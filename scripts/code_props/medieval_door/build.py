@@ -92,7 +92,7 @@ tp = np.empty(T, int); me.loop_triangles.foreach_get('polygon_index', tp); tpart
 flip = set()
 for pi in range(len(parts)):
     t = Vn[tri[tpart == pi]]; c = t.reshape(-1, 3).mean(0) if parts[pi].kind != VOID else np.array([0, 1, 0])
-    if parts[pi].kind == IRON: c = c+[0, .004, 0]
+    if parts[pi].kind == IRON: c = c+[0, -.004 if hasattr(parts[pi], 'faces_back') else .004, 0]
     vol = np.sum(np.einsum('ij,ij->i', t[:,0]-c, np.cross(t[:,1]-c, t[:,2]-c)))
     if vol < 0: flip.add(pi)
 log('tris', T, 'inside-out parts', len(flip), {k: int(sum(1 for t in tpart if parts[t].kind == k)) for k in (0, 1, 2)})
