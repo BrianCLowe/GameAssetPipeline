@@ -51,7 +51,7 @@ ENV_CANDIDATES = [
     PIPELINE_ROOT / ".env",
 ]
 DEFAULT_OUT_ROOT = Path.cwd() / "output" / "fal_3d"
-DEFAULT_MAX_USD = 1.0
+DEFAULT_MAX_USD = 3.00
 _SAFE_SLUG_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 

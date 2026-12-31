@@ -102,7 +102,7 @@ def main() -> int:
 
         one, many = ["--image", str(img)], ["--images", str(img), str(img), str(img)]
 
-        code, out = cli("--slug", "cmp", *one, "--models", "tripo,hunyuan,rodin,meshy")
+        code, out = cli("--slug", "cmp", *one, "--models", "tripo,hunyuan36,meshy")
         expect("over-limit run must stop before submitting", code == 2 and not fal.submitted, out)
         code, out = cli("--slug", "dry", *many, "--dry-run")
         expect("--images must default to tripo_mv only", code == 0 and "~$0.60" in out and not fal.submitted, out)

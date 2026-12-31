@@ -59,7 +59,7 @@ python scripts\run_fal_3d.py --slug hero_prop --resume
 python scripts\make_prop.py --name barrel --images front.png left.png back.png --height-m 0.9 --uproject "<Game>.uproject"
 ```
 
-The script runs one model unless `--models` names more, and refuses to start above `--max-usd` (default `$1.00`). Raise the limit only after the project owner has agreed the cost.
+The script runs one model unless `--models` names more, and refuses to start above `--max-usd` (default `$3.00`, which the owner would pay for a clearly better model). Raise the limit only after the project owner has agreed the cost.
 
 ### Local Zero-Cost Fallback — ComfyUI Pixal3D bf16 (`1536³`)
 - **Diffusion Model:** `pixal3d_bf16.safetensors` (beats `int8_convrot` on fine relief).
