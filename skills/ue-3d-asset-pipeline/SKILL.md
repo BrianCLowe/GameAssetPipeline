@@ -53,6 +53,12 @@ python scripts\run_fal_3d.py --images front.jpg left.jpg back.jpg --slug hero_pr
 python scripts\run_fal_3d.py --slug hero_prop --resume
 ```
 
+**For a prop, use `scripts/make_prop.py`:** it runs this step, the prep, Gate 1, the Unreal import and Gate 2 in one command, stops at the first failure, and reuses a paid model when run again. It only shows the cost until `--pay` is added; add that once the project owner has agreed.
+
+```powershell
+python scripts\make_prop.py --name barrel --images front.png left.png back.png --height-m 0.9 --uproject "<Game>.uproject"
+```
+
 The script runs one model unless `--models` names more, and refuses to start above `--max-usd` (default `$1.00`). Raise the limit only after the project owner has agreed the cost.
 
 ### Local Zero-Cost Fallback — ComfyUI Pixal3D bf16 (`1536³`)

@@ -59,6 +59,7 @@ def main() -> int:
     run([sys.executable, str(REPO / "scripts" / "checks" / "check_comfy_url.py")])
     run([sys.executable, str(REPO / "scripts" / "checks" / "check_personal_paths.py")])
     run([sys.executable, str(REPO / "scripts" / "checks" / "check_fal_runner.py")])
+    run([sys.executable, str(REPO / "scripts" / "checks" / "check_make_prop.py")])
     print("REPO CHECKS PASSED")
     return 0
 
