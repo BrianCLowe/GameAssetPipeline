@@ -9,7 +9,7 @@ from head import H,dim,field,grad,lo,sd
 A=dict(bust='out/bust.npz',hair='out/braid.npz',out='out/gold',glb=0,seed=5)
 for x in sys.argv[1:]:
     k,v=x.split('=');A[k]=type(A[k])(v)
-h=np.load(A['hair']);P=h['P'].astype('f8');b=np.load(A['bust']);r=np.random.default_rng(A['seed']);V=[];F=[];n0=0
+h=np.load(A['hair']);P=h['P'].astype('f8');GR=h['group'];style=str(h['style']);b=np.load(A['bust']);r=np.random.default_rng(A['seed']);V=[];F=[];n0=0
 def unit(v):return v/(np.linalg.norm(v,axis=-1,keepdims=True)+1e-9)
 def add(v,f):
     global n0
@@ -38,14 +38,17 @@ def rest(p,d,it=6):
     for _ in range(it):
         for i in range(len(p)):p[i]+=np.array(grad(S,*p[i]))*(d-sd(S,*p[i]))
     return p
-def ax(i):return {'P':P[h['group']==i if i<2 else h['group']<=i].reshape(-1,3)}|{k:h[f'ax{i}_{k}'] for k in ('p','T','O','B','s','cuffs','end')}
+def ax(i):return {'rows':np.flatnonzero((GR==i)|((GR<i)&(GR>=0)&(style=='braid')&(i==2)))}|{k:h[f'ax{i}_{k}'] for k in ('p','T','O','B','s','cuffs','end')}
 def at(a,s):
     f=lambda q:np.array([np.interp(s,a['s'],q[:,k]) for k in range(3)]);T=unit(f(a['T']));O=f(a['O']);O=unit(O-(O@T)*T);return f(a['p']),T,O,np.cross(T,O)
 # ---------- pieces
 def cuff(a,s,L,wall=.07,beads=True):
     """band sized from the hair it holds, with rolled rims and a scroll pattern in relief"""
-    p,T,O,B=at(a,s);q=a['P']-p;m=(np.abs(q@T)<L*.48)&(np.linalg.norm(q,axis=1)<3.2);x,y=q[m]@B,q[m]@O
-    x0,x1=np.percentile(x,[.4,99.6]);y0,y1=np.percentile(y,[.4,99.6]);p=p+B*(x0+x1)/2+O*(y0+y1)/2;ra=(x1-x0)/2*1.03+wall;rb=(y1-y0)/2*1.03+wall
+    p,T,O,B=at(a,s);Q=P[a['rows']].reshape(-1,3);q=Q-p;m=(np.abs(q@T)<L*.48)&(np.linalg.norm(q,axis=1)<3.2);x,y=q[m]@B,q[m]@O
+    x0,x1=np.percentile(x,[2,98]);y0,y1=np.percentile(y,[2,98]);p=p+B*(x0+x1)/2+O*(y0+y1)/2;ra=(x1-x0)/2*1.03+wall;rb=(y1-y0)/2*1.03+wall
+    # tuck stray hairs inside the band, easing off beyond its rims
+    q=Q-p;z=np.abs(q@T)/L;m=(z<1.1)&(np.linalg.norm(q,axis=1)<4);x,y=q[m]@B,q[m]@O;e=np.hypot(x/(ra-wall),y/(rb-wall));lim=.95+np.clip(z[m]-.6,0,1)*1.6;f=np.minimum(1,lim/np.maximum(e,1e-6))-1
+    Q[m]+=(x*f)[:,None]*B+(y*f)[:,None]*O;P[a['rows']]=Q.reshape(-1,P.shape[1],3)
     n,k=260,46;t=np.linspace(0,2*np.pi,n,endpoint=False);z=np.linspace(-1,1,k);Z,Th=np.meshgrid(z,t);per=2*np.pi*np.sqrt((ra*ra+rb*rb)/2);N=max(4,int(round(per/(L*.75))))
     rim=np.exp(-((np.abs(Z)-.88)/.085)**2)+.55*np.exp(-((np.abs(Z)-.66)/.045)**2)
     u=Th*N/2;w1=np.sin(u*2)*.42;scroll=np.exp(-((Z-w1)/.085)**2)+np.exp(-((Z+w1)/.085)**2)+.9*np.exp(-(((Z)/.13)**2+((np.mod(u*2/np.pi+.5,1)-.5)/.11)**2))
@@ -106,14 +109,24 @@ def vine(path,O,closed=True,step=1.15,big=1.):
 # ---------- place them
 if 'bun' in h:
     c=h['bun'];n=h['bun_n'];u=np.array([1.,0,0]);v=np.cross(n,u);th=np.linspace(0,2*np.pi,150,endpoint=False);D=np.cos(th)[:,None]*u+np.sin(th)[:,None]*v
-    p=rest(c+n*2.1+D*5.6,.10);
-    for _ in range(12):p=.5*p+.25*(np.roll(p,1,0)+np.roll(p,-1,0))
-    p=rest(p,.13,2);O=unit(np.array([grad(S,*q) for q in p]));O=unit(O+np.roll(O,2,0)+np.roll(O,-2,0));vine(p,O,step=.98,big=1.12)
+    q=P[np.isin(GR,(2,3) if style=='updo' else (0,1))].reshape(-1,3)-c;q=q[::2];hh=q@n;hv=1.15 if style=='updo' else 1.5;q=q[np.abs(hh-hv)<.45];an=np.arctan2(q@v,q@u);ra_=np.hypot(q@u,q@v);R=np.empty(150)
+    for i,t in enumerate(th):m=np.abs((an-t+np.pi)%(2*np.pi)-np.pi)<.05;R[i]=np.percentile(ra_[m],96) if m.sum()>30 else np.nan
+    R=np.where(np.isnan(R),np.nanmedian(R),R);R=np.minimum(R,np.median(R)*1.2)
+    for _ in range(10):R=np.maximum(R*.97,.5*R+.25*(np.roll(R,1)+np.roll(R,-1)))
+    p=c+n*hv+D*(R+.10)[:,None];O=unit(D+n*.35);vine(p,O,step=.98,big=1.12 if style=='updo' else 1.)
     low=np.argsort(p[:,2]);k=low[0]
     for off,L in ((-24,2.6),(-12,4.2),(0,5.6),(12,4.2),(24,2.6)):q=hang(p[(k+off)%150]+O[(k+off)%150]*.12,L);chain(q);drop(q[-1],.95)
-    for i in (0,1):
-        a=ax(i)
-        for s in a['cuffs']:cuff(a,s,1.15)
+    if style=='updo':
+        for i in (0,1):
+            a=ax(i)
+            for s in a['cuffs']:cuff(a,s,1.15)
+    else:
+        for i,L in ((2,1.6),(3,1.35),(4,1.2)):
+            a=ax(i)
+            for j,s in enumerate(a['cuffs']):
+                p,T,O,B,ra,rb=cuff(a,s,L)
+                if j==0:e=p+T*L*.42+O*(rb+.14);q=hang(e,1.9);chain(q,.16);drop(q[-1],.7)
+            cuff(a,float(a['end'])+.1,1.1)
 else:
     top=[]
     for i in (0,1):
@@ -126,6 +139,7 @@ else:
         for g in ((-.8,1.6),(0,2.6),(.8,1.6)) if j==1 else ():
             e=p+T*.9+O*(rb*np.sqrt(max(0,1-g[0]**2*.6))+.12)+B*g[0]*ra*.8;q=hang(e,g[1]);chain(q,.17);drop(q[-1],.75)
     p,T,O,B,ra,rb=cuff(a,float(a['end'])+.1,1.5)
+np.savez(A['out']+'_hair.npz',**{**dict(h),'P':P.astype('f4')})
 v=np.concatenate(V).astype('f4');f=np.concatenate(F).astype('i4');np.savez(A['out']+'.npz',v=v,f=f);print('jewelry',len(v),'vertices',len(f),'triangles')
 if A['glb']:
     import bpy
