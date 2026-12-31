@@ -3,16 +3,17 @@
 --parts writes a separate groom group for the bun, each braid, the loose waves and the face strands, so each can have its own physics.
 --rope N (with --parts) cuts each braid from its strands at the tie: the combed part joins the bun, and the braid follows N guides
 down its middle. Point i of every strand sits beside point i of the guide, so import that group with interpolation distance Index.
---only 0,2 (with --parts) writes just those groups, renumbered from 0, so one braid can be a groom of its own that follows bones."""
+--only 0,2 (with --parts) writes just those groups, renumbered from 0 in ascending order, so one braid can be a groom of its own that follows bones."""
 import bpy,numpy as np,sys
 bust=sys.argv.pop(sys.argv.index('--bust')+1) if '--bust' in sys.argv else None
 if bust:sys.argv.remove('--bust')
 rope=int(sys.argv.pop(sys.argv.index('--rope')+1)) if '--rope' in sys.argv else 0
 if rope:sys.argv.remove('--rope')
-only=[int(x) for x in sys.argv.pop(sys.argv.index('--only')+1).split(',')] if '--only' in sys.argv else None
+only=sorted({int(x) for x in sys.argv.pop(sys.argv.index('--only')+1).split(',')}) if '--only' in sys.argv else None
 if only:sys.argv.remove('--only')
 parts='--parts' in sys.argv
 if parts:sys.argv.remove('--parts')
+if (rope or only) and not parts:sys.exit('--rope and --only need --parts')
 src,dst=sys.argv[1:3];K=int(sys.argv[3]) if len(sys.argv)>3 else 40;NGD=int(sys.argv[4]) if len(sys.argv)>4 else 1200
 h=np.load(src);P=h['P'];W=h['W'];n,k,_=P.shape
 t=np.linspace(0,k-1,K);i=np.minimum(t.astype(int),k-2);f=(t-i)[None,:,None].astype('f4')
@@ -48,6 +49,7 @@ if rope:
         p,s=h[f'ax{i}_p'],h[f'ax{i}_s'];t=np.linspace(0,s[-1],K);f=lambda k:np.stack([np.interp(t,s,h[f'ax{i}_{k}'][:,c]) for c in range(3)],1);w=0 if rope==1 else .5
         c=np.array([f('p')+w*(np.cos(v)*f('B')+np.sin(v)*f('O')) for v in np.arange(rope)*2*np.pi/rope],'f4');b=gg==j
         PG=np.r_[PG[~b],c];WG=np.r_[WG[~b],np.full(c.shape[:2],.008,'f4')];gg=np.r_[gg[~b],np.full(rope,j,'i4')]
+    if not X:sys.exit(f"--rope: the {h['style']} style has no braid that ends in a tie and hangs free; so far only cascade does")
     X=np.concatenate(X);P=np.r_[P,X[...,:3]].astype('f4');W=np.r_[W,X[...,3]].astype('f4');gid=np.r_[gid,np.zeros(len(X),'i4')];n=len(P)
 if only:k,q=np.isin(gid,only),np.isin(gg,only);P,W,gid=P[k],W[k],np.searchsorted(only,gid[k]).astype('i4');PG,WG,gg=PG[q],WG[q],np.searchsorted(only,gg[q]).astype('i4');n=len(P)
 A=np.concatenate([P,PG]);AW=np.concatenate([W,WG]);N=len(A);gd=np.r_[np.zeros(n,'i4'),np.ones(len(PG),'i4')]
