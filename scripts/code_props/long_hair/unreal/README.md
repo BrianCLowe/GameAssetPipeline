@@ -111,3 +111,12 @@ friction to both. It is applied after Play starts, because the plugin writes the
   braids while she moves fast.
 - A number of points other than 8 changes how stiff the same value is.
 - The tunic's woven texture is missing in the films. The cause is not known.
+
+## What was run after the scripts were cleaned up for this repo (2027-01-02)
+
+- **Run in Unreal:** `ue_film.py` with `updo.json`, a whole film. The simulated hair, braids and gold match the film made with the script it came from, apart
+  from small differences that two runs always have.
+- **Run on a PC:** the four steps for hair, gold and bones. With the same head fit they give the same files as the ones filmed. Also `rule.py`, `compare.py`, `held.py`,
+  `grav.py`, `lean.py` and `clothm.py`. `film.py` was run with a stand-in for Unreal.
+- **Only checked for syntax:** `ue_live.py`, `ue_colliders.py` and `ue_export_character.py`, where only the paths changed. The `project/` folder is a copy and was not built.
+- **Not filmed again:** `loose.json`. Its values are the ones of the last long loose film, which had the older plugin (PhysicsDirector a9e8f30).
