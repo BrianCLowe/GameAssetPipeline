@@ -111,6 +111,7 @@ Vision models squint at single PNG screenshots and rationalize away subtle seams
 python scripts\make_prop.py --name barrel --images front.png left.png back.png --height-m 0.9 --uproject "<Game>.uproject"
 # The same from a model you already have (free):
 python scripts\make_prop.py --name barrel --glb raw.glb --height-m 0.9 --uproject "<Game>.uproject"
+# On a shared PC, add --queue <path>\ueq.py so Blender and Unreal wait their turn. Add --faces=-X if Gate 1's FRONT picture shows another side.
 
 # Game-ready version of a generated model, without tearing its UV seams:
 python scripts\prep_prop.py --input output\fal_3d\barrel\tripo\barrel_tripo.glb --out output\sm_barrel.glb --target-tris 65000 --height-m 0.9

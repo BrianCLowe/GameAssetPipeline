@@ -53,6 +53,8 @@ python scripts\run_fal_3d.py --images front.jpg left.jpg back.jpg --slug hero_pr
 python scripts\run_fal_3d.py --slug hero_prop --resume
 ```
 
+If an order gets no answer, `submitting.json` stays in the model folder and blocks every further order, because it may have been charged. Check the request history on the fal.ai dashboard, then follow what the script prints.
+
 **For a prop, use `scripts/make_prop.py`:** it runs this step, the prep, Gate 1, the Unreal import and Gate 2 in one command, stops at the first failure, and reuses a paid model when run again. It only shows the cost until `--pay` is added; add that once the project owner has agreed.
 
 ```powershell

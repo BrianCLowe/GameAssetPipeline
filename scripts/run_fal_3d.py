@@ -34,6 +34,7 @@ import math
 import os
 import re
 import sys
+import threading
 import time
 import urllib.parse
 from dataclasses import dataclass
@@ -335,6 +336,57 @@ def _preview_extension_from_url(url: str) -> str:
     return ".png"
 
 
+SUBMITTING_NOTE = "submitting.json"
+# HTTP answers that mean fal turned the order down, so nothing can have been charged
+_REFUSED_STATUS = {400, 401, 402, 403, 404, 422, 429}
+_SUBMIT_LOCK = threading.Lock()
+# Models of this run whose order has not been sent yet. Polling waits for them, because _submit_once turns
+# retries off for the whole process and a poll in that moment would give up on a job that is already paid for.
+_unsent: set[str] = set()
+_unsent_changed = threading.Condition()
+
+
+def _order_settled(key: str) -> None:
+    with _unsent_changed:
+        _unsent.discard(key)
+        _unsent_changed.notify_all()
+
+
+def _wait_until_all_sent() -> None:
+    with _unsent_changed:
+        _unsent_changed.wait_for(lambda: not _unsent)
+
+
+def _submit_once(client: Any, endpoint_id: str, arguments: dict[str, Any]) -> Any:
+    """Send the paid order a single time.
+
+    fal_client re-sends a submit up to 10 times when the reply is lost, and each one that arrived is a separate
+    paid job. It has no option to turn that off, so its attempt limit is lowered for this one call.
+    """
+    import fal_client
+
+    internals = getattr(fal_client, "client", None)
+    with _SUBMIT_LOCK:  # read inside the lock too, or a second order would read, and later restore, the lowered limit
+        attempts = getattr(internals, "MAX_ATTEMPTS", None)
+        if not isinstance(attempts, int):
+            raise LookupError("this fal_client version has no MAX_ATTEMPTS, so a single paid order cannot be guaranteed")
+        internals.MAX_ATTEMPTS = 1
+        try:
+            return client.submit(endpoint_id, arguments=arguments)
+        finally:
+            internals.MAX_ATTEMPTS = attempts
+
+
+def unknown_order_message(model_dir: Path) -> str:
+    return (
+        f"ERROR: an earlier order from {model_dir} got no clear answer, so it may have been charged. Nothing was submitted.\n"
+        "  Look in the request history on your fal.ai dashboard for the time in "
+        f"{model_dir / SUBMITTING_NOTE}:\n"
+        f'  - the job is there: save {{"request_id": "<its ID>"}} as {model_dir / "request.json"}, delete {SUBMITTING_NOTE}, then use --resume\n'
+        f"  - it is not there: delete {SUBMITTING_NOTE} and run the command again"
+    )
+
+
 def saved_request_id(model_dir: Path) -> str | None:
     """Request ID of the paid job last submitted from this folder, if any."""
     try:
@@ -364,6 +416,7 @@ def run_single_model(
 
     # Dedicated SyncClient per worker avoids unsynchronized lazy initialization of fal_client.sync_client._client
     client = fal_client.SyncClient()
+    note = model_dir / SUBMITTING_NOTE
     try:
         try:
             if resume_request_id:
@@ -372,11 +425,20 @@ def run_single_model(
             else:
                 args = build_arguments(spec.key, image_url, symmetry=symmetry, image_urls=image_urls)
                 print(f"[{spec.key}] Submitting to {spec.endpoint_id} ...")
-                # Submit once via queue API and immediately record request_id so we never double-submit.
-                handler = client.submit(spec.endpoint_id, arguments=args)
+                # Written first: if the reply is lost, this note blocks a second order until somebody has checked.
+                note.write_text(
+                    json.dumps({"endpoint_id": spec.endpoint_id, "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}, indent=2, allow_nan=False),
+                    encoding="utf-8",
+                )
+                handler = _submit_once(client, spec.endpoint_id, args)
         except Exception as exc:
             err_text = str(exc)
             status = getattr(getattr(exc, "response", None), "status_code", None)
+            if not resume_request_id:
+                if status in _REFUSED_STATUS or isinstance(exc, LookupError):
+                    note.unlink(missing_ok=True)
+                elif note.is_file():
+                    print(unknown_order_message(model_dir), file=sys.stderr)
             if status == 403 or "403" in err_text or "Exhausted balance" in err_text or "User is locked" in err_text:
                 print(
                     f"[{spec.key}] HTTP 403 (not retrying): {err_text}\n"
@@ -402,8 +464,11 @@ def run_single_model(
                 "arguments": args,
             }
             (model_dir / "request.json").write_text(json.dumps(submit_meta, indent=2, allow_nan=False), encoding="utf-8")
+            note.unlink(missing_ok=True)
             print(f"[{spec.key}] Queued request_id={request_id}")
 
+        _order_settled(spec.key)
+        _wait_until_all_sent()
         try:
             completed = False
             for event in handler.iter_events(with_logs=False, interval=2.0):
@@ -515,8 +580,17 @@ def run_single_model(
 def run_models(selected: list[ModelSpec], job: Callable[[ModelSpec], dict[str, Any]]) -> list[dict[str, Any]]:
     """Run `job` for every model in parallel and return the results in the order the models were given."""
     results: list[dict[str, Any]] = []
+
+    def work(spec: ModelSpec) -> dict[str, Any]:
+        try:
+            return job(spec)
+        finally:
+            _order_settled(spec.key)  # also when it failed before its order went out
+
+    with _unsent_changed:
+        _unsent.update(spec.key for spec in selected)
     with concurrent.futures.ThreadPoolExecutor(max_workers=len(selected)) as pool:
-        fut_to_spec = {pool.submit(job, spec): spec for spec in selected}
+        fut_to_spec = {pool.submit(work, spec): spec for spec in selected}
         for fut in concurrent.futures.as_completed(fut_to_spec):
             spec = fut_to_spec[fut]
             try:
@@ -552,6 +626,11 @@ def resume_paid_jobs(args: argparse.Namespace, out_dir: Path, has_key: bool) -> 
     unknown = [m for m in wanted if m not in MODELS]
     if unknown:
         print(f"ERROR: Unknown model key(s): {', '.join(unknown)}. Valid: {', '.join(MODELS)}", file=sys.stderr)
+        return 2
+    unclear = [k for k in dict.fromkeys(wanted) if (out_dir / k / SUBMITTING_NOTE).is_file()]
+    if unclear:
+        for k in unclear:
+            print(unknown_order_message(out_dir / k), file=sys.stderr)
         return 2
     saved = {k: rid for k in dict.fromkeys(wanted) if (rid := saved_request_id(out_dir / k))}
     if not saved:
@@ -695,6 +774,11 @@ def main() -> int:
             f"Nothing was submitted. Name fewer --models, or pass --max-usd {math.ceil(total_usd * 100) / 100:.2f} once the cost is agreed.",
             file=sys.stderr,
         )
+        return 2
+    unclear = [k for k in selected_keys if (out_dir / k / SUBMITTING_NOTE).is_file()]
+    if unclear:  # not even --pay-again: it is not known yet whether the last order was charged
+        for k in unclear:
+            print(unknown_order_message(out_dir / k), file=sys.stderr)
         return 2
     already_paid = [k for k in selected_keys if (out_dir / k / "request.json").exists()]
     if already_paid and not args.pay_again:
