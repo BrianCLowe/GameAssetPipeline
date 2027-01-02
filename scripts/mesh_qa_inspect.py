@@ -480,7 +480,7 @@ def count_torn_seam_edges(bm: bmesh.types.BMesh) -> tuple[int, int]:
     a sharp corner can turn by a right angle or a little more. Separate pieces that only touch or overlap, as in models built
     from many parts, do this only here and there, so a rim counts as torn when a quarter of its edges do.
     That leaves about 300 of 150,000 open edges on a scripted car, against half or more on deliberately torn models.
-    Only the nearest other rim counts: taking any rim in reach finds 2% more real tears and ten times more touching pieces.
+    Only the nearest other rim counts: taking any rim in reach finds 2% more real tears and about six times more touching pieces.
     """
     rims = [e for e in bm.edges if e.is_boundary]
     if len(rims) < 2:
