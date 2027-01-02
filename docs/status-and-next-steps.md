@@ -31,7 +31,8 @@ Tatami is Apache-2.0. Its text-to-image step uses FLUX.3 Klein, whose licence ha
 
 ## What is open
 
-- **Gate 2, in Unreal**: check texture compression, moved pivots and grey placeholder materials on models with many parts. Needs a real Unreal run.
+- **Gate 2, in Unreal**: no checks yet for texture types, moved wheel pivots, grey placeholder materials, or whether SM6 and Nanite are really on. Needs a real Unreal run.
+- **`ue_import_prop.py` takes props with one mesh only.** A script for a car with many parts is in the car folder, not yet run in its short form.
 - **Gate 1 limits are thin.** The ripple limit of 0.8 degrees rests on two cars, and the limits for turnarounds rest on one pair.
 - **`--resume` in `make_prop.py`** was only tested offline.
 - **More lenses for 3D assets.** The owner knows they are few and asks for suggestions when a need shows up. Extend one before adding one.
@@ -46,4 +47,4 @@ Two things that failed: letting physics drape the hair while styling (it crumple
 
 ## Car
 
-[`scripts/code_props/baroque_car`](../scripts/code_props/baroque_car/README.md) is the car built by script.
+[`scripts/code_props/baroque_car`](../scripts/code_props/baroque_car/README.md) holds two cars: one built by script, and one rebuilt on a Tripo shape, which the owner chose. Its "Handover" section covers the method, what is left and why, Unreal import settings and traps.
