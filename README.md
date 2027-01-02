@@ -41,6 +41,7 @@ GameAssetPipeline/
 │   ├── learned_optics.py                 # Optional Tier-2 learned optics (`character` lens): face/identity/DINOv2/multi-view DSINE/eye-gaze/hands/full-body pose
 │   ├── setup_learned_optics.ps1          # Reproducible GPU/CPU `.venv-optics` & model cache setup script for Tier-2 learned optics
 │   ├── blind_critic.py                   # Tier-3 context-isolated blind critic packet + verdict schema + "Stop Polishing Garbage" router
+│   ├── code_props/                       # Props built entirely by script: medieval door, long hair, baroque muscle car
 │   ├── sfx_qa_master.py                  # Role-based active-RMS mastering, onset trim & de-harshing
 │   ├── run_blender.ps1                   # Blender 5.3 OptiX launcher (keeps optix7cache.db out of repo root)
 │   └── calibration/                      # Calibration corpus manifest, synthetic defect generators & `run_calibration.py`
