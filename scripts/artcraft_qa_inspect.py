@@ -1623,11 +1623,17 @@ def _load_2d_srgb_rgba(path: Path, max_dim: int = 1024) -> np.ndarray:
     return np.array(pil, dtype=np.float32) / 255.0
 
 
+def _is_cut_out(rgba: np.ndarray) -> bool:
+    """Whether the picture's transparency already separates the subject."""
+    alpha = rgba[:, :, 3]
+    return float(alpha.min()) < 0.15 and float(np.mean(alpha < 0.25)) > 0.03
+
+
 def _segment_2d_subject_mask(rgba: np.ndarray) -> np.ndarray:
     """Segment subject foreground on either transparent RGBA cutouts or opaque studio cycloramas."""
     h, w, _ = rgba.shape
     alpha = rgba[:, :, 3]
-    if float(alpha.min()) < 0.15 and float(np.mean(alpha < 0.25)) > 0.03:
+    if _is_cut_out(rgba):
         fg = alpha >= 0.35
         cleaned = ndimage.binary_opening(fg, iterations=1)
         return cleaned if np.any(cleaned) else fg
@@ -2070,7 +2076,7 @@ def run_turnaround_optics(
         if int(np.sum(fg)) < 32:
             empty_views.append(v_name)
         bb = _fg_bbox_2d(fg)
-        solidity[v_name] = round(_cutout_solidity_2d(fg), 3)
+        solidity[v_name] = 1.0 if _is_cut_out(rgba) else round(_cutout_solidity_2d(fg), 3)  # holes in a ready cut-out are real
         loaded_views[v_name] = (rgba, fg, bb)
 
         x0, y0, x1, y1 = bb

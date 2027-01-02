@@ -38,6 +38,12 @@ def side(nose_px: int = 60, top: int = 120) -> Image.Image:
     return img
 
 
+def framed(img: Image.Image) -> Image.Image:
+    """The same outline with a large real hole in it."""
+    ImageDraw.Draw(img).rectangle((150, 190, 250, 300), fill=(0, 0, 0, 0))
+    return img
+
+
 def mirrored(img: Image.Image) -> Image.Image:
     return img.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
 
@@ -64,6 +70,8 @@ def main() -> int:
         ("wide side view framed smaller", (front(), side(top=170), front(), None), "VIEWS_FRAMED_DIFFERENTLY", "WARN"),
         ("right view with a taller nose", (front(), side(), front(), mirrored(side(nose_px=120))), "LEFT_RIGHT_DIFFER", "WARN"),
         ("right view facing the wrong way", (front(), side(), front(), side()), "LEFT_RIGHT_DIFFER", "WARN"),
+        ("ready cut-outs with real holes", (framed(front()), framed(front()), framed(front()), None), "", ""),
+        ("holed cut-outs at different sizes", (framed(front()), framed(front(top=170)), framed(front()), None), "TURNAROUND_BASELINE_OR_SCALE_MISMATCH", "FAIL"),
         ("dark pictures with floor reflections", (reflected(front()), reflected(front(top=170)), reflected(front(bag_right=True)), None), "SUBJECT_NOT_SEPARATED", "FAIL"),
     ]
     shape_names = ("FRONT_BACK_ASYMMETRY", "TURNAROUND_BASELINE", "VIEWS_FRAMED", "LEFT_RIGHT", "SUBJECT_NOT", "RAGGED_CUTOUT")
