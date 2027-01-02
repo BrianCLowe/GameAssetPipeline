@@ -92,7 +92,7 @@ def panels(c):
 def paint(c, V, F, N, uv, obj='Body', view=None, mirror=False):
     """Give painted triangles their place on the paint sheet: side view or top view."""
     if view: S = [(np.ones(len(F), bool), view)]
-    else: tp = np.abs(uv[F][:, :, 1]).mean(1) < c.vR(uv[F][:, :, 0].mean(1))+.015; S = [(tp, 'top'), (~tp, 'side')]
+    else: tp = np.abs(uv[F][:, :, 1]).mean(1) < c.vR(uv[F][:, :, 0].mean(1))+.015; tp |= V[F][:, :, 2].max(1) > 1.03; S = [(tp, 'top'), (~tp, 'side')]      # the side row of the sheet ends just above 1.03 m
     for m, k in S:
         if m.any(): idx, inv = np.unique(F[m], return_inverse=True); X = V[idx]; c.S.add(obj, 'paint', X, inv.reshape(-1, 3), N[idx], sheet(X, k), mirror)
 SHEET = 4.76; ROW = dict(side=(.0, 1.05), top=(1.06, 2.00), front=(3.07, .9), rear=(3.07, .9))       # where each view starts on the sheet (metres) and its height
