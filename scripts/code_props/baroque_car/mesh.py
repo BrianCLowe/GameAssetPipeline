@@ -9,13 +9,14 @@ unit = lambda a: a/np.maximum(np.linalg.norm(a, axis=-1, keepdims=True), 1e-12)
 class Scene:
     """Collects triangles and quads per (object, material)."""
     def __init__(s): s.parts = []
-    def add(s, obj, mat, V, F, N=None, UV=None, mirror=False):
+    def add(s, obj, mat, V, F, N=None, UV=None, mirror=False, text=False):
+        """mirror adds the other side of the car; text flips the picture there so that lettering still reads forwards."""
         V = np.asarray(V, float); F = np.asarray(F, int)
         if not len(F): return
         N = vertex_normals(V, F) if N is None else np.asarray(N, float)
         UV = np.zeros((len(V), 2)) if UV is None else np.asarray(UV, float)
         s.parts.append((obj, mat, V, F, N, UV))
-        if mirror: s.parts.append((obj, mat, V*[1, -1, 1], F[:, ::-1], N*[1, -1, 1], UV))
+        if mirror: s.parts.append((obj, mat, V*[1, -1, 1], F[:, ::-1], N*[1, -1, 1], UV*[-1, 1]+[1, 0] if text else UV))
 
 def vertex_normals(V, F):
     n = np.cross(V[F[:, 1]]-V[F[:, 0]], V[F[:, 2]]-V[F[:, 0]])

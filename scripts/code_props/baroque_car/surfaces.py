@@ -73,9 +73,10 @@ def door(W, H, m, y0):
     return np.asarray(im.resize((W, H), 3)).astype(np.float32)/255, np.asarray(dk).astype(np.float32)/255
 def small(out):
     r = np.random.default_rng(1); f = font
+    # red stays at 1 in every _orm sheet: with a mid red, Unreal takes the blue-ish gold sheet for a normal map and drops its metal
     # gold: u runs along the piece, v is how proud it stands
     H, W = 512, 1024; v = np.linspace(1, 0, H)[:, None]; n = gaussian_filter(r.standard_normal((H, W)), (10, 14), mode='wrap'); n /= n.std(); n2 = gaussian_filter(r.standard_normal((H, W)), 2, mode='wrap'); n2 /= n2.std(); q = np.clip((v+.012*n-.02)/.72, 0, 1)**.9
-    c = lin(46, 27, 15)*(1-q[..., None])+lin(196, 152, 96)*q[..., None]; c = c*(1+.02*n2[..., None]); save(srgb(c), f'{out}/gold_base.png'); ro = np.clip(.56-.22*q+.012*n+.01*n2, .14, .8); save(np.stack([np.clip(.35+.65*q, 0, 1), ro, np.ones_like(ro)*(.85+.15*q)], -1), f'{out}/gold_orm.png')
+    c = lin(46, 27, 15)*(1-q[..., None])+lin(196, 152, 96)*q[..., None]; c = c*(1+.02*n2[..., None]); save(srgb(c), f'{out}/gold_base.png'); ro = np.clip(.56-.22*q+.012*n+.01*n2, .14, .8); save(np.stack([np.ones_like(ro), ro, np.ones_like(ro)*(.85+.15*q)], -1), f'{out}/gold_orm.png')
     # engraved ground for the flat gold plates: hammered, darker, tiles every quarter metre
     N = 1024; n = gaussian_filter(r.standard_normal((N, N)), 9, mode='wrap'); n /= n.std(); y, x = np.mgrid[0:N, 0:N]; n2 = gaussian_filter(r.standard_normal((N, N)), 1.5, mode='wrap'); n2 /= n2.std(); h = np.abs(n); gy, gx = np.gradient(h); nx, ny = -gx*5, gy*5; nz = 1/np.sqrt(nx**2+ny**2+1); save(np.stack([nx*nz*.5+.5, ny*nz*.5+.5, nz*.5+.5], -1), f'{out}/plate_normal.png'); q = np.clip(.25+.35*h, 0, 1)[..., None]; save(srgb((lin(52, 31, 17)*(1-q)+lin(176, 134, 82)*q)*(1+.08*n2[..., None])), f'{out}/plate_base.png'); save(np.stack([np.ones((N, N)), np.clip(.42-.08*h+.04*n2, .2, .8), np.ones((N, N))*.95], -1), f'{out}/plate_orm.png')
     # glass circuits

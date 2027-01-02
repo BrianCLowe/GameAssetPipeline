@@ -247,7 +247,7 @@ def details(c):
     V, F, N, uv = B.panel(p, (.03, .03), .022, -.014, edge=.004); S.add('Trim', 'plate', V, F, N, V[:, [0, 2]]*4, True); q = resample(np.vstack([q, q[:1]]), 300)[:-1]; uvs = c.side(q); c.rail(B.at(uvs)+B.at(uvs, 'N')*.014, .0052, closed=True)
     f = Flat(); xa, xb = X(560, 0)[0], X(655, 0)[0]; z0, z1 = X(0, 432)[1], X(0, 413)[1]; band(f, xa, xb, z0, z1, .006); band(f, X(850, 0)[0], X(962, 0)[0], z0, z1, .006); c.gold(f, 'side', .013)
     f = Flat(); r_ = lambda *q: [X(*i) for i in q]; spray(f, X(478, 425), 1.15, .17, .013); spray(f, X(520, 428), 2.0, .12, .011, seed=4); spray(f, X(1085, 428), 1.7, .13, .012, seed=8); rinceau(f, r_((545, 430), (520, 400), (500, 372), (480, 350)), .008, .010, end=-1, curl=.032, leaves=5, size=.05, seed=11); c.gold(f, 'side', .013)
-    win = [X(668, 430), X(842, 430), X(842, 415), X(668, 415)]; lo = np.min(win, 0); sz = np.ptp(win, 0); p = sg.Polygon(c.side(resample(np.vstack([q := rounded(win, .004, 4), q[:1]]), 100)[:-1])); V, F, N, uv = B.panel(p, (.03, .03), .004, -.018); S.add('Lights', 'sillscreen', V, F, N, (V[:, [0, 2]]-lo)/sz, True)
+    win = [X(668, 430), X(842, 430), X(842, 415), X(668, 415)]; lo = np.min(win, 0); sz = np.ptp(win, 0); p = sg.Polygon(c.side(resample(np.vstack([q := rounded(win, .004, 4), q[:1]]), 100)[:-1])); V, F, N, uv = B.panel(p, (.03, .03), .004, -.018); S.add('Lights', 'sillscreen', V, F, N, (V[:, [0, 2]]-lo)/sz, True, text=True)
     # round badge
     a, b = X(1008, 405); o = B.at(c.side([[a, b]]))[0]; y = o[1]-.012; pr = [(.001, -.028), (.060, -.026), (.066, -.030), (.072, -.034), (.088, -.034), (.100, -.026), (.104, -.010), (.104, .03)]; V, F = lathe(pr, 72, (a, y, b)); N = vertex_normals(V, F); F = F if N[-20, [0, 2]]@(V[-20, [0, 2]]-[a, b]) > 0 else F[:, ::-1]; V, F, N = split_hard(V, F, 30); r = np.hypot(V[F][:, :, 0].mean(1)-a, V[F][:, :, 2].mean(1)-b); S.add('Trim', 'gold', V, F[r > .061], N, np.column_stack([V[:, 0]*3, np.full(len(V), .8)]), True); S.add('Lights', 'badge', V, F[r <= .061], N, .5+.5*(V[:, [0, 2]]-[a, b])/.061, True)
     for k in range(40): t = k*np.pi/20; v, f = box((a+.080*np.cos(t), y-.035, b+.080*np.sin(t)), (.006, .004, .006)); S.add('Trim', 'gold', v, f, None, np.full((8, 2), .9), True)
@@ -262,7 +262,7 @@ def wheel(c, obj, cx, R, tw, yo, s):
     prof = tp+[(R+.001, w*.35), (R+.001, w*.65), (R, w-.038), (R-.004, w-.020), (R-.014, w-.006), (rr*1.06, w), (rr*.98, w-.02)]; pp = np.array(prof); pf = np.vstack([spline(pp[:8], 26), [pp[8]], [pp[9]], spline(pp[10:], 16)])
     V, F = lathe(pf, 96); N = vertex_normals(V, F); rad = np.hypot(V[:, 0], V[:, 2]); ang = np.arctan2(V[:, 2], V[:, 0]); g = np.sum(N[:, [0, 2]]*V[:, [0, 2]], 1); F = F if g[30*96//2: 30*96//2+96].mean() > 0 else F[:, ::-1]
     # seam-free UVs: u around, v across the section
-    Vq = V.reshape(len(pf), 96, 3); Vq = np.concatenate([Vq, Vq[:, :1]], 1); sl = np.r_[0, np.cumsum(np.linalg.norm(np.diff(pf, axis=0), axis=1))]; sl /= sl[-1]; uv = np.stack(np.broadcast_arrays(np.linspace(0, 1, 97)[None], sl[:, None]), -1).reshape(-1, 2); V = Vq.reshape(-1, 3); F2 = grid_faces(len(pf), 97); N = vertex_normals(V, F2); N = N.reshape(len(pf), 97, 3); N[:, 0] = N[:, -1] = unit(N[:, 0]+N[:, -1]); N = N.reshape(-1, 3); mid = (len(pf)//2-4)*97+10; f = N[mid, [0, 2]]@V[mid, [0, 2]] > 0; T.add('t', 'tyre', V, F2 if f else F2[:, ::-1], N if f else -N, uv); c.tyre_v = sl
+    Vq = V.reshape(len(pf), 96, 3); Vq = np.concatenate([Vq, Vq[:, :1]], 1); sl = np.r_[0, np.cumsum(np.linalg.norm(np.diff(pf, axis=0), axis=1))]; sl = np.interp(sl, [0, sl[24], sl[28], sl[-1]], [0, .32, .70, 1]); uv = np.stack(np.broadcast_arrays(np.linspace(0, 1, 97)[None], sl[:, None]), -1).reshape(-1, 2); V = Vq.reshape(-1, 3); F2 = grid_faces(len(pf), 97); N = vertex_normals(V, F2); N = N.reshape(len(pf), 97, 3); N[:, 0] = N[:, -1] = unit(N[:, 0]+N[:, -1]); N = N.reshape(-1, 3); mid = (len(pf)//2-4)*97+10; f = N[mid, [0, 2]]@V[mid, [0, 2]] > 0; T.add('t', 'tyre', V, F2 if f else F2[:, ::-1], N if f else -N, uv); c.tyre_v = sl
     # rim
     pr = [(rr*1.0, .016), (rr*1.02, .002), (rr*1.01, -.003), (rr*.985, -.003), (rr*.965, .006), (rr*.955, .009), (rr*.875, .012), (rr*.865, .018), (rr*.855, .05), (rr*.84, .15), (rr*.86, w-.02), (rr*.98, w-.008)]; V, F = lathe(pr, 96); gx = lambda V, k=.8: np.column_stack([(V[:, 0]+V[:, 2])*3, np.full(len(V), k)])
     V, F, N = split_hard(V, F, 28); n = np.cross(V[F[:, 1]]-V[F[:, 0]], V[F[:, 2]]-V[F[:, 0]]); m = np.abs(pr[3][1]-V[F][:, :, 1].mean(1)) < .002; f = n[m, 1].mean() < 0; 
@@ -294,7 +294,7 @@ def wheel(c, obj, cx, R, tw, yo, s):
     o = np.array([cx, -yo, R])
     for _, mat, V, F, N, uv in T.parts:
         V = V+o
-        if s > 0: V, N, F = V*[1, -1, 1], N*[1, -1, 1], F[:, ::-1]
+        if s > 0: V, N, F = V*[1, -1, 1], N*[1, -1, 1], F[:, ::-1]; uv = uv*[-1, 1]+[1, 0] if mat == 'tyre' else uv      # sidewall lettering reads forwards on both sides
         c.S.parts.append((obj if mat != 'disc' and not (mat == 'violet' and len(V) > 9e9) else obj, mat, V, F, N, uv))
 
 def cabin(c):
