@@ -42,6 +42,8 @@ assets and diffusion I2I / turnaround edits (without forking upstream `storytold
        flipped asymmetric hats/pouches/weapons on back views.
      - Cross-correlates per-elevation (`Z = 0..100%`) `CIE L*a*b*` profiles to catch vertical belt/hem
        landmark drift and cross-view palette shifts.
+     - Compares an optional `04_right` with the mirrored left view, and says when a background or floor
+       reflection was not cleanly removed instead of reporting it as a shape mismatch.
      - Outputs `qa_turnaround_optics_strip.png`.
 
   6. `--mode ui` (Game UI, HUD, Menu, `32:9` Safe-Zone, `9-Slice` & Button-State Optics):
@@ -1621,11 +1623,17 @@ def _load_2d_srgb_rgba(path: Path, max_dim: int = 1024) -> np.ndarray:
     return np.array(pil, dtype=np.float32) / 255.0
 
 
+def _is_cut_out(rgba: np.ndarray) -> bool:
+    """Whether the picture's transparency already separates the subject."""
+    alpha = rgba[:, :, 3]
+    return float(alpha.min()) < 0.15 and float(np.mean(alpha < 0.25)) > 0.03
+
+
 def _segment_2d_subject_mask(rgba: np.ndarray) -> np.ndarray:
     """Segment subject foreground on either transparent RGBA cutouts or opaque studio cycloramas."""
     h, w, _ = rgba.shape
     alpha = rgba[:, :, 3]
-    if float(alpha.min()) < 0.15 and float(np.mean(alpha < 0.25)) > 0.03:
+    if _is_cut_out(rgba):
         fg = alpha >= 0.35
         cleaned = ndimage.binary_opening(fg, iterations=1)
         return cleaned if np.any(cleaned) else fg
@@ -1952,6 +1960,60 @@ def run_edit_drift_optics(
     return rep
 
 
+def _cutout_solidity_2d(mask: np.ndarray) -> float:
+    """Share of the outline that the cut-out fills once small gaps are closed and holes are filled. Low = ragged cut-out."""
+    m = np.pad(mask, 24)
+    gap = max(2, max(mask.shape) // 64)
+    solid = ndimage.binary_fill_holes(ndimage.binary_closing(m, iterations=gap))
+    return float(m.sum()) / max(1, int((solid | m).sum()))
+
+
+def _compare_mirrored(
+    a: tuple[np.ndarray, np.ndarray, tuple[int, int, int, int]],
+    b: tuple[np.ndarray, np.ndarray, tuple[int, int, int, int]],
+    panel_wh: tuple[int, int],
+    stretch: bool,
+) -> tuple[float, list[float], np.ndarray]:
+    """Outline overlap of view a and mirrored view b, the share that differs in the first and last tenth, and a picture.
+
+    Both get the same height. With `stretch` they also get the same width, so that framing does not hide which end differs.
+    Grey = both, red = only b, cyan = only a.
+    """
+    pw, ph = panel_wh
+    crops = [v[1][v[2][1] : v[2][3] + 1, v[2][0] : v[2][2] + 1] for v in (a, b)]
+    crops[1] = crops[1][:, ::-1]
+    widths = [c.shape[1] * 320.0 / max(1, c.shape[0]) for c in crops]
+    shrink = min(1.0, (pw - 16) / max(widths))
+    fit_h = max(2, int(round(320 * shrink)))
+    both = []
+    for crop, width in zip(crops, widths):
+        w = max(2, int(round((max(widths) if stretch else width) * shrink)))
+        small = np.array(Image.fromarray(crop.astype(np.uint8) * 255).resize((w, fit_h), Image.Resampling.BILINEAR)) >= 128
+        canvas = np.zeros((ph, pw), dtype=bool)
+        y, x = (ph - fit_h) // 2, (pw - w) // 2
+        canvas[y : y + fit_h, x : x + w] = small
+        both.append(canvas)
+    ma, mb = both
+    xs = np.flatnonzero((ma | mb).any(axis=0))
+    ends = [0.0, 0.0]
+    if len(xs):
+        tenth = max(1, len(xs) // 10)
+        ends = [100.0 * float((ma ^ mb)[:, e].sum()) / max(1, int((ma | mb)[:, e].sum())) for e in (xs[:tenth], xs[-tenth:])]
+    panel = np.full((ph, pw, 3), [28, 31, 37], dtype=np.uint8)
+    panel[ma & mb] = [196, 204, 216]
+    panel[mb & ~ma] = [245, 62, 62]
+    panel[ma & ~mb] = [36, 202, 246]
+    return int((ma & mb).sum()) / max(1, int((ma | mb).sum())), ends, panel
+
+
+def _label_panel(panel: np.ndarray, top: str, bottom: str) -> Image.Image:
+    img = Image.fromarray(panel)
+    draw = ImageDraw.Draw(img)
+    draw.text((10, 8), top, fill=(240, 244, 250))
+    draw.text((10, img.height - 22), bottom, fill=(210, 218, 228))
+    return img
+
+
 @dataclass
 class TurnaroundOpticsReport:
     status: str
@@ -1963,6 +2025,9 @@ class TurnaroundOpticsReport:
     front_vs_mirrored_back_iou: float | None
     vertical_landmark_shift_pct: float
     cross_view_chroma_delta_ab: float
+    left_vs_mirrored_right_iou: float | None = None
+    left_right_end_difference_pct: list[float] = field(default_factory=list)
+    cutout_solidity: dict[str, float] = field(default_factory=dict)
     flags: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     contact_sheet_path: str = ""
@@ -1973,15 +2038,19 @@ def run_turnaround_optics(
     side_path: Path,
     out_dir: Path,
     back_path: Path | None = None,
+    right_path: Path | None = None,
 ) -> TurnaroundOpticsReport:
     """
     Audit multiview turnaround consistency (`01_front`, `02_left`, optional `03_back`) BEFORE spending
     credits on Tripo H3.1 MV / Hunyuan 3D MV: checks baseline/crown height lock, Front-vs-Mirrored-Back
-    asymmetry inversion (catching flipped hats/pouches), and vertical Z-band landmark drift.
+    asymmetry inversion (catching flipped hats/pouches), vertical Z-band landmark drift, and whether a fourth
+    `04_right` picture shows the same object as the left one. Each picture keeps its own proportions.
     """
     view_inputs: list[tuple[str, Path]] = [("FRONT", front_path), ("SIDE", side_path)]
     if back_path is not None:
         view_inputs.append(("BACK", back_path))
+    if right_path is not None:
+        view_inputs.append(("RIGHT", right_path))
 
     loaded_views: dict[str, tuple[np.ndarray, np.ndarray, tuple[int, int, int, int]]] = {}
     base_rgba = _load_2d_srgb_rgba(front_path, max_dim=768)
@@ -1991,18 +2060,27 @@ def run_turnaround_optics(
     soles_norm: list[float] = []
     crowns_norm: list[float] = []
     empty_views: list[str] = []
+    solidity: dict[str, float] = {}
+    picture_shapes: list[float] = []
     z_profiles_l: dict[str, np.ndarray] = {}
     z_profiles_ab: dict[str, np.ndarray] = {}
 
     for v_name, v_path in view_inputs:
         pil = _open_pil_rgba_u8(v_path)
-        if pil.size != (tw, th):
-            pil = pil.resize((tw, th), Image.Resampling.LANCZOS)
+        vw = max(32, int(round(pil.width * th / pil.height)))
+        picture_shapes.append(pil.width / pil.height)
+        if pil.size != (vw, th):
+            pil = pil.resize((vw, th), Image.Resampling.LANCZOS)
         rgba = np.array(pil, dtype=np.float32) / 255.0
         fg = _segment_2d_subject_mask(rgba)
         if int(np.sum(fg)) < 32:
             empty_views.append(v_name)
         bb = _fg_bbox_2d(fg)
+        # Holes in a ready cut-out are real. An opaque border means the background is still there.
+        alpha = rgba[:, :, 3]
+        border = np.concatenate([alpha[0], alpha[-1], alpha[:, 0], alpha[:, -1]])
+        ready = _is_cut_out(rgba) and float(np.mean(border < 0.25)) > 0.5
+        solidity[v_name] = 1.0 if ready else round(_cutout_solidity_2d(fg), 3)
         loaded_views[v_name] = (rgba, fg, bb)
 
         x0, y0, x1, y1 = bb
@@ -2032,46 +2110,20 @@ def run_turnaround_optics(
     sole_spread = max(soles_norm) - min(soles_norm)
     crown_spread = max(crowns_norm) - min(crowns_norm)
 
-    # Front vs Horizontally-Mirrored Back Silhouette IoU (catches asymmetric hat/pouch/weapon mirror flips!)
-    fb_iou: float | None = None
-    fb_diff_panel: Image.Image | None = None
+    # Opposite views against each other, one of them mirrored: back catches flipped hats, pouches and weapons,
+    # right catches a second side picture that shows a different object
     pw = 360
     ph = max(384, min(540, int(round(pw * (th / max(1, tw))))))
-
+    fb_iou: float | None = None
+    lr_iou: float | None = None
+    lr_end_pct: list[float] = []
+    diff_panels: list[Image.Image] = []
     if "BACK" in loaded_views:
-        _, fg_f, bb_f = loaded_views["FRONT"]
-        _, fg_b, bb_b = loaded_views["BACK"]
-        fit_h = 320
-        fw_f = max(2, min(pw - 16, int(round((bb_f[2] - bb_f[0] + 1) * (fit_h / max(1, bb_f[3] - bb_f[1] + 1))))))
-        fw_b = max(2, min(pw - 16, int(round((bb_b[2] - bb_b[0] + 1) * (fit_h / max(1, bb_b[3] - bb_b[1] + 1))))))
-
-        cf = np.array(
-            Image.fromarray((fg_f[bb_f[1] : bb_f[3] + 1, bb_f[0] : bb_f[2] + 1].astype(np.uint8) * 255)).resize(
-                (fw_f, fit_h), Image.Resampling.BILINEAR
-            )
-        ) >= 128
-        # Mirror Back horizontally so left/right world features align with Front!
-        cb_mir = np.array(
-            Image.fromarray((fg_b[bb_b[1] : bb_b[3] + 1, bb_b[0] : bb_b[2] + 1][:, ::-1].astype(np.uint8) * 255)).resize(
-                (fw_b, fit_h), Image.Resampling.BILINEAR
-            )
-        ) >= 128
-
-        mf_c = np.zeros((ph, pw), dtype=bool)
-        mb_c = np.zeros((ph, pw), dtype=bool)
-        yt = (ph - fit_h) // 2
-        mf_c[yt : yt + fit_h, (pw - fw_f) // 2 : (pw - fw_f) // 2 + fw_f] = cf
-        mb_c[yt : yt + fit_h, (pw - fw_b) // 2 : (pw - fw_b) // 2 + fw_b] = cb_mir
-        fb_iou = int(np.sum(mf_c & mb_c)) / max(1, int(np.sum(mf_c | mb_c)))
-
-        diff_arr = np.full((ph, pw, 3), [28, 31, 37], dtype=np.uint8)
-        diff_arr[mf_c & mb_c] = [196, 204, 216]
-        diff_arr[mb_c & (~mf_c)] = [245, 62, 62]   # Red = Back sticks out where Front didn't (flipped pouch/hat?)
-        diff_arr[mf_c & (~mb_c)] = [36, 202, 246]  # Cyan = Front feature missing on Mirrored Back
-        fb_diff_panel = Image.fromarray(diff_arr)
-        dfb = ImageDraw.Draw(fb_diff_panel)
-        dfb.text((10, 8), f"FRONT vs MIRROR-BACK IOU: {fb_iou * 100:.1f}%", fill=(240, 244, 250))
-        dfb.text((10, ph - 22), "CATCHES SWAPPED ASYMMETRIC PROPS/HATS", fill=(210, 218, 228))
+        fb_iou, _, panel = _compare_mirrored(loaded_views["FRONT"], loaded_views["BACK"], (pw, ph), stretch=False)
+        diff_panels.append(_label_panel(panel, f"FRONT vs MIRROR-BACK IOU: {fb_iou * 100:.1f}%", "CATCHES SWAPPED ASYMMETRIC PROPS/HATS"))
+    if "RIGHT" in loaded_views:
+        lr_iou, lr_end_pct, panel = _compare_mirrored(loaded_views["SIDE"], loaded_views["RIGHT"], (pw, ph), stretch=True)
+        diff_panels.append(_label_panel(panel, f"LEFT vs MIRROR-RIGHT IOU: {lr_iou * 100:.1f}%", f"ENDS DIFFER BY {lr_end_pct[0]:.0f}% AND {lr_end_pct[1]:.0f}%"))
 
     # Estimate vertical landmark shift (lag -12..+12% Z maximizing vertical L*/chroma gradient correlation)
     f_grad_z = np.abs(np.gradient(z_profiles_l["FRONT"])) + np.linalg.norm(np.gradient(z_profiles_ab["FRONT"], axis=0), axis=1)
@@ -2104,8 +2156,14 @@ def run_turnaround_optics(
     warns: list[str] = []
     if empty_views:
         flags.append(f"EMPTY_TURNAROUND_VIEW ({', '.join(empty_views)})")
-    if height_spread > 6.0 or sole_spread > 4.5:
-        flags.append(
+    ragged = [f"{v} {s:.2f}" for v, s in solidity.items() if s < 0.96 and v not in empty_views]
+    shape_flags: list[str] = []
+    if max(picture_shapes) > 1.02 * min(picture_shapes):
+        if height_spread > 2.5 or sole_spread > 2.0:
+            warns.append(f"VIEWS_FRAMED_DIFFERENTLY (the pictures have different shapes, so the height spread of {height_spread:.1f}% "
+                         "may only be framing; check that the views agree in the strip)")
+    elif height_spread > 6.0 or sole_spread > 4.5:
+        shape_flags.append(
             f"TURNAROUND_BASELINE_OR_SCALE_MISMATCH (height spread {height_spread:.1f}%, sole spread {sole_spread:.1f}%; re-slice with slice_turnaround_upscale.py)"
         )
     elif height_spread > 2.5 or sole_spread > 2.0:
@@ -2113,11 +2171,23 @@ def run_turnaround_optics(
 
     if fb_iou is not None:
         if fb_iou < 0.72:
-            flags.append(
+            shape_flags.append(
                 f"FRONT_BACK_ASYMMETRY_FLIP_SUSPECT (Front vs Mirrored-Back IoU {fb_iou * 100:.1f}% < 72%; check swapped hat/weapon/pouch side)"
             )
         elif fb_iou < 0.83:
             warns.append(f"FRONT_BACK_SILHOUETTE_DRIFT (Front vs Mirrored-Back IoU {fb_iou * 100:.1f}%)")
+
+    if shape_flags and ragged:
+        flags.append(f"SUBJECT_NOT_SEPARATED ({', '.join(ragged)} solid, below 0.96; the views cannot be compared until the background "
+                     "and floor reflections are removed, for example with rembg. Pass transparent PNGs)")
+    else:
+        flags.extend(shape_flags)
+        if ragged:
+            warns.append(f"RAGGED_CUTOUT ({', '.join(ragged)} solid, below 0.96; remove the background first, for example with rembg)")
+
+    if lr_iou is not None and not ragged and (lr_iou < 0.90 or max(lr_end_pct) > 10.0):
+        warns.append(f"LEFT_RIGHT_DIFFER (outlines overlap {lr_iou * 100:.1f}%, ends differ by {lr_end_pct[0]:.0f}% and {lr_end_pct[1]:.0f}%; "
+                     "ignore it if the object really has two different sides, else leave the right picture out or redraw it)")
 
     if abs(max_shift_pct) >= 6.0:
         warns.append(f"VERTICAL_LANDMARK_BELT_OR_HEM_SHIFT ({max_shift_pct:+.0f}% Z offset across views)")
@@ -2135,26 +2205,33 @@ def run_turnaround_optics(
         front_vs_mirrored_back_iou=round(fb_iou, 4) if fb_iou is not None else None,
         vertical_landmark_shift_pct=round(max_shift_pct, 1),
         cross_view_chroma_delta_ab=round(max_chroma_dab, 2),
+        left_vs_mirrored_right_iou=round(lr_iou, 4) if lr_iou is not None else None,
+        left_right_end_difference_pct=[round(e, 1) for e in lr_end_pct],
+        cutout_solidity=solidity,
         flags=flags,
         warnings=warns,
     )
 
     # Assemble `qa_turnaround_optics_strip.png`
-    n_cols = len(view_inputs) + (1 if fb_diff_panel is not None else 0)
+    n_cols = len(view_inputs) + len(diff_panels)
     bh_hdr = 56
     canvas = Image.new("RGB", (pw * n_cols, bh_hdr + ph), (18, 20, 24))
     draw = ImageDraw.Draw(canvas)
 
     _, _, bb_front = loaded_views["FRONT"]
-    y_crown_px = int(round(bb_front[1] * ph / float(th)))
-    y_sole_px = int(round(bb_front[3] * ph / float(th)))
-
     for idx, (v_name, _) in enumerate(view_inputs):
         rgba, _, bb = loaded_views[v_name]
         a = rgba[:, :, 3:4]
         bg = np.array([0.14, 0.15, 0.18], dtype=np.float32)[None, None, :]
         comp = np.clip(rgba[:, :, :3] * a + bg * (1.0 - a), 0.0, 1.0)
-        p_img = Image.fromarray((comp * 255.0).astype(np.uint8)).resize((pw, ph), Image.Resampling.BILINEAR)
+        fit = min(pw / comp.shape[1], ph / th)
+        fitted = Image.fromarray((comp * 255.0).astype(np.uint8)).resize(
+            (max(1, int(comp.shape[1] * fit)), max(1, int(th * fit))), Image.Resampling.BILINEAR
+        )
+        y_top = (ph - fitted.height) // 2
+        p_img = Image.new("RGB", (pw, ph), (18, 20, 24))
+        p_img.paste(fitted, ((pw - fitted.width) // 2, y_top))
+        y_crown_px, y_sole_px, vy0, vy1 = (y_top + int(round(y * fit)) for y in (bb_front[1], bb_front[3], bb[1], bb[3]))
         dp = ImageDraw.Draw(p_img)
         # Draw Front reference crown & sole green laser lines + Z=25/50/75% guides across every view!
         dp.line((0, y_crown_px, pw, y_crown_px), fill=(70, 235, 130), width=1)
@@ -2164,16 +2241,14 @@ def run_turnaround_optics(
             for xg in range(0, pw, 12):
                 dp.line((xg, yg, min(pw, xg + 6), yg), fill=(110, 125, 145), width=1)
         # Draw this view's actual top/bottom ticks in amber if drifted
-        vy0 = int(round(bb[1] * ph / float(th)))
-        vy1 = int(round(bb[3] * ph / float(th)))
         if abs(vy0 - y_crown_px) > 3 or abs(vy1 - y_sole_px) > 3:
             dp.line((0, vy0, pw, vy0), fill=(250, 180, 50), width=1)
             dp.line((0, vy1, pw, vy1), fill=(250, 180, 50), width=1)
         dp.text((10, 8), f"{v_name} (H: {100.0 * (bb[3] - bb[1] + 1) / th:.1f}%)", fill=(240, 244, 250))
         canvas.paste(p_img, (idx * pw, bh_hdr))
 
-    if fb_diff_panel is not None:
-        canvas.paste(fb_diff_panel, (len(view_inputs) * pw, bh_hdr))
+    for idx, panel_img in enumerate(diff_panels):
+        canvas.paste(panel_img, ((len(view_inputs) + idx) * pw, bh_hdr))
 
     st_col = (60, 230, 110) if status == "PASS" else ((245, 195, 55) if status == "WARN" else (245, 80, 80))
     fb_str = f"{fb_iou * 100:.1f}%" if fb_iou is not None else "N/A"
@@ -2957,6 +3032,7 @@ def main() -> int:
     parser.add_argument("--front", default="", help="Front 0-deg image path (for --mode turnaround)")
     parser.add_argument("--side", default="", help="Left/Right 90-deg image path (for --mode turnaround)")
     parser.add_argument("--back", default="", help="Optional Back 180-deg image path (for --mode turnaround)")
+    parser.add_argument("--right", default="", help="Optional Right 90-deg image path, compared with --side (for --mode turnaround)")
     parser.add_argument("--out-dir", default="", help="Output directory for JSON report and diagnostic strip PNG")
     parser.add_argument("--strict", action="store_true", help="Exit with code 1 when status == FAIL")
     args = parser.parse_args()
@@ -3023,7 +3099,8 @@ def main() -> int:
             side_p = _require_file(Path(args.side).resolve(), "--side")
             back_p = _require_file(Path(args.back).resolve(), "--back") if args.back else None
             out_dir = Path(args.out_dir).resolve() if args.out_dir else (Path.cwd() / "output" / f"optics_turn_{front_p.stem}").resolve()
-            rep = run_turnaround_optics(front_p, side_p, out_dir, back_p)
+            right_p = _require_file(Path(args.right).resolve(), "--right") if args.right else None
+            rep = run_turnaround_optics(front_p, side_p, out_dir, back_p, right_p)
 
         else:
             if not args.input:

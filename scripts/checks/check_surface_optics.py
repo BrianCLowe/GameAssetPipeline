@@ -221,6 +221,26 @@ def picture_errors(d: Path) -> list[str]:
     return errors
 
 
+def side_errors(d: Path) -> list[str]:
+    """A cart facing -Y with a low nose: a picture of its left side has the nose on the left and must fit without mirroring."""
+    def cart() -> None:
+        for y0, y1, h in ((-1.0, -0.4, 0.3), (-0.4, 1.0, 1.0)):
+            bpy.ops.mesh.primitive_cube_add(size=1.0, location=(0, (y0 + y1) / 2, h / 2), scale=(0.8, y1 - y0, h))
+            finish()
+
+    alpha = np.zeros((128, 256))
+    alpha[14:44, 28:88] = alpha[14:114, 88:228] = 1.0  # rows run bottom to top
+    img = bpy.data.images.new("left", 256, 128, alpha=True)
+    img.pixels.foreach_set(np.dstack([np.full((128, 256, 3), 0.5), alpha]).astype(np.float32).ravel())
+    img.filepath_raw, img.file_format = str(d / "left.png"), "PNG"
+    img.save()
+    gate1(cart, d, "--ref-side", img.filepath_raw, "--samples", "8")
+    view = json.loads((d / "mesh_qa_report.json").read_text(encoding="utf-8"))["reference_views"][0]
+    if view["auto_mirrored_horizontal"] or view["silhouette_iou"] < 0.9:
+        return [f"a picture of the left side was not compared with the left side (mirrored {view['auto_mirrored_horizontal']}, overlap {view['silhouette_iou']})"]
+    return []
+
+
 def main() -> int:
     argparse.ArgumentParser(description=__doc__).parse_args()
     cases = [
@@ -247,7 +267,7 @@ def main() -> int:
     ]
     errors = pose_errors()
     with tempfile.TemporaryDirectory() as tmp:
-        errors += picture_errors(Path(tmp))
+        errors += picture_errors(Path(tmp)) + side_errors(Path(tmp))
         for title, make, args, want in cases:
             got = gate1(make, Path(tmp), *args)
             if got != want:

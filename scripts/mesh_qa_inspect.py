@@ -1496,7 +1496,7 @@ def render_aov_contact_sheet(
         angles_spec = [
             ("FRONT 0", 0.0, 6.0),
             ("OBLIQUE 35", 35.0, 10.0),
-            ("LEFT 90", -90.0, 6.0),
+            ("LEFT 90", 90.0, 6.0),
             ("BACK 180", 180.0, 6.0),
         ]
 
@@ -2887,7 +2887,7 @@ def main() -> int:
     ref_specs: list[tuple[str, float, Path]] = []
     for v_label, rel_yaw, raw_arg in (
         ("FRONT", 0.0, args.ref_front),
-        ("SIDE", -90.0, args.ref_side),
+        ("SIDE", 90.0, args.ref_side),
         ("BACK", 180.0, args.ref_back),
         ("TOP", 0.0, args.ref_top),
         ("FRONT_THREE_QUARTER", 35.0, args.ref_front_three_quarter),
