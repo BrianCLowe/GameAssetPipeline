@@ -96,7 +96,8 @@ PANEL_DESCRIPTIONS: list[tuple[str, str]] = [
                  "clay, glossy matcap and textured shading."),
     ("hand", "Close-ups of the 3D model's hands."),
     ("mesh_aov", "Full-body 3D model from four angles. Rows top to bottom: untextured clay (pure geometry), "
-                 "false-color shading normals, lit textured render."),
+                 "false-color shading normals, lit textured render, mirror of a striped room (smooth panels show clean "
+                 "bands, rippled ones broken bands; magenta = back faces, which are holes in the game)."),
     ("body_fit", "Garment worn on the target body, seen from several angles including overhead (fit and contact "
                  "check)."),
     ("reference_match", "2D concept silhouette overlaid on the 3D silhouette; red = 3D wider than concept, cyan = "
@@ -402,7 +403,7 @@ _BODY_STRUCTURE = re.compile(r"(^|_)BODY_STRUCTURE_MISMATCH$")
 _ANATOMY_SUSPECT = re.compile(r"WEBBED_UPPER_THIGHS|WEBBED_ARMPITS|FUSED_|HAND_.*(WARN|SUSPECT|MITTEN)")
 _DOWNSTREAM = [
     (re.compile(r"WORLD_?GRID|CHECKERBOARD_FALLBACK|UNCOMPILED"), "material fallback (WorldGrid / uncompiled shader)"),
-    (re.compile(r"UV_SEAM|SEAM_NORMAL|NORMAL_MAP_NOT_NON_COLOR|INSIDE_OUT_NORMALS|FACE_WINDING|BLANK_FLAT_NORMAL"),
+    (re.compile(r"UV_SEAM|SEAM_NORMAL|NORMAL_MAP_NOT_NON_COLOR|INSIDE_OUT_NORMALS|FACE_WINDING|FACING_INWARDS|BLANK_FLAT_NORMAL"),
      "normal / UV-seam / winding bug"),
     (re.compile(r"GUTTER|MIP_BLEED"), "UV mip gutter < 4 px"),
     (re.compile(r"COLLIDER|FROZEN_RIGID_CLOTH"), "collider capsule inflation / frozen cloth sim"),
@@ -413,7 +414,8 @@ _DOWNSTREAM = [
      "transform / topology cleanup"),
     (re.compile(r"PINHOLE|SEAM_CRACK|SPIKE|NEEDLE|SKINNING_EXPLOSION|FROZEN_GPU|EMPTY_OR_INVISIBLE"),
      "engine render / skinning bug"),
-    (re.compile(r"ALBEDO|BASECOLOR|ROUGHNESS|TEXEL|LUMEN|TILE"), "PBR texture authoring"),
+    (re.compile(r"ALBEDO|BASECOLOR|ROUGHNESS|TEXEL|LUMEN|TILE|UNPAINTED_TEXTURE"), "PBR texture authoring"),
+    (re.compile(r"EXPECTED_\w+_MISSING"), "feature only painted on (add real emission / glass / separate parts)"),
 ]
 
 
