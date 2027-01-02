@@ -7,12 +7,16 @@ BEFORE spending credits on auto-rigging (Meshy) or importing into Unreal Engine 
      (catching webbed thighs and fused inner-arm/torso bridges), floating-island audit,
      hard-surface bevel/razor-edge audit, and PBR texture de-muddying telemetry
      (baked-AO shadow mud correlation, flat dummy roughness detection, normal map checks).
-  2. `qa_mesh_aov_strip.png` — Uncamouflaged 3-Row x 4-Angle Contact Sheet (`2048x1984`):
+     `surface_optics` holds the measurements of scripts/surface_optics.py: ripple in reflections, parts facing inwards,
+     triangles on unpainted texture, and which features (glow, glass, moving parts) really exist.
+  2. `qa_mesh_aov_strip.png` — Uncamouflaged 4-Row x 4-Angle Contact Sheet:
        - Row 1: RAW CLAY (pure triangle geometry, NO albedo or normal-map camouflage)
        - Row 2: SHADING NORMALS (world-space normals including active normal maps, flagging seam flips)
        - Row 3: LIT PBR BEAUTY (neutral 3-point softbox studio lighting)
+       - Row 4: REFLECTION STRIPES (smooth panels show clean bands, rippled ones break them up; back faces are magenta)
      across `Front (0 deg) | Oblique (35 deg) | Left (90 deg) | Back (180 deg)`.
-  3. Optional `qa_reference_match_strip.png` + `reference_views` telemetry (`--ref-front`, `--ref-side`, `--ref-back`):
+  3. Optional `qa_reference_match_strip.png` + `reference_views` telemetry (`--ref-front`, `--ref-side`, `--ref-back`,
+     `--ref-top`, `--ref-front-three-quarter`, `--ref-rear-three-quarter`; the angled cameras are found from the outline):
        - Isotropic height-normalized Silhouette `IoU`, Overfill (Red = trim) & Underfill (Cyan = expand) %
        - 10-band Horizontal Z-Slice Calliper Width Error Table (`Z = 10%..93%`)
        - Interior Crease/Landmark Chamfer Alignment & CIE `L*a*b*` Chromaticity Delta.
@@ -105,6 +109,12 @@ if _SCRIPTS_DIR not in sys.path:
 import garment_fit_optics  # noqa: E402
 import character_roi_optics  # noqa: E402
 import optics_draw  # noqa: E402
+import reference_pose  # noqa: E402
+import surface_optics  # noqa: E402
+
+# Median ripple of glossy panels (scripts/surface_optics.py), in degrees. Calibrated 2027-01-02: scripted car 0.07,
+# smooth balls and boxes 0.00, a 1 m ball with 2 mm lumps 0.32, Tripo car with visibly broken reflections 2.2.
+RIPPLE_WARN_DEG = 0.8
 
 # Calibrated Tier-1 character thresholds — overridden by scripts/optics_thresholds.json ["mesh_tier1"].
 # Locked 2026-12-19 via scripts/calibration/run_calibration.py across 17 character corpus cases.
@@ -254,7 +264,7 @@ class ZCaliperSlice:
 
 @dataclass
 class ReferenceViewMetric:
-    view_name: str  # "FRONT", "SIDE", "BACK"
+    view_name: str  # "FRONT", "SIDE", "BACK", "TOP", "FRONT_THREE_QUARTER", "REAR_THREE_QUARTER"
     reference_path: str
     auto_mirrored_horizontal: bool
     silhouette_iou: float
@@ -269,6 +279,10 @@ class ReferenceViewMetric:
     worst_caliper_z_pct: int
     worst_caliper_error_pct: float
     z_calipers: list[ZCaliperSlice] = field(default_factory=list)
+    camera_yaw_deg: float = 0.0
+    camera_pitch_deg: float = 0.0
+    reference_quarter_turns: int = 0
+    reference_cutout_solidity: float = 1.0
 
 
 @dataclass
@@ -318,6 +332,7 @@ class MeshQAReport:
     face_laplacian_umbrella_p90_mm: float | None = None
     face_depth_mirror_p95_mm: float | None = None
     character_roi: dict = field(default_factory=dict)
+    surface_optics: dict = field(default_factory=dict)
     face_roi_strip_path: str = ""
     hand_roi_strip_path: str = ""
     roi_dir: str = ""
@@ -1120,7 +1135,7 @@ def _estimate_baked_ao_albedo_correlation(
 
 
 # ---------------------------------------------------------------------------
-# 3-Row x 4-Angle Diagnostic AOV Contact Sheet Renderer (Clay / Normal / PBR)
+# 4-Row x 4-Angle Diagnostic AOV Contact Sheet Renderer (Clay / Normal / PBR / Reflection Stripes)
 # ---------------------------------------------------------------------------
 def _create_clay_material() -> bpy.types.Material:
     mat = bpy.data.materials.new("_QA_RawClay")
@@ -1169,6 +1184,59 @@ def _build_world_normal_override_material(src_mat: bpy.types.Material | None) ->
 
     nt.links.new(vec_mul_add.outputs["Vector"], emis.inputs["Color"])
     nt.links.new(emis.outputs["Emission"], out.inputs["Surface"])
+    return mat
+
+
+def _build_reflection_stripe_material(src_mat: bpy.types.Material | None) -> bpy.types.Material:
+    """Mirror of a striped room, 12 degrees of tilt to a stripe pair, with back faces in magenta."""
+    mat = bpy.data.materials.new("_QA_Stripes")
+    nt = mat.node_tree
+    nt.nodes.clear()
+
+    def node(kind: str, operation: str = "", **values: Any) -> bpy.types.Node:
+        n = nt.nodes.new(kind)
+        if operation:
+            n.operation = operation
+        for name, v in values.items():
+            n.inputs[int(name[1:])].default_value = v
+        return n
+
+    def link(a: bpy.types.NodeSocket, b: bpy.types.NodeSocket) -> None:
+        nt.links.new(a, b)
+
+    geom = node("ShaderNodeNewGeometry")
+    normal = geom.outputs["Normal"]
+    nodes = src_mat.node_tree.nodes if src_mat and src_mat.node_tree else []
+    bsdf = next((n for n in nodes if n.type == "BSDF_PRINCIPLED"), None)
+    norm_img = _trace_upstream_image_and_channel(bsdf.inputs.get("Normal"))[0] if bsdf else None
+    if norm_img is not None:
+        tex, nmap = node("ShaderNodeTexImage"), node("ShaderNodeNormalMap")
+        tex.image = norm_img
+        link(tex.outputs["Color"], nmap.inputs["Color"])
+        normal = nmap.outputs["Normal"]
+    away = node("ShaderNodeVectorMath", "MULTIPLY", _1=(-1.0, -1.0, -1.0))
+    mirror = node("ShaderNodeVectorMath", "REFLECT")
+    split = node("ShaderNodeSeparateXYZ")
+    tilt = node("ShaderNodeMath", "ARCSINE")
+    wave = node("ShaderNodeMath", "MULTIPLY", _1=360.0 / 12.0)
+    sine = node("ShaderNodeMath", "SINE")
+    stripe = node("ShaderNodeMapRange", _1=-0.25, _2=0.25, _3=0.06, _4=0.75)
+    mix = node("ShaderNodeMix")
+    mix.data_type = "RGBA"
+    glow, out = node("ShaderNodeEmission"), node("ShaderNodeOutputMaterial")
+    link(geom.outputs["Incoming"], away.inputs[0])
+    link(away.outputs[0], mirror.inputs[0])
+    link(normal, mirror.inputs[1])
+    link(mirror.outputs[0], split.inputs[0])
+    link(split.outputs["Z"], tilt.inputs[0])
+    link(tilt.outputs[0], wave.inputs[0])
+    link(wave.outputs[0], sine.inputs[0])
+    link(sine.outputs[0], stripe.inputs[0])
+    link(geom.outputs["Backfacing"], mix.inputs[0])
+    link(stripe.outputs[0], mix.inputs[6])
+    mix.inputs[7].default_value = (1.0, 0.0, 0.6, 1.0)
+    link(mix.outputs[2], glow.inputs["Color"])
+    link(glow.outputs[0], out.inputs["Surface"])
     return mat
 
 
@@ -1348,6 +1416,7 @@ def render_aov_contact_sheet(
         ("clay", "ROW 1: RAW CLAY (PURE GEOMETRY - NO ALBEDO OR NORMAL CAMOUFLAGE)"),
         ("normal", "ROW 2: SHADING NORMALS (WORLD + TANGENT NORMAL MAPS)"),
         ("pbr", "ROW 3: LIT PBR BEAUTY (3-POINT STUDIO SOFTBOX)"),
+        ("stripes", "ROW 4: REFLECTION STRIPES (BROKEN BANDS = RIPPLE) + BACK FACES IN MAGENTA"),
     ]
     tile_grid: list[list[np.ndarray]] = []
 
@@ -1422,15 +1491,15 @@ def render_aov_contact_sheet(
         mat_snapshot = _snapshot_materials(mesh_objs)
         clay_mat = _create_clay_material()
         created_mats.append(clay_mat)
-        normal_mats: dict[int, list[bpy.types.Material]] = {}
+        row_mats: dict[str, dict[int, list[bpy.types.Material]]] = {"normal": {}, "stripes": {}}
         for obj in mesh_objs:
-            nm_list = [_build_world_normal_override_material(s.material) for s in obj.material_slots]
-            normal_mats[obj.as_pointer()] = nm_list
-            created_mats.extend(nm_list)
+            for key, build in (("normal", _build_world_normal_override_material), ("stripes", _build_reflection_stripe_material)):
+                row_mats[key][obj.as_pointer()] = [build(s.material) for s in obj.material_slots]
+                created_mats.extend(row_mats[key][obj.as_pointer()])
 
         tmp_dir.mkdir(parents=True, exist_ok=True)
 
-        # Render 12 tiles (top-down sRGB float32 arrays)
+        # Render 16 tiles (top-down sRGB float32 arrays)
         for row_key, _ in rows_spec:
             # Assign material pass
             if row_key == "pbr":
@@ -1441,16 +1510,15 @@ def render_aov_contact_sheet(
                         slot.material = clay_mat
             else:
                 for obj in mesh_objs:
-                    nm_list = normal_mats[obj.as_pointer()]
                     for idx, slot in enumerate(obj.material_slots):
-                        slot.material = nm_list[idx]
+                        slot.material = row_mats[row_key][obj.as_pointer()][idx]
 
-            # Disable scene lights & world bounce on pure emission normal pass
-            is_normal_pass = row_key == "normal"
+            # Disable scene lights & world bounce on pure emission passes
+            is_emission_pass = row_key in row_mats
             for lo in lights:
-                lo.hide_render = is_normal_pass
+                lo.hide_render = is_emission_pass
             if bg_node:
-                bg_node.inputs["Strength"].default_value = 0.0 if is_normal_pass else 0.75
+                bg_node.inputs["Strength"].default_value = 0.0 if is_emission_pass else 0.75
 
             row_tiles: list[np.ndarray] = []
             for col_idx, (angle_label, rel_yaw_deg, elev_deg) in enumerate(angles_spec):
@@ -1539,11 +1607,11 @@ def render_aov_contact_sheet(
         if tmp_dir.exists():
             shutil.rmtree(tmp_dir, ignore_errors=True)
 
-    # Assemble full contact sheet canvas (top banner + 3 labeled rows of 4 tiles)
+    # Assemble full contact sheet canvas (top banner + 4 labeled rows of 4 tiles)
     banner_h = 64
     row_hdr_h = 28
     total_w = tile_w * 4
-    total_h = banner_h + 3 * (row_hdr_h + tile_h)
+    total_h = banner_h + len(rows_spec) * (row_hdr_h + tile_h)
     sheet = np.zeros((total_h, total_w, 4), dtype=np.float32)
     sheet[:, :, :3] = 0.07
     sheet[:, :, 3] = 1.0
@@ -1714,6 +1782,11 @@ def _load_image_srgb_rgba_top_down(path: Path, max_dim: int = 768) -> np.ndarray
     return rgba
 
 
+def _has_transparent_background(srgb_rgba: np.ndarray) -> bool:
+    alpha = srgb_rgba[:, :, 3]
+    return float(np.min(alpha)) < 0.15 and float(np.max(alpha)) > 0.70 and float(np.mean(alpha < 0.25)) > 0.03
+
+
 def _extract_reference_fg_mask(srgb_rgba: np.ndarray, strip_white_mannequin: bool = False) -> np.ndarray:
     """Extract foreground mask from either transparent RGBA PNGs or opaque cyclorama/studio portraits."""
     h, w, _ = srgb_rgba.shape
@@ -1721,7 +1794,7 @@ def _extract_reference_fg_mask(srgb_rgba: np.ndarray, strip_white_mannequin: boo
     rgb = srgb_rgba[:, :, :3]
     lum = 0.2126 * rgb[:, :, 0] + 0.7152 * rgb[:, :, 1] + 0.0722 * rgb[:, :, 2]
 
-    if float(np.min(alpha)) < 0.15 and float(np.max(alpha)) > 0.70 and float(np.mean(alpha < 0.25)) > 0.03:
+    if _has_transparent_background(srgb_rgba):
         fg = alpha >= 0.35
         cleaned = _morph_dilate4(_morph_erode4(fg))
         out_fg = cleaned if np.any(cleaned) else fg
@@ -1852,6 +1925,26 @@ def _chamfer_alignment_score(edges_a: np.ndarray, edges_b: np.ndarray, max_dist:
     return float(1.0 / (1.0 + mean_d / 6.0))
 
 
+def _cutout_solidity(mask: np.ndarray) -> float:
+    """Share of the outline that the cut-out fills once small gaps are closed and holes are filled. Low = ragged cut-out."""
+    sc = max(1, max(mask.shape) // 256)
+    m = np.pad(mask[::sc, ::sc], 8)
+    solid = m.copy()
+    for _ in range(4):
+        solid = _morph_dilate4(solid)
+    outside = np.zeros_like(solid)
+    outside[0, :] = True
+    while True:
+        grown = (_morph_dilate4(outside) & ~solid) | outside
+        if np.array_equal(grown, outside):
+            break
+        outside = grown
+    filled = ~outside
+    for _ in range(4):
+        filled = _morph_erode4(filled)
+    return float(m.sum()) / max(1, int((filled | m).sum()))
+
+
 def evaluate_reference_matching(
     mesh_objs: list[bpy.types.Object],
     bmin: Vector,
@@ -1862,9 +1955,12 @@ def evaluate_reference_matching(
     use_ortho: bool = False,
     samples: int = 20,
     strip_white_mannequin: bool = False,
+    outline_points: np.ndarray | None = None,
+    top_nose: str = "auto",
 ) -> tuple[list[ReferenceViewMetric], Path | None]:
     """
     Render eye-level (elev=0 deg) telephoto (85mm) or orthographic Lit PBR + Shading Normal passes
+    (top and three-quarter views: from the camera whose outline fits the picture best, see reference_pose.py)
     for each supplied reference view, compute Silhouette IoU, 10-band Z-calipers, interior crease
     alignment, and CIE L*a*b* chroma delta, and emit `qa_reference_match_strip.png`.
     """
@@ -1960,12 +2056,31 @@ def evaluate_reference_matching(
         base_yaw_deg = base_yaw_map.get(front_axis.upper(), 0.0)
         tmp_dir.mkdir(parents=True, exist_ok=True)
 
+        straight_lens = (cam_data.type, cam_data.angle, cam_dist)
         for view_name, rel_yaw_deg, ref_path in ref_specs:
-            yaw_rad = math.radians(base_yaw_deg + rel_yaw_deg)
-            cam_offset = Vector((cam_dist * math.sin(yaw_rad), -cam_dist * math.cos(yaw_rad), 0.0))
-            cam_obj.location = center + cam_offset
-            cam_obj.rotation_euler = (center - cam_obj.location).normalized().to_track_quat("-Z", "Y").to_euler()
-            rig_empty.rotation_euler = (0.0, 0.0, yaw_rad)
+            ref_rgba_raw = _load_image_srgb_rgba_top_down(ref_path, max_dim=768)
+            ref_mask_raw = _extract_reference_fg_mask(ref_rgba_raw, strip_white_mannequin=strip_white_mannequin)
+            # Holes in a ready-made cut-out are the subject's own, so only our own cut-outs are judged
+            solidity = 1.0 if _has_transparent_background(ref_rgba_raw) else _cutout_solidity(ref_mask_raw)
+            pose = reference_pose.Pose(yaw_deg=rel_yaw_deg)
+            # Without a subject there is no outline to fit; the view then fails with an IoU of 0
+            if ref_mask_raw.any() and (view_name == "TOP" or view_name.endswith("THREE_QUARTER")):
+                pts = (outline_points - np.array(center)) / radius
+                if view_name == "TOP":
+                    pose = reference_pose.find_top(pts, ref_mask_raw, base_yaw_deg, top_nose)
+                    ref_rgba_raw = np.rot90(ref_rgba_raw, pose.picture_turns)
+                    ref_mask_raw = np.rot90(ref_mask_raw, pose.picture_turns)
+                else:
+                    pose = reference_pose.find_three_quarter(pts, ref_mask_raw, base_yaw_deg, view_name.startswith("REAR"))
+            yaw_rad, pitch_rad = math.radians(base_yaw_deg + pose.yaw_deg), math.radians(pose.pitch_deg)
+            cam_data.type, cam_data.angle, view_dist = straight_lens
+            if pose.distance and cam_data.type == "PERSP":
+                view_dist = pose.distance * radius
+                cam_data.angle = 2.0 * math.asin(min(0.95, 1.18 / pose.distance))
+            to_cam, right, up = (Vector(a) for a in reference_pose.camera_axes(yaw_rad, pitch_rad))
+            cam_obj.location = center + to_cam * view_dist
+            cam_obj.rotation_euler = Matrix((right, up, to_cam)).transposed().to_euler()
+            rig_empty.rotation_euler = (-pitch_rad, 0.0, yaw_rad)
 
             # Pass A: Lit PBR render
             _apply_orig_materials(mat_snapshot)
@@ -1999,8 +2114,6 @@ def evaluate_reference_matching(
                     pass
 
             mesh_mask_raw = pbr_rgba[:, :, 3] >= 0.35
-            ref_rgba_raw = _load_image_srgb_rgba_top_down(ref_path, max_dim=768)
-            ref_mask_raw = _extract_reference_fg_mask(ref_rgba_raw, strip_white_mannequin=strip_white_mannequin)
 
             rb0, rb1, rx0, rx1, ref_aspect = _fg_bbox_and_aspect(ref_mask_raw)
             mb0, mb1, mx0, mx1, mesh_aspect = _fg_bbox_and_aspect(mesh_mask_raw)
@@ -2128,6 +2241,10 @@ def evaluate_reference_matching(
                 worst_caliper_z_pct=worst_z,
                 worst_caliper_error_pct=round(worst_err, 1),
                 z_calipers=calipers,
+                camera_yaw_deg=round(pose.yaw_deg, 1),
+                camera_pitch_deg=round(pose.pitch_deg, 1),
+                reference_quarter_turns=pose.picture_turns,
+                reference_cutout_solidity=round(solidity, 3),
             )
             metrics.append(v_metric)
 
@@ -2337,6 +2454,34 @@ def evaluate_qa_rules(report: MeshQAReport) -> None:
     elif report.torn_seam_edge_count > 0:
         warns.append(f"SMALL_SURFACE_CRACKS ({report.torn_seam_edge_count} open edges face each other across a crack)")
 
+    # Surface optics: inward parts, unpainted texture, ripple, and the features the caller asked for
+    so = report.surface_optics
+    if so:
+        bf, blank, ripple = so["back_faces"], so["unpainted_uvs"], so["ripple"]
+
+        def _where(parts: list[dict]) -> str:
+            p = max(parts, key=lambda q: q["area_cm2"] * q["exposure_pct"])
+            return f"largest: {p['object']} / {p['material']} at {p['seen_at_m']}"
+
+        if bf["inward_parts"]:
+            flags.append(f"PARTS_FACING_INWARDS ({len(bf['inward_parts'])}; {_where(bf['inward_parts'])}; "
+                         "one-sided materials in Unreal leave them out, so flip their faces)")
+        glimpsed = bf["gap_backs"] + (bf["partly_inward_parts"] if report.resolved_mode in ("prop", "hard_surface") else [])
+        least_cm2 = (math.dist(report.bounds_min_m, report.bounds_max_m) * 0.006 * 100.0) ** 2
+        glimpsed = [p for p in glimpsed if p["area_cm2"] * p["exposure_pct"] / 100.0 > least_cm2]
+        if glimpsed:
+            warns.append(f"BACK_FACES_IN_VIEW ({len(glimpsed)} parts show a back face from outside; {_where(glimpsed)}; "
+                         "holes in Unreal unless the material is two-sided)")
+        if blank["visible_area_pct"] > 1.0:
+            flags.append(f"UNPAINTED_TEXTURE_IN_VIEW ({blank['visible_area_pct']:.1f}% of the surface shows the sheet's blank fill)")
+        elif blank["visible_area_cm2"] > 0.0:
+            spot = f" near {blank['spots'][0]['xyz_m']}" if blank["spots"] else ""
+            warns.append(f"UNPAINTED_TEXTURE_IN_VIEW ({blank['visible_area_cm2']:.1f} cm2 shows the sheet's blank fill{spot})")
+        if ripple["evaluated"] and ripple["ripple_p50_deg"] > RIPPLE_WARN_DEG:
+            warns.append(f"RIPPLED_REFLECTIONS (glossy surfaces waver by {ripple['ripple_p50_deg']:.2f} deg, above {RIPPLE_WARN_DEG}; "
+                         "see row 4 of the contact sheet. Ignore it if all of the gloss is meant to be textured)")
+        flags.extend(so["missing_features"])
+
     # UV unwrap check
     if report.uv_layer_count == 0:
         warns.append("MISSING_UV_MAP (0 UV layers)")
@@ -2439,8 +2584,11 @@ def evaluate_qa_rules(report: MeshQAReport) -> None:
             if slot.normal_pixels_read and slot.normal_xy_std < 0.012:
                 warns.append(f"SLOT_{slot_tag}_BLANK_FLAT_NORMAL_MAP")
 
-    # Reference-image proportion, silhouette & chromaticity checks (when --ref-front/side/back supplied)
+    # Reference-image proportion, silhouette & chromaticity checks (when --ref-* pictures are supplied)
     for rv in report.reference_views:
+        if rv.reference_cutout_solidity < 0.96:
+            warns.append(f"REF_{rv.view_name}_RAGGED_CUTOUT (the picture's subject may not be cleanly separated from its background. "
+                         "Check column 1 of the sheet; a PNG with a transparent background fixes it)")
         if rv.silhouette_iou < 0.65:
             flags.append(
                 f"REF_{rv.view_name}_SILHOUETTE_MISMATCH (IoU {rv.silhouette_iou * 100:.1f}% < 65%; "
@@ -2495,9 +2643,16 @@ def parse_cli_args() -> argparse.Namespace:
     parser.add_argument("--ref-front", default="", help="Optional 2D reference image for FRONT (0 deg) silhouette/proportion matching")
     parser.add_argument("--ref-side", default="", help="Optional 2D reference image for SIDE (90 deg) depth/profile matching")
     parser.add_argument("--ref-back", default="", help="Optional 2D reference image for BACK (180 deg) matching")
+    parser.add_argument("--ref-top", default="", help="Optional 2D reference image seen straight from above")
+    parser.add_argument("--ref-top-nose", default="auto", choices=["auto", "up", "down", "left", "right"],
+                        help="Side of the --ref-top picture that the front points to (auto picks the best outline; give it when both ends look alike)")
+    parser.add_argument("--ref-front-three-quarter", default="", help="Optional 2D reference image from a front corner; its camera is found from the outline")
+    parser.add_argument("--ref-rear-three-quarter", default="", help="Optional 2D reference image from a rear corner; its camera is found from the outline")
+    parser.add_argument("--expect", default="", metavar="LIST",
+                        help="Features the model must really have, not just painted on: any of glow,glass,parts or parts:4 (separate moving parts). FAIL if missing")
     parser.add_argument("--ref-ortho", action="store_true", help="Use strict orthographic projection instead of 85mm turnaround lens for reference matching")
     parser.add_argument("--samples", type=int, default=20, help="Cycles OptiX samples per AOV tile (default: 20)")
-    parser.add_argument("--no-render", action="store_true", help="Skip 3-row AOV contact sheet render (JSON metrics only)")
+    parser.add_argument("--no-render", action="store_true", help="Skip 4-row AOV contact sheet render (JSON metrics only)")
     parser.add_argument("--strict", action="store_true", help="Exit with code 1 when status == FAIL")
     parser.add_argument(
         "--ref-body",
@@ -2518,7 +2673,12 @@ def parse_cli_args() -> argparse.Namespace:
         choices=sorted(garment_fit_optics.GARMENT_STYLE_PRESETS.keys()),
         help="Clearance bound preset: support zones stay strict; ease/drape bounds relax for tunic/robe/cape (default: fitted)",
     )
-    return parser.parse_args(script_args)
+    args = parser.parse_args(script_args)
+    try:
+        args.expect = surface_optics.parse_expected(args.expect)
+    except ValueError as exc:
+        parser.error(f"--expect: {exc}")
+    return args
 
 
 def _sanitize_json_value(obj: Any) -> Any:
@@ -2696,12 +2856,19 @@ def main() -> int:
     bm_raw.free()
     bm_welded.free()
 
-    # Optional Reference-Image Data Optics (--ref-front / --ref-side / --ref-back)
+    surface = surface_optics.collect_surface(mesh_objs, _trace_upstream_image_and_channel)
+    if t_count > 0:
+        report.surface_optics = surface_optics.run_surface_optics(surface, diag_m, args.expect)
+
+    # Optional Reference-Image Data Optics (--ref-*)
     ref_specs: list[tuple[str, float, Path]] = []
     for v_label, rel_yaw, raw_arg in (
         ("FRONT", 0.0, args.ref_front),
         ("SIDE", -90.0, args.ref_side),
         ("BACK", 180.0, args.ref_back),
+        ("TOP", 0.0, args.ref_top),
+        ("FRONT_THREE_QUARTER", 35.0, args.ref_front_three_quarter),
+        ("REAR_THREE_QUARTER", 145.0, args.ref_rear_three_quarter),
     ):
         if raw_arg:
             rp = Path(raw_arg).resolve()
@@ -2721,6 +2888,8 @@ def main() -> int:
             use_ortho=bool(args.ref_ortho),
             samples=max(8, args.samples),
             strip_white_mannequin=(resolved_mode == "garment"),
+            outline_points=surface_optics.sample_surface(surface, 40000),
+            top_nose=args.ref_top_nose,
         )
         report.reference_views = ref_metrics
         if ref_sheet:

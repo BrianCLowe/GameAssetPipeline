@@ -26,6 +26,8 @@ GameAssetPipeline/
 │   ├── prep_prop.py                      # Blender: weld, decimate, re-bake and level a prop without tearing or smearing it
 │   ├── blender_launch.py                 # Runs a script inside headless Blender when started from ordinary Python
 │   ├── mesh_qa_inspect.py                # Data Optics (`mesh` / Gate 1): Blender 5.3 topology, PBR mud, AOVs & 2D Ref IoU/Z-calipers
+│   ├── surface_optics.py                 # Gate 1 ripple in reflections, inward parts, unpainted texture & real glow/glass/moving parts
+│   ├── reference_pose.py                 # Gate 1 camera finder for top and three-quarter reference pictures
 │   ├── garment_fit_optics.py             # Tier-1 two-sided garment clearance, collar rim gap & cutaway strip module
 │   ├── character_roi_optics.py           # Tier-1 Face/Hand/Collar ROI auto-zoom, glossy matcap & 3D mirror symmetry
 │   ├── optics_draw.py                    # Shared PNG/heatmap/annotation drawing helpers
@@ -100,7 +102,7 @@ Vision models squint at single PNG screenshots and rationalize away subtle seams
 | **`texture`** | `TextureCraft` 3D bakes & masks | `< 4 px` UV mip-bleed gutters, unfolded Darboux 3D UV-seam normal jumps (`+Y` vs `-Y`), dead `0%` / flooded `>88%` masks |
 | **`vector`** | `VectorCraft` UI / map icons | Artboard edge clipping, Dark-HUD & Light-Parchment WCAG contrast, `64/32/24 px` fuzz & counter-hole collapse |
 | **`ui`** | Game HUD, Menus, `9-Slice` & Buttons | `32:9` outer-wing safe-zone leaks, snow/dungeon/clutter translucency legibility, `1:1` anti-blur text crops, `9-slice` stretch smear & hover jitter |
-| **`mesh`** *(Gate 1)* | Blender 5.3 3D + 2D Ref Match | Floating trash, webbed thighs, baked-AO albedo mud, Raw Clay/Normal AOVs, and `--ref-front/side/back` `IoU` + `Z`-calipers |
+| **`mesh`** *(Gate 1)* | Blender 5.3 3D + 2D Ref Match | Floating trash, webbed thighs, baked-AO albedo mud, rippled reflections, parts facing inwards, unpainted texture, missing glow/glass/moving parts (`--expect`), Raw Clay/Normal/Stripe AOVs, and `--ref-front/side/back/top` + `--ref-front-three-quarter` / `--ref-rear-three-quarter` `IoU` + `Z`-calipers |
 | **`ue_gpu`** *(Gate 2)* | UE 5.9 D3D12 Headless / MCP | `WorldGridMaterial` / `DefaultTexture` checkerboards, float32 depth pinholes/cracks, HDR clipping, frozen VAT/anim or skinning spikes |
 | **`character`** *(Tier 2, optional)* | `learned_optics.py` face/hand/body ROI vs. 2D concept | Deformed/monstrous faces (`FACE_DETECTION_COLLAPSE`), eye/mouth appeal asymmetry, identity drift vs. `01_front.png`, frontal & `l35`/`r35`/`p90` billboard normal camouflage (`FACE_MULTIVIEW_NORMAL_COLLAPSE`), fused hands, full-body limb collapse (`BODY_POSE_ANATOMY_COLLAPSE`) |
 | **`blind_critic.py`** *(Tier 3)* | Final verdict by a zero-history critic | Builder confirmation bias; routes `SHIP` / `FIX_DOWNSTREAM` / `REJECT_UPSTREAM_REROLL` / `ESCALATE_BLIND_CRITIC` (with deterministic `--state-file` max-2-iteration hard stop) |
