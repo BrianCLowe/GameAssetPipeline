@@ -1,0 +1,39 @@
+{
+ "FileVersion": 3,
+ "EngineAssociation": "5.9",
+ "Description": "Throwaway: scripted hair on a copy of Tina with Physics Director.",
+ "Plugins": [
+  {
+   "Name": "PhysicsDirector",
+   "Enabled": true
+  },
+  {
+   "Name": "HairStrands",
+   "Enabled": true
+  },
+  {
+   "Name": "AlembicHairImporter",
+   "Enabled": true
+  },
+  {
+   "Name": "PythonScriptPlugin",
+   "Enabled": true
+  },
+  {
+   "Name": "EditorScriptingUtilities",
+   "Enabled": true
+  },
+  {
+   "Name": "ChaosCloth",
+   "Enabled": true
+  },
+  {
+   "Name": "ChaosClothAsset",
+   "Enabled": true
+  },
+  {
+   "Name": "MetaHumanCharacter",
+   "Enabled": true
+  }
+ ]
+}
