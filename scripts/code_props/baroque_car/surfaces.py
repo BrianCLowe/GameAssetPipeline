@@ -1,7 +1,7 @@
 """All textures, computed from formulas. Paint is evaluated in 3D so it runs on across the edges between views."""
 import numpy as np, os
 from PIL import Image, ImageDraw, ImageFont, ImageFilter
-from scipy.ndimage import gaussian_filter, zoom, map_coordinates
+from scipy.ndimage import gaussian_filter, map_coordinates
 from scipy.spatial import cKDTree
 from scipy.interpolate import griddata
 srgb = lambda a: np.where((a := np.clip(a, 0, 1)) <= .0031308, a*12.92, 1.055*a**(1/2.4)-.055)
@@ -38,12 +38,14 @@ def traces(W, H, n, seed, step, wr=(1, 3), col=None, keep=None):
 glow = lambda a, s: np.stack([gaussian_filter(a[..., i], s) for i in range(3)], -1)
 CY, MG, BL, GO = (70, 170, 255), (176, 108, 54), (150, 92, 46), (190, 120, 58)      # blue, and three bronzes
 
-def paint(car, out, res, SHEET, ROW):
-    """Dark oxblood metallic with marble veins, gold dust and circuit tracks."""
+def paint(car, out, res, SHEET, ROW, door_at=(0, 0), door_k=1.):
+    """Dark oxblood metallic with marble veins, gold dust and circuit tracks. door_at: move the door circuit, in metres (up, back)."""
     m = SHEET/res; B = car.B.G[::6, ::4].reshape(-1, 3); yy = (np.arange(res)+.5)*m; xx = (np.arange(res)+.5)*m; base = np.zeros((res, res, 3), np.float32); rough = np.zeros((res, res), np.float32); metal = rough.copy(); emit = np.zeros((res, res, 3), np.float32)
     def region(k, x0, x1, tex):
         a = (yy >= ROW[k][0]-.004) & (yy < ROW[k][0]+ROW[k][1]-.004); b = (xx >= x0) & (xx < x1); return np.ix_(a, b), np.meshgrid(xx[b], yy[a])
-    lo = lambda q, v, X, Y, s=10: zoom(griddata(q, v, (X[::s, ::s], Y[::s, ::s]), 'nearest'), (X.shape[0]/len(X[::s]), X.shape[1]/len(X[0, ::s])), order=1, grid_mode=False)[:X.shape[0], :X.shape[1]]
+    def lo(q, v, X, Y, s=10):      # smooth between the samples; only outside them take the nearest one
+        g = (X[::s, ::s], Y[::s, ::s]); a = griddata(q, v, g, 'linear'); b = griddata(q, v, g, 'nearest'); m = np.isnan(a); a = np.where(m, b, a); a = np.where(m, gaussian_filter(a, 2), a); a = gaussian_filter(a, 1)
+        i = np.minimum(np.arange(X.shape[0])/s, a.shape[0]-1); j = np.minimum(np.arange(X.shape[1])/s, a.shape[1]-1); I, J = np.meshgrid(i, j, indexing='ij'); return map_coordinates(a, [I, J], order=1)
     for k, x0, x1 in (('side', 0, SHEET), ('top', 0, SHEET), ('front', 0, 2.1), ('rear', 2.1, SHEET)):
         ix, (X, Y) = region(k, x0, x1, res)
         if k == 'side': b = B[(B[:, 1] < 0) & (B[:, 2] < 1.1)]; a, h = X-.07, Y-ROW[k][0]; P = (a, lo(b[:, [0, 2]], b[:, 1], a, h), h)
@@ -56,7 +58,7 @@ def paint(car, out, res, SHEET, ROW):
         r = np.random.default_rng(8); fl = gaussian_filter((r.random(X.shape) > .9988).astype(np.float32), .9)*6*np.clip(pres*1.3-.2, 0, 1); fl = np.clip(fl, 0, 1)[..., None]; c = c*(1-fl)+lin(240, 190, 110)*fl
         spark = (r.random(X.shape).astype(np.float32)-.5)*.16; c = c*(1+spark[..., None]); ro = .36+.05*n2+.10*v[..., 0]; me = np.full(X.shape, .50)+.4*np.maximum(v[..., 0], fl[..., 0])
         H, W = X.shape; st = .022/m; T = traces(W, H, dict(side=26, top=75, front=12, rear=16)[k], 20, st, (1, 2), [CY, BL, BL, MG]); mask = np.clip(.45+.9*noise(P, 1.6, 12), 0, 1)[..., None]
-        if k == 'side': mask = mask*np.where((h > .74) | (a < 1.5) | (a > 2.95), 1, 0)[..., None]; T2, dark = door(W, H, m, ROW[k][0]); dk = gaussian_filter(dark, .012/m)[..., None]; c = c*(1-dk*.80)
+        if k == 'side': mask = mask*np.where((h > .74) | (a < 1.5+door_at[1]) | (a > 2.95+door_at[1]), 1, 0)[..., None]; sh = lambda q: np.roll(q, (int(door_at[0]/m), int(door_at[1]/m)), (0, 1)); T2, dark = map(sh, door(W, H, m, ROW[k][0])); T2 = T2*door_k; dk = gaussian_filter(dark, .012/m)[..., None]; c = c*(1-dk*.80)
         if k == 'top': mask = mask*(.25+.75*np.clip((np.abs(h)-.25)/.25, 0, 1))[..., None]
         e = T*mask*.30; c = c*(1-.55*(T*mask).max(-1, keepdims=True))+.5*T**2*mask; em = (e+glow(e, .004/m)*.5)
         if k == 'side': em = em+T2*.62+glow(T2, .005/m)*.35+glow(T2, .016/m)*.15; c = c*(1-T2.max(-1, keepdims=True)*.8)+T2**2*.5
