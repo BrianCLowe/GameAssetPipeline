@@ -60,15 +60,18 @@ Written 2027-01-02 for whoever continues, person or agent.
 
 **What is left, and why**
 - *A look in a normal Unreal editor window.* The car was only photographed by scripts running Unreal without a window, and viewport pictures can't be saved that way.
+- *A packaged game.* Never tried. Unreal marks materials for Nanite while the editor runs, so save all materials after importing, then check a packaged build.
 - *The Unreal-side checks in `ue_import_prop.py` (Gate 2)*: texture types after import, wheel pivots that moved, leftover grey placeholder materials, and whether Unreal is really in SM6 with Nanite drawing. Each caught us once on this car, and nothing automatic looks for them yet.
 - *Front lip, tail pipes and diffuser* are still Tripo's and a little wavy up close. Draw them the way `endcaps.py` draws the rest.
 - *A reduced version* for anything without Nanite, and a rig, if it should ever drive.
 
 **Importing into Unreal (5.9)**
+- `scripts/ue_import_prop.py` takes single-mesh props only, so it can't import these cars. `ue_import_parts.py` in this folder does it with the settings below and logs where each part goes. It is cut down from the longer script we used, and has not been run in this short form.
 - Turn "Bake Meshes" off, or the wheel pivots move to the middle of the car.
-- Use SM6. In SM5 Nanite doesn't run, Unreal draws its simplified stand-in mesh, and much of the thin gold disappears. Our first pictures had this fault and misled us.
+- The nose is +X and the car's left side is -Y. Wheels spin about Y. `Calipers` must not turn.
+- Use SM6 (`+D3D12TargetedShaderFormats=PCD3D_SM6` in `DefaultEngine.ini`). In SM5 Nanite doesn't run, Unreal draws its simplified stand-in mesh, and much of the thin gold disappears. Our first pictures had this fault and misled us.
 - Large paint textures can stay blurry for the first minute. In one SM5 run some parts stayed placeholder grey until their materials were refreshed. It did not come back in SM6, and we never found the cause.
-- Keep red at 1 in every roughness/metal sheet. Unreal took a bluish one for a normal map, and the gold lost its metal.
+- Keep red at 1 in every roughness/metal sheet. Unreal took a bluish one for a normal map, and the gold lost its metal. They should come in as Masks with sRGB off.
 
 **What went wrong, so it isn't repeated**
 - The first Tripo run was made without reading `skills/ue-3d-asset-pipeline/SKILL.md`. It got only a front and a left view, so Tripo invented the tail. Give it front, left, back and right, one picture each.

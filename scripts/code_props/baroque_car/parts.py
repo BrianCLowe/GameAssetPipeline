@@ -100,6 +100,7 @@ def sheet(X, k):
     if k == 'side': a, b = X[:, 0]+.07, X[:, 2]-.0+ROW[k][0]
     elif k == 'top': a, b = X[:, 0]+.07, X[:, 1]+1.0+ROW[k][0]
     else: a, b = X[:, 1]+(1.02 if k == 'front' else 3.2), X[:, 2]+ROW[k][0]
+    if k in ('side', 'top'): e = SHEET-.004; a = np.where(a > e, 2*e-a, a)      # a car longer than the sheet: fold back at its end instead of starting over at the nose
     return np.stack([a/SHEET, b/SHEET], 1)
 Car.paint = paint
 
