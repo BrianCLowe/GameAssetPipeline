@@ -35,3 +35,5 @@ jobs:
           python -m pip install "bpy==5.3.*" numpy
       - name: Check that prop prep never tears a model
         run: python scripts/checks/check_prop_prep.py
+      - name: Check that Gate 1 finds surface faults and passes clean models
+        run: python scripts/checks/check_surface_optics.py
