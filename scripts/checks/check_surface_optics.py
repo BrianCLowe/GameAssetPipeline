@@ -127,6 +127,27 @@ def pose_errors() -> list[str]:
     return errors
 
 
+def picture_errors(d: Path) -> list[str]:
+    """A picture of a ring as a ready-made cut-out, and a picture with nothing in it."""
+    y, x = np.mgrid[-1:1:96j, -1:1:96j]
+    ring_mask = np.abs(np.hypot(x, y) - 0.6) < 0.2
+    paths = []
+    for name, alpha in (("ring", ring_mask), ("empty", np.zeros_like(ring_mask))):
+        img = bpy.data.images.new(name, 96, 96, alpha=True)
+        img.pixels.foreach_set(np.dstack([np.full((96, 96, 3), 0.5), alpha]).astype(np.float32).ravel())
+        img.filepath_raw, img.file_format = str(d / f"{name}.png"), "PNG"
+        img.save()
+        paths.append(img.filepath_raw)
+    gate1(ball, d, "--ref-top", paths[0], "--ref-rear-three-quarter", paths[1], "--samples", "8")
+    report = json.loads((d / "mesh_qa_report.json").read_text(encoding="utf-8"))
+    errors = []
+    if any(w.startswith("REF_TOP_RAGGED_CUTOUT") for w in report["warnings"]):
+        errors.append("the hole in a clean cut-out of a ring was called ragged")
+    if not any(f.startswith("REF_REAR_THREE_QUARTER_SILHOUETTE_MISMATCH") for f in report["flags"]):
+        errors.append("an empty picture did not fail")
+    return errors
+
+
 def main() -> int:
     argparse.ArgumentParser(description=__doc__).parse_args()
     cases = [
@@ -144,6 +165,7 @@ def main() -> int:
     ]
     errors = pose_errors()
     with tempfile.TemporaryDirectory() as tmp:
+        errors += picture_errors(Path(tmp))
         for title, make, args, want in cases:
             got = gate1(make, Path(tmp), *args)
             if got != want:

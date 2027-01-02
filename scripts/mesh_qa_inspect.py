@@ -1782,6 +1782,11 @@ def _load_image_srgb_rgba_top_down(path: Path, max_dim: int = 768) -> np.ndarray
     return rgba
 
 
+def _has_transparent_background(srgb_rgba: np.ndarray) -> bool:
+    alpha = srgb_rgba[:, :, 3]
+    return float(np.min(alpha)) < 0.15 and float(np.max(alpha)) > 0.70 and float(np.mean(alpha < 0.25)) > 0.03
+
+
 def _extract_reference_fg_mask(srgb_rgba: np.ndarray, strip_white_mannequin: bool = False) -> np.ndarray:
     """Extract foreground mask from either transparent RGBA PNGs or opaque cyclorama/studio portraits."""
     h, w, _ = srgb_rgba.shape
@@ -1789,7 +1794,7 @@ def _extract_reference_fg_mask(srgb_rgba: np.ndarray, strip_white_mannequin: boo
     rgb = srgb_rgba[:, :, :3]
     lum = 0.2126 * rgb[:, :, 0] + 0.7152 * rgb[:, :, 1] + 0.0722 * rgb[:, :, 2]
 
-    if float(np.min(alpha)) < 0.15 and float(np.max(alpha)) > 0.70 and float(np.mean(alpha < 0.25)) > 0.03:
+    if _has_transparent_background(srgb_rgba):
         fg = alpha >= 0.35
         cleaned = _morph_dilate4(_morph_erode4(fg))
         out_fg = cleaned if np.any(cleaned) else fg
@@ -2055,9 +2060,11 @@ def evaluate_reference_matching(
         for view_name, rel_yaw_deg, ref_path in ref_specs:
             ref_rgba_raw = _load_image_srgb_rgba_top_down(ref_path, max_dim=768)
             ref_mask_raw = _extract_reference_fg_mask(ref_rgba_raw, strip_white_mannequin=strip_white_mannequin)
-            solidity = _cutout_solidity(ref_mask_raw)
+            # Holes in a ready-made cut-out are the subject's own, so only our own cut-outs are judged
+            solidity = 1.0 if _has_transparent_background(ref_rgba_raw) else _cutout_solidity(ref_mask_raw)
             pose = reference_pose.Pose(yaw_deg=rel_yaw_deg)
-            if view_name == "TOP" or view_name.endswith("THREE_QUARTER"):
+            # Without a subject there is no outline to fit; the view then fails with an IoU of 0
+            if ref_mask_raw.any() and (view_name == "TOP" or view_name.endswith("THREE_QUARTER")):
                 pts = (outline_points - np.array(center)) / radius
                 if view_name == "TOP":
                     pose = reference_pose.find_top(pts, ref_mask_raw, base_yaw_deg, top_nose)
