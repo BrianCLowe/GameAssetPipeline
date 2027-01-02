@@ -44,6 +44,14 @@ def framed(img: Image.Image) -> Image.Image:
     return img
 
 
+def holed_background(img: Image.Image) -> Image.Image:
+    """A background that is still opaque, with only a patch erased."""
+    full = Image.new("RGBA", img.size, (90, 90, 95, 255))
+    full.alpha_composite(img)
+    ImageDraw.Draw(full).rectangle((150, 190, 250, 300), fill=(0, 0, 0, 0))
+    return full
+
+
 def mirrored(img: Image.Image) -> Image.Image:
     return img.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
 
@@ -72,6 +80,7 @@ def main() -> int:
         ("right view facing the wrong way", (front(), side(), front(), side()), "LEFT_RIGHT_DIFFER", "WARN"),
         ("ready cut-outs with real holes", (framed(front()), framed(front()), framed(front()), None), "", ""),
         ("holed cut-outs at different sizes", (framed(front()), framed(front(top=170)), framed(front()), None), "TURNAROUND_BASELINE_OR_SCALE_MISMATCH", "FAIL"),
+        ("opaque pictures with an erased patch", (holed_background(front()),) * 3 + (None,), "RAGGED_CUTOUT", "WARN"),
         ("dark pictures with floor reflections", (reflected(front()), reflected(front(top=170)), reflected(front(bag_right=True)), None), "SUBJECT_NOT_SEPARATED", "FAIL"),
     ]
     shape_names = ("FRONT_BACK_ASYMMETRY", "TURNAROUND_BASELINE", "VIEWS_FRAMED", "LEFT_RIGHT", "SUBJECT_NOT", "RAGGED_CUTOUT")

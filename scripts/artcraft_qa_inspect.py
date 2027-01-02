@@ -2076,7 +2076,11 @@ def run_turnaround_optics(
         if int(np.sum(fg)) < 32:
             empty_views.append(v_name)
         bb = _fg_bbox_2d(fg)
-        solidity[v_name] = 1.0 if _is_cut_out(rgba) else round(_cutout_solidity_2d(fg), 3)  # holes in a ready cut-out are real
+        # Holes in a ready cut-out are real. An opaque border means the background is still there.
+        alpha = rgba[:, :, 3]
+        border = np.concatenate([alpha[0], alpha[-1], alpha[:, 0], alpha[:, -1]])
+        ready = _is_cut_out(rgba) and float(np.mean(border < 0.25)) > 0.5
+        solidity[v_name] = 1.0 if ready else round(_cutout_solidity_2d(fg), 3)
         loaded_views[v_name] = (rgba, fg, bb)
 
         x0, y0, x1, y1 = bb
