@@ -9,6 +9,8 @@ Used by scripts/mesh_qa_inspect.py. Each function reads the plain arrays of `col
   measure_back_faces     Parts whose faces point inwards. Points on each connected part are checked for a clear line to the
                          outside from their front and from their back. Unreal draws one-sided materials from the front only.
   measure_unpainted_uvs  Triangles that read the sheet's blank fill colour because their UVs miss the painted area.
+  find_mirrored_glow     Glowing pictures shown both plain and mirrored, where lettering would read backwards.
+  find_normal_lookalikes Roughness/metal sheets that Unreal may take for normal maps.
   measure_features       Whether glow, see-through glass and separate moving parts exist as such, or are only painted on.
 """
 
@@ -49,6 +51,9 @@ class MaterialInfo:
     emission_strength: float = 0.0
     emission_color: tuple[float, float, float] = (0.0, 0.0, 0.0)
     normal_strength: float = 1.0
+    two_sided: bool = False               # as marked in a glTF file; other formats do not say
+    rough_metal: np.ndarray | None = None
+    rough_metal_name: str = ""
 
 
 @dataclass
@@ -86,8 +91,9 @@ def _pixels(img: bpy.types.Image | None, cache: dict[int, np.ndarray | None]) ->
     return cache[key]
 
 
-def _read_material(mat: bpy.types.Material | None, trace: Trace, cache: dict[int, np.ndarray | None]) -> MaterialInfo:
+def _read_material(mat: bpy.types.Material | None, trace: Trace, cache: dict[int, np.ndarray | None], is_gltf: bool) -> MaterialInfo:
     info = MaterialInfo(name=mat.name if mat else "(no material)")
+    info.two_sided = bool(is_gltf and mat and not mat.use_backface_culling)
     nodes = mat.node_tree.nodes if mat and mat.node_tree else []
     bsdf = next((n for n in nodes if n.type == "BSDF_PRINCIPLED"), None)
     if bsdf is None:
@@ -98,6 +104,8 @@ def _read_material(mat: bpy.types.Material | None, trace: Trace, cache: dict[int
     rough = _pixels(rough_img, cache)
     if rough is not None:
         info.rough = rough[:, :, ch if ch is not None else 1]
+        if trace(inp["Metallic"])[0] == rough_img:
+            info.rough_metal, info.rough_metal_name = rough, rough_img.name
     info.roughness = float(inp["Roughness"].default_value)
     info.normal = _pixels(trace(inp["Normal"])[0], cache)
     nmap = next((n for n in nodes if n.type == "NORMAL_MAP"), None)
@@ -115,7 +123,7 @@ def _read_material(mat: bpy.types.Material | None, trace: Trace, cache: dict[int
     return info
 
 
-def collect_surface(mesh_objs: list[bpy.types.Object], trace: Trace) -> Surface:
+def collect_surface(mesh_objs: list[bpy.types.Object], trace: Trace, is_gltf: bool) -> Surface:
     """World-space triangles, shading normals, UVs and materials of the evaluated meshes."""
     depsgraph = bpy.context.evaluated_depsgraph_get()
     cache: dict[int, np.ndarray | None] = {}
@@ -137,7 +145,7 @@ def collect_surface(mesh_objs: list[bpy.types.Object], trace: Trace) -> Surface:
             key = m.as_pointer() if m else 0
             if key not in mat_index:
                 mat_index[key] = len(materials)
-                materials.append(_read_material(m, trace, cache))
+                materials.append(_read_material(m, trace, cache, is_gltf))
             slots.append(mat_index[key])
 
         def grab(source: Any, attr: str, shape: tuple[int, ...], dtype: Any) -> np.ndarray:
@@ -372,6 +380,7 @@ def measure_back_faces(s: Surface, bvh: BVHTree, view: BVHTree, part: np.ndarray
     out["part_count"] = n_parts
     part_area = np.bincount(part, s.area)
     solid = _solid_faces(s)
+    two_sided = np.array([m.two_sided for m in s.materials])[s.mat]
     dirs = _view_directions()
     rng = np.random.default_rng(11)
     worth = np.flatnonzero(part_area > (diag_m * 0.002) ** 2)
@@ -394,6 +403,7 @@ def measure_back_faces(s: Surface, bvh: BVHTree, view: BVHTree, part: np.ndarray
         box = s.tri[members].reshape(-1, 3)
         entry = {"object": s.objects[int(np.bincount(s.obj[members]).argmax())].name,
                  "material": s.materials[int(np.bincount(s.mat[members]).argmax())].name,
+                 "two_sided": bool(two_sided[members].mean() > 0.5),
                  "triangles": len(members), "area_cm2": round(float(part_area[pid]) * 1e4, 2),
                  "back_share_pct": round(100.0 * back / (front + back), 1), "exposure_pct": round(100.0 * exposure, 1),
                  "center_m": [round(float(c), 3) for c in (box.min(0) + box.max(0)) / 2],
@@ -465,6 +475,45 @@ def measure_unpainted_uvs(s: Surface, bvh: BVHTree, diag_m: float) -> dict[str, 
     out["visible_area_cm2"] = round(visible_total * 1e4, 2)
     out["visible_area_pct"] = round(100.0 * visible_total / max(float(s.area.sum()), 1e-20), 3)
     return out
+
+
+def find_mirrored_glow(s: Surface) -> list[dict[str, Any]]:
+    """Materials whose glow picture is shown mirrored on at least a tenth of their area and plain on another tenth.
+
+    One way throughout is fine, even mirrored: a picture can be drawn mirrored to suit, as the scripted car's tyre lettering is.
+    """
+    out = []
+    for mi, info in enumerate(s.materials):
+        f = np.flatnonzero((s.mat == mi) & s.has_uv)
+        if info.emission is None or info.emission_strength <= 0 or len(f) == 0:
+            continue
+        pic = info.emission[:: max(1, info.emission.shape[0] // 256), :: max(1, info.emission.shape[1] // 256), :3]
+        if np.abs(pic - pic[:, ::-1]).mean() < 0.1 * max(float(pic.mean()), 1e-6):
+            continue  # looks the same mirrored
+        d1, d2 = s.uv[f, 1] - s.uv[f, 0], s.uv[f, 2] - s.uv[f, 0]
+        turn = d1[:, 0] * d2[:, 1] - d2[:, 0] * d1[:, 1]
+        share = float(s.area[f][turn < 0].sum() / max(float(s.area[f][turn != 0].sum()), 1e-20))
+        if 0.1 <= share <= 0.9:
+            out.append({"material": info.name, "mirrored_area_pct": round(100.0 * share, 1)})
+    return out
+
+
+def find_normal_lookalikes(materials: list[MaterialInfo]) -> list[dict[str, Any]]:
+    """Roughness/metal sheets whose colours read as unit vectors pointing out of the surface, as a normal map's do.
+
+    Unreal guesses normal maps from sampled pixels. The limits here are ours: a gold sheet it got wrong has a median length of
+    1.10, and sheets it took correctly 1.05 pointing sideways, or 1.36 and up.
+    """
+    out = {}
+    for info in materials:
+        if info.rough_metal is None:
+            continue
+        sheet = info.rough_metal
+        rgb = sheet[:: max(1, sheet.shape[0] // 256), :: max(1, sheet.shape[1] // 256), :3].reshape(-1, 3)
+        vec = rgb * 2.0 - 1.0
+        if vec[:, 2].mean() > 0.5 and 0.8 <= np.median(np.linalg.norm(vec, axis=1)) <= 1.25:
+            out[info.rough_metal_name] = {"material": info.name, "image": info.rough_metal_name, "average_rgb": [round(float(c), 2) for c in rgb.mean(0)]}
+    return list(out.values())
 
 
 def measure_features(s: Surface, diag_m: float) -> dict[str, Any]:
@@ -539,4 +588,5 @@ def run_surface_optics(s: Surface, diag_m: float, expect: dict[str, int]) -> dic
     features = measure_features(s, diag_m)
     return {"ripple": measure_ripple(s, bvh, part, diag_m), "back_faces": measure_back_faces(s, bvh, view, part, diag_m),
             "unpainted_uvs": measure_unpainted_uvs(s, view, diag_m), "features": features,
+            "mirrored_glow": find_mirrored_glow(s), "normal_map_lookalikes": find_normal_lookalikes(s.materials),
             "missing_features": missing_features(features, expect)}
