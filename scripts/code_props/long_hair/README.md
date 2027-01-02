@@ -21,6 +21,7 @@ python export_abc.py out/hair.npz out/LongHair.abc 40 1200           # points pe
 Settings go on the `groom.py` line, for example `N=40000 wave=0.6 period=14 locks=300 seed=5` (strands, wave size in cm, wave
 length in cm, number of locks, variation).
 
+- To set up two of the styles moving in Unreal, see [`unreal/`](unreal/README.md).
 - In Unreal, import with rotation (90, 0, 0) and scale (1, -1, 1); the face then looks along +Y. Tint the scalp under the hair in
   the skin texture, or bright skin shows through at the crown.
 - Gold jewelry (`jewelry.py`): engraved cuffs, chains with drops, and a leaf vine for the bun, sized from the hair. Make the hair with
