@@ -95,7 +95,7 @@ def paint(c, V, F, N, uv, obj='Body', view=None, mirror=False):
     else: tp = np.abs(uv[F][:, :, 1]).mean(1) < c.vR(uv[F][:, :, 0].mean(1))+.015; tp |= V[F][:, :, 2].max(1) > 1.03; S = [(tp, 'top'), (~tp, 'side')]      # the side row of the sheet ends just above 1.03 m
     for m, k in S:
         if m.any(): idx, inv = np.unique(F[m], return_inverse=True); X = V[idx]; c.S.add(obj, 'paint', X, inv.reshape(-1, 3), N[idx], sheet(X, k), mirror)
-SHEET = 4.76; ROW = dict(side=(.0, 1.05), top=(1.06, 2.00), front=(3.07, .9), rear=(3.07, .9))       # where each view starts on the sheet (metres) and its height
+SHEET = 4.76; ROW = dict(side=(.0, 1.05), top=(1.06, 2.00), front=(3.07, .96), rear=(3.07, .96))       # where each view starts on the sheet (metres) and its height
 def sheet(X, k):
     if k == 'side': a, b = X[:, 0]+.07, X[:, 2]-.0+ROW[k][0]
     elif k == 'top': a, b = X[:, 0]+.07, X[:, 1]+1.0+ROW[k][0]

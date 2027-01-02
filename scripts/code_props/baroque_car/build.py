@@ -17,7 +17,7 @@ M = dict(paint=dict(t=1, coat=.55, e=1.5), gold=dict(t=1), plate=dict(t=1), blac
     glass_side=dict(c=(.010, .016, .024), r=.03, alpha=.72, e=.5), glass_rear=dict(c=(.010, .016, .024), r=.03, alpha=.80, e=.35), glass_wind=dict(c=(.010, .016, .022), r=.03, alpha=.62), lamp_head=dict(c=(.5, .5, .55), r=.05, e=6.), lamp_fog=dict(c=(.5, .5, .55), r=.05, e=4.), lamp_tail=dict(c=(.25, .005, .008), r=.06, e=7.), lamp_amber=dict(c=(.45, .09, .008), r=.12, ec=(1, .16, .008), e=.75),
     glow_ice=dict(c=(.3, .35, .6), ec=(.55, .66, 1), e=3.5), glow_violet=dict(c=(.02, .015, .08), ec=(.10, .07, .38), e=1.2, r=.15), scoopgrid=dict(c=(.01, .01, .01), e=1.8), screen=dict(c=(.01, .01, .01), e=1.3, r=.1), sillscreen=dict(c=(.01, .01, .01), e=1.3, r=.1), badge=dict(c=(.02, .02, .05), e=1.8, r=.1, m=.3), tailpanel=dict(c=(.01, .01, .01), e=2.5, r=.1))
 def material(n, c=(1, 1, 1), m=0., r=.5, t=0, coat=0, e=0., ec=None, alpha=1.):
-    mt = bpy.data.materials.new('M_Car_'+n); mt.use_nodes = True; nt = mt.node_tree; p = nt.nodes['Principled BSDF']; p.inputs['Base Color'].default_value = (*c, 1); p.inputs['Metallic'].default_value = m; p.inputs['Roughness'].default_value = r; p.inputs['Alpha'].default_value = alpha
+    mt = bpy.data.materials.new('M_Car_'+n); mt.use_nodes = True; mt.use_backface_culling = not (n == 'black' or n.startswith('glass')); nt = mt.node_tree; p = nt.nodes['Principled BSDF']; p.inputs['Base Color'].default_value = (*c, 1); p.inputs['Metallic'].default_value = m; p.inputs['Roughness'].default_value = r; p.inputs['Alpha'].default_value = alpha
     def img(k, data):
         f = f'{TX}/{n}_{k}.png'
         if not os.path.exists(f): return None
