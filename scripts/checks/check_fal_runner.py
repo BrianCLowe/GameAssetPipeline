@@ -36,6 +36,8 @@ class FakeFal:
         self.submitted: list[str] = []
         self.resumed: list[str] = []
         self.finished = True
+        self.submit_error: Exception | None = None
+        self.attempts_allowed: list[int] = []
 
     def module(self) -> types.ModuleType:
         fake = self
@@ -58,6 +60,9 @@ class FakeFal:
 
             def submit(self, endpoint: str, arguments: dict) -> Handle:
                 fake.submitted.append(endpoint)
+                fake.attempts_allowed.append(mod.client.MAX_ATTEMPTS)
+                if fake.submit_error:
+                    raise fake.submit_error
                 return Handle(f"req-{len(fake.submitted)}")
 
             def get_handle(self, endpoint: str, request_id: str) -> Handle:
@@ -67,11 +72,39 @@ class FakeFal:
         mod = types.ModuleType("fal_client")
         mod.SyncClient = SyncClient
         mod.Completed = Completed
+        mod.client = types.SimpleNamespace(MAX_ATTEMPTS=10)
         return mod
+
+
+def real_client_attempts() -> int | None:
+    """How often the installed fal_client sends one paid order when every reply is lost. Offline; None if not installed."""
+    try:
+        import fal_client
+        import httpx
+    except ImportError:
+        return None
+    import run_fal_3d
+
+    sent = []
+
+    def lost_reply(*_args, **_kwargs):
+        sent.append(1)
+        raise httpx.ReadTimeout("reply lost")
+
+    original = fal_client.client._request
+    fal_client.client._request = lost_reply
+    try:
+        run_fal_3d._submit_once(fal_client.SyncClient(key="fake:fake"), "tripo3d/h3.1/image-to-3d", {})
+    except httpx.ReadTimeout:
+        pass
+    finally:
+        fal_client.client._request = original
+    return len(sent)
 
 
 def main() -> int:
     argparse.ArgumentParser(description=__doc__).parse_args()
+    real_attempts = real_client_attempts()
     fal = FakeFal()
     sys.modules["fal_client"] = fal.module()
     import run_fal_3d
@@ -84,6 +117,8 @@ def main() -> int:
     run_fal_3d.ENV_CANDIDATES = []
     os.environ["FAL_KEY"] = "fake"
     failures: list[str] = []
+    if real_attempts not in (None, 1):
+        failures.append(f"the installed fal_client sent one paid order {real_attempts} times after a lost reply")
 
     with tempfile.TemporaryDirectory() as tmp:
         img = Path(tmp) / "a.jpg"
@@ -125,12 +160,33 @@ def main() -> int:
         code, out = cli("--slug", "prop", *one, "--pay-again")
         expect("--pay-again must submit once more", code == 0 and len(fal.submitted) == 2, out)
 
+        note = Path(tmp) / "lost" / "tripo" / "submitting.json"
+        fal.submit_error = TimeoutError("reply lost")
+        code, out = cli("--slug", "lost", *one)
+        expect("a lost reply must leave a note", code == 1 and len(fal.submitted) == 3 and note.is_file(), out)
+        fal.submit_error = None
+        for extra in ([], ["--pay-again"], ["--dry-run"]):
+            code, out = cli("--slug", "lost", *one, *extra)
+            expect(f"an order with an unknown fate must block the next one {extra}", code == 2 and len(fal.submitted) == 3 and "dashboard" in out, out)
+        code, out = cli("--slug", "lost", "--resume")
+        expect("--resume must explain an order with an unknown fate", code == 2 and "dashboard" in out and len(fal.submitted) == 3, out)
+        note.unlink()
+        refused = RuntimeError("no credit")
+        refused.response = types.SimpleNamespace(status_code=403)
+        fal.submit_error = refused
+        code, out = cli("--slug", "lost", *one)
+        expect("an order fal refused must not leave a note", code == 1 and not note.exists(), out)
+        fal.submit_error = None
+        code, out = cli("--slug", "lost", *one)
+        expect("after a refusal the next order must go through", code == 0 and len(fal.submitted) == 5 and not note.exists(), out)
+        expect("every paid order must be limited to one attempt", set(fal.attempts_allowed) == {1}, str(fal.attempts_allowed))
+
     if failures:
         print("ERROR: run_fal_3d.py spending guards failed:", file=sys.stderr)
         for f in failures:
             print(f"  - {f}", file=sys.stderr)
         return 1
-    print("fal spending guard check OK (8 scenarios)")
+    print(f"fal spending guard check OK (16 scenarios; real fal_client {'not installed' if real_attempts is None else 'sends an order once'})")
     return 0
 
 

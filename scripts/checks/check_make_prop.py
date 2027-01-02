@@ -31,8 +31,18 @@ def main() -> int:
         folder = Path(tmp) / "barrel" / "fal" / "barrel" / "tripo"
         glb = folder / "barrel_tripo.glb"
 
-        def fake_run(cmd: list[str]) -> types.SimpleNamespace:
+        queue_calls: list[list[str]] = []
+        waits = [75, 0]
+
+        def fake_run(cmd: list[str], **_kwargs: object) -> types.SimpleNamespace:
             script, args = Path(cmd[1]).name, cmd[2:]
+            if script == "ueq.py":
+                queue_calls.append(args)
+                if args[0] == "submit":
+                    job = args[args.index("--") + 1 :]
+                    steps.append((Path(job[1]).name, job[2:]))
+                    return types.SimpleNamespace(returncode=0, stdout="job 7\n", stderr="")
+                return types.SimpleNamespace(returncode=waits.pop(0) if args[0] == "wait" and waits else 0)
             steps.append((script, args))
             code = exit_codes.get(script, 0)
             if script == "run_fal_3d.py" and "--dry-run" not in args and code == 0:
@@ -80,12 +90,36 @@ def main() -> int:
         expect("--model must reach the generator", [*picture, "--model", "meshy"], 3, [fal], "meshy")
         expect("--glb must skip generation", ["--glb", str(glb)], 0, checks)
 
+        def front() -> str:
+            return next((a for s, args in steps if s == "mesh_qa_inspect.py" for a in args if a.startswith("--front-axis")), "none")
+
+        for argv, want in (([*picture], "+X"), ([*picture, "--yaw-deg", "90"], "+Y"), ([*picture, "--yaw-deg", "-90"], "-Y"),
+                           ([*picture, "--faces=-X"], "-X"), (["--glb", str(glb)], "-Y")):
+            expect(f"Gate 1 for {argv}", argv, 0, checks)
+            if front() != f"--front-axis={want}":
+                failures.append(f"{argv}: Gate 1 must get front {want}, got {front()}")
+
+        ueq = Path(tmp) / "ueq.py"
+        expect("a missing queue must stop it before paying", [*picture, "--pay", "--queue", str(ueq)], 2, [])
+        ueq.write_text("", encoding="utf-8")
+        queue_calls.clear()
+        expect("--queue must send the Blender steps through the queue", [*picture, "--queue", str(ueq)], 0, checks)
+        if [c[0] for c in queue_calls] != ["submit", "wait", "wait", "log", "submit", "wait", "log"]:
+            failures.append(f"--queue: wrong queue calls {queue_calls}")
+        waits[:] = [1]
+        expect("a failed queue job must stop it", [*picture, "--queue", str(ueq)], 1, checks[:1])
+        glb.unlink()
+        (folder / "request.json").unlink()
+        (folder / "submitting.json").write_text("{}", encoding="utf-8")
+        exit_codes[fal] = 2
+        expect("an order with an unknown fate must not be repeated", [*picture, "--pay"], 2, [fal], "--resume")
+
     if failures:
         print("ERROR: make_prop.py check failed:", file=sys.stderr)
         for failure in failures:
             print(f"  - {failure}", file=sys.stderr)
         return 1
-    print("make_prop check OK (13 scenarios)")
+    print("make_prop check OK (22 scenarios)")
     return 0
 
 
