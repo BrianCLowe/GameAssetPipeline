@@ -1,7 +1,9 @@
 # Minimal deps for deterministic repo checks (compile is stdlib-only;
 # blind_critic.py --selftest imports numpy + Pillow at module load;
-# check_fal_runner.py runs run_fal_3d.py, which imports httpx + dotenv).
+# check_fal_runner.py runs run_fal_3d.py, which imports httpx + dotenv;
+# check_turnaround.py runs artcraft_qa_inspect.py, which imports scipy).
 numpy
 pillow
+scipy
 httpx
 python-dotenv

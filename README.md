@@ -96,7 +96,7 @@ Vision models squint at single PNG screenshots and rationalize away subtle seams
 | Lens (`data_optics.py <lens>`) | Target Stage | Key Failure Modes Caught |
 | :--- | :--- | :--- |
 | **`edit_drift`** | 2D `I2I` (`FLUX.3` / `PhotoCraft`) | Telephone-game pose/scale drift (`IoU`), cyclorama tint shift, collateral `CIE L*a*b*` mutation outside target region |
-| **`turnaround`** | Pre-3D Multiview (`01_front..03_back`) | Crown/sole baseline mismatch, flipped asymmetric props/hats (`Front` vs `Mirrored-Back` `IoU`), vertical belt/hem drift |
+| **`turnaround`** | Pre-3D Multiview (`01_front..03_back`) | Crown/sole baseline mismatch, flipped asymmetric props/hats (`Front` vs `Mirrored-Back` `IoU`), vertical belt/hem drift, left and right views of different objects, floor reflections left in the cut-out |
 | **`material`** | `MaterialCraft` PBR exports | `3x3` periodic tile-wrap cliffs, Lumen coal/snow albedo traps, dead/crushed height & roughness channels |
 | **`texture`** | `TextureCraft` 3D bakes & masks | `< 4 px` UV mip-bleed gutters, unfolded Darboux 3D UV-seam normal jumps (`+Y` vs `-Y`), dead `0%` / flooded `>88%` masks |
 | **`vector`** | `VectorCraft` UI / map icons | Artboard edge clipping, Dark-HUD & Light-Parchment WCAG contrast, `64/32/24 px` fuzz & counter-hole collapse |
@@ -121,7 +121,7 @@ python scripts\run_fal_3d.py --images front.jpg left.jpg back.jpg --slug hero_pr
 
 # 2D I2I Edit-Drift & Pre-3D Turnaround Optics:
 python scripts\data_optics.py edit_drift --before living.png --after wounded.png --max-mutated-pct 35 --strict
-python scripts\data_optics.py turnaround --front 01_front.png --side 02_left.png --back 03_back.png --strict
+python scripts\data_optics.py turnaround --front 01_front.png --side 02_left.png --back 03_back.png --right 04_right.png --strict
 
 # ArtCraft 2D/3D/Vector Optics & Local Comfy Tatami PBR:
 python scripts\run_tatami_pbr.py --slug castle_stone --size 2048 --auto-start-comfy --pack-orm --prompt "Seamless tileable texture, flat top-down orthographic view of weathered medieval castle ashlar limestone..."
