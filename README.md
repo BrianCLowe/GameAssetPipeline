@@ -9,6 +9,7 @@ GameAssetPipeline/
 ├── README.md
 ├── .env.example                          # API key & env override template (FAL_KEY, ELEVENLABS_API_KEY for external API/MCP, tool/UE paths)
 ├── docs/
+│   ├── status-and-next-steps.md          # Decisions and why, lessons, and what is open
 │   └── agent-data-optics-plan.md         # 3-repo Agent Data Optics architecture, calibration & implementation plan
 ├── skills/
 │   ├── ue-3d-asset-pipeline/SKILL.md          # Multi-view turnarounds, fal.ai/ComfyUI 3D, Blender 5.3, UE 5.9 import & Data Optics
