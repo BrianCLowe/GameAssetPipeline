@@ -13,7 +13,8 @@ Official unified entry point for all 9 Agent Data Optics lenses
     - `turnaround`  : Multiview 01_front / 02_left / 03_back baseline, Z-landmark & mirror-asymmetry optics
 
   3D Blender 5.3 Gate 1 Lens (`scripts/mesh_qa_inspect.py`):
-    - `mesh`        : Topology Z-slices, floating trash, PBR shadow-mud, Clay/Normal/PBR AOVs & 2D Ref IoU
+    - `mesh`        : Topology Z-slices, floating trash, PBR shadow-mud, Clay/Normal/PBR/Stripe AOVs & 2D Ref IoU,
+                      rippled reflections, inward parts, unpainted texture & real glow/glass/moving parts (--expect)
 
   Unreal Engine 5.9 D3D12 Gate 2 Lens (`scripts/ue_gpu_asset_qa.py`):
     - `ue_gpu`      : Headless D3D12 float32 G-Buffer, pinhole, checkerboard fallback, HDR & GPU motion optics
