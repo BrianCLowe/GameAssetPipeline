@@ -18,6 +18,6 @@ python render.py --glb out/car/SM_BaroqueCar.glb --out out/car --views hero,side
 
 Good to know:
 - About 1.2 million triangles, most of them in the gold (`Ornament`). Meant for Nanite; anything else needs a reduced version.
-- The nose points to +X and the wheels are separate objects with their pivots at the hubs. Nothing is rigged to drive.
+- The nose points to +X and the wheels are separate objects with their pivots at the hubs. The brake calipers are their own object (`Calipers`), so they stay still. In Unreal, turn off "Bake Meshes" on import, or the pivots move to the middle of the car. Nothing is rigged to drive.
 - Ornament is placed with the unrolled views (`gside`, `gtop`). A plain flat projection smears it where the body turns away.
 - Left and right share the side paint, so lettering must not go in the paint sheet.

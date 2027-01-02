@@ -290,12 +290,12 @@ def wheel(c, obj, cx, R, tw, yo, s):
     parts([(rr*.28, .085), (rr*.74, .085), (rr*.745, .088), (rr*.745, .112), (rr*.28, .112)], 'disc', 72); parts([(.0003, .075), (rr*.30, .075), (rr*.31, .09), (rr*.31, .15)], 'black')
     parts([(.001, .155), (rr*.84, .155), (rr*.845, .17)], 'black')
     # caliper
-    a = np.linspace(-.5, .5, 14)+(0 if cx < 2 else np.pi); rc = rr*.66; V = np.array([[(rc+dr*rr)*np.cos(t), y, (rc+dr*rr)*np.sin(t)] for t in a for dr, y in ((-.10, .068), (-.08, .060), (.10, .060), (.125, .068), (.125, .12), (-.10, .12))]); F = grid_faces(14, 6, False, True); F = np.vstack([F, [[0, 1, 2, 3], [0, 3, 4, 5]], np.array([[3, 2, 1, 0], [5, 4, 3, 0]])+13*6]); V, F = V, orient(V, F); V, F, N = split_hard(V, F, 30); T.add('t', 'redmetal', V, F, N)
+    a = np.linspace(-.5, .5, 14)+(0 if cx < 2 else np.pi); rc = rr*.66; V = np.array([[(rc+dr*rr)*np.cos(t), y, (rc+dr*rr)*np.sin(t)] for t in a for dr, y in ((-.10, .068), (-.08, .060), (.10, .060), (.125, .068), (.125, .12), (-.10, .12))]); F = grid_faces(14, 6, False, True); F = np.vstack([F, [[0, 1, 2, 3], [0, 3, 4, 5]], np.array([[3, 2, 1, 0], [5, 4, 3, 0]])+13*6]); V, F = V, orient(V, F); V, F, N = split_hard(V, F, 30); T.add('still', 'redmetal', V, F, N)
     o = np.array([cx, -yo, R])
-    for _, mat, V, F, N, uv in T.parts:
+    for t, mat, V, F, N, uv in T.parts:
         V = V+o
         if s > 0: V, N, F = V*[1, -1, 1], N*[1, -1, 1], F[:, ::-1]; uv = uv*[-1, 1]+[1, 0] if mat == 'tyre' else uv      # sidewall lettering reads forwards on both sides
-        c.S.parts.append((obj if mat != 'disc' and not (mat == 'redmetal' and len(V) > 9e9) else obj, mat, V, F, N, uv))
+        c.S.parts.append(('Calipers' if t == 'still' else obj, mat, V, F, N, uv))      # the calipers must not turn with the wheels
 
 def cabin(c):
     """A plain dark cabin, enough to read through tinted glass."""
