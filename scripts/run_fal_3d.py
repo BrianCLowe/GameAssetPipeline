@@ -340,6 +340,21 @@ SUBMITTING_NOTE = "submitting.json"
 # HTTP answers that mean fal turned the order down, so nothing can have been charged
 _REFUSED_STATUS = {400, 401, 402, 403, 404, 422, 429}
 _SUBMIT_LOCK = threading.Lock()
+# Models of this run whose order has not been sent yet. Polling waits for them, because _submit_once turns
+# retries off for the whole process and a poll in that moment would give up on a job that is already paid for.
+_unsent: set[str] = set()
+_unsent_changed = threading.Condition()
+
+
+def _order_settled(key: str) -> None:
+    with _unsent_changed:
+        _unsent.discard(key)
+        _unsent_changed.notify_all()
+
+
+def _wait_until_all_sent() -> None:
+    with _unsent_changed:
+        _unsent_changed.wait_for(lambda: not _unsent)
 
 
 def _submit_once(client: Any, endpoint_id: str, arguments: dict[str, Any]) -> Any:
@@ -351,10 +366,10 @@ def _submit_once(client: Any, endpoint_id: str, arguments: dict[str, Any]) -> An
     import fal_client
 
     internals = getattr(fal_client, "client", None)
-    attempts = getattr(internals, "MAX_ATTEMPTS", None)
-    if not isinstance(attempts, int):
-        raise LookupError("this fal_client version has no MAX_ATTEMPTS, so a single paid order cannot be guaranteed")
-    with _SUBMIT_LOCK:
+    with _SUBMIT_LOCK:  # read inside the lock too, or a second order would read, and later restore, the lowered limit
+        attempts = getattr(internals, "MAX_ATTEMPTS", None)
+        if not isinstance(attempts, int):
+            raise LookupError("this fal_client version has no MAX_ATTEMPTS, so a single paid order cannot be guaranteed")
         internals.MAX_ATTEMPTS = 1
         try:
             return client.submit(endpoint_id, arguments=arguments)
@@ -452,6 +467,8 @@ def run_single_model(
             note.unlink(missing_ok=True)
             print(f"[{spec.key}] Queued request_id={request_id}")
 
+        _order_settled(spec.key)
+        _wait_until_all_sent()
         try:
             completed = False
             for event in handler.iter_events(with_logs=False, interval=2.0):
@@ -563,8 +580,17 @@ def run_single_model(
 def run_models(selected: list[ModelSpec], job: Callable[[ModelSpec], dict[str, Any]]) -> list[dict[str, Any]]:
     """Run `job` for every model in parallel and return the results in the order the models were given."""
     results: list[dict[str, Any]] = []
+
+    def work(spec: ModelSpec) -> dict[str, Any]:
+        try:
+            return job(spec)
+        finally:
+            _order_settled(spec.key)  # also when it failed before its order went out
+
+    with _unsent_changed:
+        _unsent.update(spec.key for spec in selected)
     with concurrent.futures.ThreadPoolExecutor(max_workers=len(selected)) as pool:
-        fut_to_spec = {pool.submit(job, spec): spec for spec in selected}
+        fut_to_spec = {pool.submit(work, spec): spec for spec in selected}
         for fut in concurrent.futures.as_completed(fut_to_spec):
             spec = fut_to_spec[fut]
             try:

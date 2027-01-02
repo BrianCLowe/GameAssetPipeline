@@ -14,6 +14,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 import types
 from pathlib import Path
 
@@ -38,6 +39,8 @@ class FakeFal:
         self.finished = True
         self.submit_error: Exception | None = None
         self.attempts_allowed: list[int] = []
+        self.poll_attempts: list[int] = []
+        self.slow_submit = False
 
     def module(self) -> types.ModuleType:
         fake = self
@@ -47,6 +50,9 @@ class FakeFal:
                 self.request_id = request_id
 
             def iter_events(self, with_logs: bool = False, interval: float = 0.0):
+                for _ in range(20 if fake.slow_submit else 1):
+                    fake.poll_attempts.append(mod.client.MAX_ATTEMPTS)
+                    time.sleep(0.005 if fake.slow_submit else 0)
                 while not fake.finished:
                     yield InProgress()
                 yield Completed()
@@ -61,9 +67,12 @@ class FakeFal:
             def submit(self, endpoint: str, arguments: dict) -> Handle:
                 fake.submitted.append(endpoint)
                 fake.attempts_allowed.append(mod.client.MAX_ATTEMPTS)
+                number = len(fake.submitted)
+                if fake.slow_submit:
+                    time.sleep(0.05)
                 if fake.submit_error:
                     raise fake.submit_error
-                return Handle(f"req-{len(fake.submitted)}")
+                return Handle(f"req-{number}")
 
             def get_handle(self, endpoint: str, request_id: str) -> Handle:
                 fake.resumed.append(request_id)
@@ -179,6 +188,10 @@ def main() -> int:
         fal.submit_error = None
         code, out = cli("--slug", "lost", *one)
         expect("after a refusal the next order must go through", code == 0 and len(fal.submitted) == 5 and not note.exists(), out)
+        fal.slow_submit = True
+        code, out = cli("--slug", "three", *one, "--models", "tripo,hunyuan36,meshy", "--max-usd", "20")
+        expect("three models must all be ordered", len(fal.submitted) == 8, out)
+        expect("polling must keep its retries while other orders go out", set(fal.poll_attempts) == {10}, str(sorted(set(fal.poll_attempts))))
         expect("every paid order must be limited to one attempt", set(fal.attempts_allowed) == {1}, str(fal.attempts_allowed))
 
     if failures:
@@ -186,7 +199,7 @@ def main() -> int:
         for f in failures:
             print(f"  - {f}", file=sys.stderr)
         return 1
-    print(f"fal spending guard check OK (16 scenarios; real fal_client {'not installed' if real_attempts is None else 'sends an order once'})")
+    print(f"fal spending guard check OK (18 scenarios; real fal_client {'not installed' if real_attempts is None else 'sends an order once'})")
     return 0
 
 
