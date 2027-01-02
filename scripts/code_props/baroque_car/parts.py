@@ -152,7 +152,7 @@ def ends(c):
     wing = np.array([(.06, -.10), (.11, .05), (.19, .21), (.32, .27), (.43, .18), (.44, .02), (.36, -.07), (.31, -.01), (.33, .07), (.27, .10), (.20, .0), (.15, -.10)]); foot = np.array([(0, -.20), (.055, -.20), (.10, -.33), (.045, -.40), (0, -.56)]); foot = np.vstack([foot, foot[::-1][1:]*[-1, 1]]); bar = rounded([(-.24, -.11), (.24, -.11), (.24, -.19), (-.24, -.19)], .03)
     for sh in (spline(mid[:-1], 70, True), spline(wing, 70, True), spline(wing*[-1, 1], 70, True), spline(foot[:-1], 60, True), bar):
         X, N = on(face_)(sh*k*1.25+cen); c.rail(X+N*.024, .0042, 'glow_ice', 'Lights', True, False, 8); p = Poly(sh*k*1.25+cen).buffer(0)
-        for pp in getattr(p, 'geoms', [p]): V, F, N, uv = face_.panel(pp, (.01, .01), 0, -.020); S.add('Lights', 'glow_violet', V, F, N)
+        for pp in getattr(p, 'geoms', [p]): V, F, N, uv = face_.panel(pp, (.01, .01), 0, -.020); S.add('Lights', 'glow_deep', V, F, N)
     p = sg.Point(0, .53).buffer(.11); V, F, N, uv = face_.panel(sscale(p, .82, 1.0), (.02, .02), 0, -.008); S.add('Lights', 'black', V, F, N)
     # lower skirt: swept round the nose
     half = spline([(.40, -.895), (.20, -.905), (.07, -.885), (.005, -.80), (-.035, -.55), (-.055, -.25), (-.06, 0)], 70); path = np.vstack([half, half[-2::-1]*[1, -1]]); n = len(path); T = unit(np.gradient(path, axis=0)); O = np.stack([T[:, 1], -T[:, 0]], 1)*-1
@@ -284,18 +284,18 @@ def wheel(c, obj, cx, R, tw, yo, s):
         T.add('t', mat, V, F, N, gx(V, k))
     for i in range(36):
         a = 2*np.pi*i/36; V, F = lathe([(.0002, .003), (.0032, .003), (.0042, .006), (.0042, .013)], 6, (rr*.915*np.cos(a), 0, rr*.915*np.sin(a))); F = F if np.cross(V[F[6, 1]]-V[F[6, 0]], V[F[6, 2]]-V[F[6, 0]])[1] < 0 else F[:, ::-1]; V, F, N = split_hard(V, F, 30); T.add('t', 'gold', V, F, N, gx(V, .95))
-    parts([(.0003, .012), (rr*.16, .012), (rr*.23, .018), (rr*.25, .026), (rr*.25, .07)], 'gold'); parts([(.0003, -.010), (rr*.07, -.009), (rr*.105, -.004), (rr*.118, .004), (rr*.118, .02)], 'violet')
+    parts([(.0003, .012), (rr*.16, .012), (rr*.23, .018), (rr*.25, .026), (rr*.25, .07)], 'gold'); parts([(.0003, -.010), (rr*.07, -.009), (rr*.105, -.004), (rr*.118, .004), (rr*.118, .02)], 'redmetal')
     for i in range(5):
         a = 2*np.pi*(i+.25)/5; V, F = lathe([(.0002, .004), (.007, .004), (.009, .008), (.009, .02)], 6, (rr*.185*np.cos(a), 0, rr*.185*np.sin(a))); F = F if np.cross(V[F[6, 1]]-V[F[6, 0]], V[F[6, 2]]-V[F[6, 0]])[1] < 0 else F[:, ::-1]; V, F, N = split_hard(V, F, 30); T.add('t', 'chrome', V, F, N)
     parts([(rr*.28, .085), (rr*.74, .085), (rr*.745, .088), (rr*.745, .112), (rr*.28, .112)], 'disc', 72); parts([(.0003, .075), (rr*.30, .075), (rr*.31, .09), (rr*.31, .15)], 'black')
     parts([(.001, .155), (rr*.84, .155), (rr*.845, .17)], 'black')
     # caliper
-    a = np.linspace(-.5, .5, 14)+(0 if cx < 2 else np.pi); rc = rr*.66; V = np.array([[(rc+dr*rr)*np.cos(t), y, (rc+dr*rr)*np.sin(t)] for t in a for dr, y in ((-.10, .068), (-.08, .060), (.10, .060), (.125, .068), (.125, .12), (-.10, .12))]); F = grid_faces(14, 6, False, True); F = np.vstack([F, [[0, 1, 2, 3], [0, 3, 4, 5]], np.array([[3, 2, 1, 0], [5, 4, 3, 0]])+13*6]); V, F = V, orient(V, F); V, F, N = split_hard(V, F, 30); T.add('t', 'violet', V, F, N)
+    a = np.linspace(-.5, .5, 14)+(0 if cx < 2 else np.pi); rc = rr*.66; V = np.array([[(rc+dr*rr)*np.cos(t), y, (rc+dr*rr)*np.sin(t)] for t in a for dr, y in ((-.10, .068), (-.08, .060), (.10, .060), (.125, .068), (.125, .12), (-.10, .12))]); F = grid_faces(14, 6, False, True); F = np.vstack([F, [[0, 1, 2, 3], [0, 3, 4, 5]], np.array([[3, 2, 1, 0], [5, 4, 3, 0]])+13*6]); V, F = V, orient(V, F); V, F, N = split_hard(V, F, 30); T.add('t', 'redmetal', V, F, N)
     o = np.array([cx, -yo, R])
     for _, mat, V, F, N, uv in T.parts:
         V = V+o
         if s > 0: V, N, F = V*[1, -1, 1], N*[1, -1, 1], F[:, ::-1]; uv = uv*[-1, 1]+[1, 0] if mat == 'tyre' else uv      # sidewall lettering reads forwards on both sides
-        c.S.parts.append((obj if mat != 'disc' and not (mat == 'violet' and len(V) > 9e9) else obj, mat, V, F, N, uv))
+        c.S.parts.append((obj if mat != 'disc' and not (mat == 'redmetal' and len(V) > 9e9) else obj, mat, V, F, N, uv))
 
 def cabin(c):
     """A plain dark cabin, enough to read through tinted glass."""
