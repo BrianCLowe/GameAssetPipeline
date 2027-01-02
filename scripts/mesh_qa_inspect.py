@@ -311,6 +311,7 @@ class MeshQAReport:
     inconsistent_winding_edge_ratio: float
     open_boundary_edge_count: int
     torn_seam_edge_count: int
+    torn_rim_edge_count: int
     degenerate_triangle_count: int
     radial_outward_normal_score: float
     unbeveled_sharp_edge_ratio: float
@@ -468,32 +469,56 @@ def build_combined_world_bmesh(mesh_objs: list[bpy.types.Object]) -> tuple[bmesh
     return bm_combined, max_uv_layers
 
 
-def count_torn_seam_edges(bm: bmesh.types.BMesh) -> int:
-    """Count open edges that run alongside another open edge: the two sides of a crack.
+def count_torn_seam_edges(bm: bmesh.types.BMesh) -> tuple[int, int]:
+    """All such edges, and those on rims that are torn along a quarter of their length or more. Count open edges that run alongside another open edge: the two sides of a crack.
 
     Decimating a mesh whose vertices are still split along UV seams pulls the sides apart. The open
     rim of a cup or hem has no second rim within half an edge length, so it is not counted. Neither are the two
     rims of a narrow strip or card, which are joined by the faces between them.
+
+    Both sides of a crack were one surface, so they still face much the same way and their edges run in opposite directions.
+    Separate pieces that only touch or overlap, as in models built from many parts, do both only here and there along a rim:
+    at most 23% of any one rim on two scripted cars, while 97% of a torn model's such edges lie on rims above 25%.
     """
     rims = [e for e in bm.edges if e.is_boundary]
     if len(rims) < 2:
-        return 0
+        return 0, 0
     tree = KDTree(len(rims) * 5)
     for i, e in enumerate(rims):
         a, b = e.verts[0].co, e.verts[1].co
         for k in range(5):
             tree.insert(a.lerp(b, k / 4.0), i)
     tree.balance()
-    torn = 0
+
+    def along(e: bmesh.types.BMEdge) -> Vector:
+        """Direction in which the edge's only face runs along it."""
+        loop = e.link_loops[0]
+        return (loop.link_loop_next.vert.co - loop.vert.co).normalized()
+
+    min_facing, max_along = math.cos(math.radians(45.0)), -0.9
+    torn: set[bmesh.types.BMEdge] = set()
     for e in rims:
         a, b = e.verts
         mid = (a.co + b.co) * 0.5
         joined = {v for w in e.link_faces[0].verts for f in w.link_faces for v in f.verts}
-        for _, j, _ in tree.find_range(mid, e.calc_length() * 0.5):
-            if joined.isdisjoint(rims[j].link_faces[0].verts):
-                torn += 1
-                break
-    return torn
+        near = [(d, j) for _, j, d in tree.find_range(mid, e.calc_length() * 0.5) if joined.isdisjoint(rims[j].link_faces[0].verts)]
+        if near:
+            other = rims[min(near)[1]]
+            if e.link_faces[0].normal.dot(other.link_faces[0].normal) > min_facing and along(e).dot(along(other)) < max_along:
+                torn.add(e)
+    on_torn_rims = 0
+    left = set(rims)
+    while left:
+        stack, rim = [left.pop()], []
+        while stack:
+            e = stack.pop()
+            rim.append(e)
+            for n in (n for v in e.verts for n in v.link_edges if n in left):
+                left.discard(n)
+                stack.append(n)
+        hits = sum(e in torn for e in rim)
+        on_torn_rims += hits if hits >= 0.25 * len(rim) else 0
+    return len(torn), on_torn_rims
 
 
 def compute_welded_islands_and_topology(
@@ -527,6 +552,7 @@ def compute_welded_islands_and_topology(
             "inconsistent_winding_edge_ratio": 0.0,
             "open_boundary_edge_count": 0,
             "torn_seam_edge_count": 0,
+            "torn_rim_edge_count": 0,
             "degenerate_triangle_count": 0,
             "radial_outward_normal_score": 1.0,
             "unbeveled_sharp_edge_ratio": 0.0,
@@ -537,7 +563,6 @@ def compute_welded_islands_and_topology(
     visited = [False] * total_faces
     island_face_counts: list[int] = []
     island_diags: list[float] = []
-    island_vert_Samples: list[list[Vector]] = []
     island_faces_list: list[list[int]] = []
 
     for f_idx, f in enumerate(bm.faces):
@@ -547,15 +572,12 @@ def compute_welded_islands_and_topology(
         visited[f_idx] = True
         count = 0
         f_indices: list[int] = []
-        v_samples: list[Vector] = []
         min_v = Vector((1e9, 1e9, 1e9))
         max_v = Vector((-1e9, -1e9, -1e9))
         while stack:
             cur = stack.pop()
             count += 1
             f_indices.append(cur.index)
-            if len(v_samples) < 24:
-                v_samples.append(cur.calc_center_median())
             for v in cur.verts:
                 co = v.co
                 min_v.x = min(min_v.x, co.x)
@@ -570,41 +592,27 @@ def compute_welded_islands_and_topology(
                         stack.append(lf)
         island_face_counts.append(count)
         island_diags.append((max_v - min_v).length)
-        island_vert_Samples.append(v_samples)
         island_faces_list.append(f_indices)
 
     largest_tris = max(island_face_counts) if island_face_counts else 0
     largest_frac = largest_tris / max(1, total_faces)
 
-    # Distinguish true mid-air floating trash crumbs from attached sub-parts (eyeballs, buttons, buckles):
-    # Build ONE BVH of all major islands so paired floating crumbs cannot hide each other and cost stays O(F + K log F).
+    # Distinguish true mid-air floating trash crumbs from attached sub-parts (eyeballs, buttons, a mirror on its stem):
+    # attachment spreads outwards from the major islands, so a small part may hang on another small part, while crumbs that
+    # only have each other stay trash.
     trash_count = 0
     gap_thresh = max(0.015, diag_m * 0.015)
     if len(island_face_counts) > 1:
         largest_idx = max(range(len(island_face_counts)), key=lambda k: (island_face_counts[k], island_diags[k]))
-        major_polys = [
-            tuple(v.index for v in bm.faces[fi].verts)
-            for idx_j, (cnt, idg, flist) in enumerate(zip(island_face_counts, island_diags, island_faces_list))
-            if idx_j == largest_idx or idg >= diag_m * 0.065
-            for fi in flist
-        ]
-        if major_polys:
-            all_verts = [v.co.copy() for v in bm.verts]
-            major_bvh = BVHTree.FromPolygons(all_verts, major_polys)
-            for idx_i, (cnt, idg) in enumerate(zip(island_face_counts, island_diags)):
-                if idx_i == largest_idx or idg >= diag_m * 0.065:
-                    continue
-                min_gap = min(
-                    (
-                        (pt - loc).length
-                        for pt in island_vert_Samples[idx_i]
-                        for loc, _, _, _ in [major_bvh.find_nearest(pt)]
-                        if loc is not None
-                    ),
-                    default=0.0,
-                )
-                if min_gap > gap_thresh:
-                    trash_count += 1
+        fresh = [k for k, idg in enumerate(island_diags) if k == largest_idx or idg >= diag_m * 0.065]
+        loose = sorted(set(range(len(island_diags))) - set(fresh))
+        all_verts = [v.co.copy() for v in bm.verts] if loose else []
+        samples = {k: [bm.faces[fi].calc_center_median() for fi in island_faces_list[k][:: max(1, len(island_faces_list[k]) // 48)]] for k in loose}
+        while fresh and loose:
+            bvh = BVHTree.FromPolygons(all_verts, [tuple(v.index for v in bm.faces[fi].verts) for k in fresh for fi in island_faces_list[k]])
+            fresh = [k for k in loose if any(bvh.find_nearest(pt, gap_thresh)[0] is not None for pt in samples[k])]
+            loose = sorted(set(loose) - set(fresh))
+        trash_count = len(loose)
 
     # Edge manifold & sharp-edge bevel audit
     total_edges = max(1, len(bm.edges))
@@ -661,6 +669,7 @@ def compute_welded_islands_and_topology(
 
     outward_score = outward_weighted / max(area_total, 1e-9)
 
+    torn_edges, torn_rim_edges = count_torn_seam_edges(bm)
     return {
         "welded_island_count": len(island_face_counts),
         "largest_island_tri_fraction": round(largest_frac, 4),
@@ -668,7 +677,8 @@ def compute_welded_islands_and_topology(
         "non_manifold_edge_ratio": round(non_manifold_edges / total_edges, 5),
         "inconsistent_winding_edge_ratio": round(inconsistent_winding_edges / max(1, interior_edges), 5),
         "open_boundary_edge_count": open_boundary_edges,
-        "torn_seam_edge_count": count_torn_seam_edges(bm),
+        "torn_seam_edge_count": torn_edges,
+        "torn_rim_edge_count": torn_rim_edges,
         "degenerate_triangle_count": degen_tris,
         "radial_outward_normal_score": round(outward_score, 4),
         "unbeveled_sharp_edge_ratio": round(unbeveled_sharp_edges / max(1, interior_edges), 4),
@@ -2446,13 +2456,13 @@ def evaluate_qa_rules(report: MeshQAReport) -> None:
         warns.append(f"HIGH_NON_MANIFOLD_EDGES ({report.non_manifold_edge_ratio * 100:.1f}%)")
 
     # Cracks along UV seams (decimated without welding first)
-    if report.torn_seam_edge_count > max(20, report.triangle_count * 0.002):
+    if report.torn_rim_edge_count > max(20, report.triangle_count * 0.002):
         flags.append(
-            f"TORN_UV_SEAMS ({report.torn_seam_edge_count} open edges face each other across a crack; "
+            f"TORN_UV_SEAMS ({report.torn_rim_edge_count} open edges face each other across a crack; "
             "re-run scripts/prep_prop.py on the full-quality source, which welds before decimating)"
         )
     elif report.torn_seam_edge_count > 0:
-        warns.append(f"SMALL_SURFACE_CRACKS ({report.torn_seam_edge_count} open edges face each other across a crack)")
+        warns.append(f"SMALL_SURFACE_CRACKS ({report.torn_seam_edge_count} open edges face each other across a crack, or separate pieces meet there)")
 
     # Surface optics: inward parts, unpainted texture, ripple, and the features the caller asked for
     so = report.surface_optics
@@ -2463,12 +2473,16 @@ def evaluate_qa_rules(report: MeshQAReport) -> None:
             p = max(parts, key=lambda q: q["area_cm2"] * q["exposure_pct"])
             return f"largest: {p['object']} / {p['material']} at {p['seen_at_m']}"
 
-        if bf["inward_parts"]:
-            flags.append(f"PARTS_FACING_INWARDS ({len(bf['inward_parts'])}; {_where(bf['inward_parts'])}; "
+        one_sided = [p for p in bf["inward_parts"] if not p["two_sided"]]
+        if one_sided:
+            flags.append(f"PARTS_FACING_INWARDS ({len(one_sided)}; {_where(one_sided)}; "
                          "one-sided materials in Unreal leave them out, so flip their faces)")
+        elif bf["inward_parts"]:
+            warns.append(f"TWO_SIDED_PARTS_FACING_INWARDS ({len(bf['inward_parts'])}; {_where(bf['inward_parts'])}; "
+                         "only the file's two-sided mark keeps them visible, so flip their faces)")
         glimpsed = bf["gap_backs"] + (bf["partly_inward_parts"] if report.resolved_mode in ("prop", "hard_surface") else [])
         least_cm2 = (math.dist(report.bounds_min_m, report.bounds_max_m) * 0.006 * 100.0) ** 2
-        glimpsed = [p for p in glimpsed if p["area_cm2"] * p["exposure_pct"] / 100.0 > least_cm2]
+        glimpsed = [p for p in glimpsed if not p["two_sided"] and p["area_cm2"] * p["exposure_pct"] / 100.0 > least_cm2]
         if glimpsed:
             warns.append(f"BACK_FACES_IN_VIEW ({len(glimpsed)} parts show a back face from outside; {_where(glimpsed)}; "
                          "holes in Unreal unless the material is two-sided)")
@@ -2480,6 +2494,13 @@ def evaluate_qa_rules(report: MeshQAReport) -> None:
         if ripple["evaluated"] and ripple["ripple_p50_deg"] > RIPPLE_WARN_DEG:
             warns.append(f"RIPPLED_REFLECTIONS (glossy surfaces waver by {ripple['ripple_p50_deg']:.2f} deg, above {RIPPLE_WARN_DEG}; "
                          "see row 4 of the contact sheet. Ignore it if all of the gloss is meant to be textured)")
+        mixed = [m["material"] for m in so["mirrored_glow"]]
+        if mixed:
+            warns.append(f"MIRRORED_GLOW_TEXTURE ({', '.join(mixed)}: some faces show the picture mirrored and others do not, "
+                         "so any lettering or logo on it reads backwards on one of them)")
+        for m in so["normal_map_lookalikes"]:
+            warns.append(f"ROUGH_METAL_SHEET_LOOKS_LIKE_NORMAL_MAP ({m['image']} on {m['material']}, average {m['average_rgb']}; Unreal may "
+                         "import it as a normal map and lose the metal. Check its compression there, or fill the unused red channel with white)")
         flags.extend(so["missing_features"])
 
     # UV unwrap check
@@ -2856,7 +2877,7 @@ def main() -> int:
     bm_raw.free()
     bm_welded.free()
 
-    surface = surface_optics.collect_surface(mesh_objs, _trace_upstream_image_and_channel)
+    surface = surface_optics.collect_surface(mesh_objs, _trace_upstream_image_and_channel, input_path.suffix.lower() in (".glb", ".gltf"))
     if t_count > 0:
         report.surface_optics = surface_optics.run_surface_optics(surface, diag_m, args.expect)
 
