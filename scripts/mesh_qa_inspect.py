@@ -470,15 +470,17 @@ def build_combined_world_bmesh(mesh_objs: list[bpy.types.Object]) -> tuple[bmesh
 
 
 def count_torn_seam_edges(bm: bmesh.types.BMesh) -> tuple[int, int]:
-    """All such edges, and those on rims that are torn along a quarter of their length or more. Count open edges that run alongside another open edge: the two sides of a crack.
+    """Count open edges that run alongside another open edge, the two sides of a crack: all of them, and those on torn rims.
 
     Decimating a mesh whose vertices are still split along UV seams pulls the sides apart. The open
     rim of a cup or hem has no second rim within half an edge length, so it is not counted. Neither are the two
     rims of a narrow strip or card, which are joined by the faces between them.
 
-    Both sides of a crack were one surface, so they still face much the same way and their edges run in opposite directions.
-    Separate pieces that only touch or overlap, as in models built from many parts, do both only here and there along a rim:
-    at most 23% of any one rim on two scripted cars, while 97% of a torn model's such edges lie on rims above 25%.
+    Both sides of a crack were one surface, so their edges run in opposite directions and they never face each other; a seam on
+    a sharp corner can turn by a right angle or a little more. Separate pieces that only touch or overlap, as in models built
+    from many parts, do this only here and there, so a rim counts as torn when a quarter of its edges do.
+    That leaves about 300 of 150,000 open edges on a scripted car, against half or more on deliberately torn models.
+    Only the nearest other rim counts: taking any rim in reach finds 2% more real tears and ten times more touching pieces.
     """
     rims = [e for e in bm.edges if e.is_boundary]
     if len(rims) < 2:
@@ -495,7 +497,7 @@ def count_torn_seam_edges(bm: bmesh.types.BMesh) -> tuple[int, int]:
         loop = e.link_loops[0]
         return (loop.link_loop_next.vert.co - loop.vert.co).normalized()
 
-    min_facing, max_along = math.cos(math.radians(45.0)), -0.9
+    min_facing, max_along = math.cos(math.radians(107.0)), -0.9
     torn: set[bmesh.types.BMEdge] = set()
     for e in rims:
         a, b = e.verts

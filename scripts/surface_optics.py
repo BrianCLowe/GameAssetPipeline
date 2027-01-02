@@ -104,7 +104,8 @@ def _read_material(mat: bpy.types.Material | None, trace: Trace, cache: dict[int
     rough = _pixels(rough_img, cache)
     if rough is not None:
         info.rough = rough[:, :, ch if ch is not None else 1]
-        info.rough_metal, info.rough_metal_name = rough, rough_img.name
+        if trace(inp["Metallic"])[0] == rough_img:
+            info.rough_metal, info.rough_metal_name = rough, rough_img.name
     info.roughness = float(inp["Roughness"].default_value)
     info.normal = _pixels(trace(inp["Normal"])[0], cache)
     nmap = next((n for n in nodes if n.type == "NORMAL_MAP"), None)

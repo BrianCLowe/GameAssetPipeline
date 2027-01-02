@@ -19,7 +19,8 @@ from pathlib import Path
 SCRIPTS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SCRIPTS))
 
-import bpy  # noqa: E402
+import bpy  # noqa: E402  (first: bmesh comes with it)
+import bmesh  # noqa: E402
 import numpy as np  # noqa: E402
 
 import mesh_qa_inspect  # noqa: E402
@@ -117,6 +118,25 @@ def many_pieces() -> None:
         finish()
 
 
+def torn_block() -> None:
+    """A lumpy block split at its sharp edges, as UV seams do, and then reduced without a weld."""
+    bpy.ops.mesh.primitive_cube_add(size=1.0, location=(0, 0, 0.5))
+    obj = bpy.context.object
+    bm = bmesh.new()
+    bm.from_mesh(obj.data)
+    bmesh.ops.subdivide_edges(bm, edges=bm.edges, cuts=40, use_grid_fill=True)
+    for v in bm.verts:
+        v.co *= 1.0 + 0.1 * math.sin(4 * v.co.x + 5 * v.co.y) + 0.03 * math.sin(15 * v.co.x + 9 * v.co.y + 11 * v.co.z)
+    bm.normal_update()
+    bmesh.ops.split_edges(bm, edges=[e for e in bm.edges if e.calc_face_angle(0.0) > math.radians(60.0)])
+    bm.to_mesh(obj.data)
+    bm.free()
+    mod = obj.modifiers.new("reduce", "DECIMATE")
+    mod.ratio = 0.15
+    bpy.ops.object.modifier_apply(modifier=mod.name)
+    finish(gloss(Roughness=0.8, two_sided=True))
+
+
 def crumbs() -> None:
     ball()
     for x in (0.9, 0.93):
@@ -211,6 +231,8 @@ def main() -> int:
         ("ball with a reversed ring", lambda: (ball(), ring(True)), (), {"PARTS_FACING_INWARDS"}),
         ("ball with a reversed ring marked two-sided", lambda: (ball(), ring(True, True)), (), {"TWO_SIDED_PARTS_FACING_INWARDS"}),
         ("slab covered in separate tiles", many_pieces, (), set()),
+        ("block torn along its sharp edges", torn_block, (), {"TORN_UV_SEAMS"}),
+        ("roughness picture without metal", lambda: ball(mat=picture(gloss(), "Roughness", np.full((64, 64, 3), 0.8))), (), set()),
         ("ball with two crumbs beside it", crumbs, (), {"FLOATING_TRASH_ISLANDS"}),
         ("two signs", lambda: sign(False), (), set()),
         ("two signs, one mirrored", lambda: sign(True), (), {"MIRRORED_GLOW_TEXTURE"}),
