@@ -118,5 +118,7 @@ friction to both. It is applied after Play starts, because the plugin writes the
   from small differences that two runs always have.
 - **Run on a PC:** the four steps for hair, gold and bones. With the same head fit they give the same files as the ones filmed. Also `rule.py`, `compare.py`, `held.py`,
   `grav.py`, `lean.py` and `clothm.py`. `film.py` was run with a stand-in for Unreal.
-- **Only checked for syntax:** `ue_live.py`, `ue_colliders.py` and `ue_export_character.py`, where only the paths changed. The `project/` folder is a copy and was not built.
+- **Changed after that:** `film.py` now reports a film that failed, and an editor that stopped answering. That was tested with a stand-in for Unreal,
+  together with `ue_live.py` and the last part of `ue_film.py`, not in Unreal itself.
+- **Only checked for syntax:** `ue_colliders.py` and `ue_export_character.py`, where only the paths changed. The `project/` folder is a copy and was not built.
 - **Not filmed again:** `loose.json`. Its values are the ones of the last long loose film, which had the older plugin (PhysicsDirector a9e8f30).

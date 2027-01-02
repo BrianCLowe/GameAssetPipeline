@@ -1,6 +1,6 @@
 """Sets up one hairdo on Tina in the scratch project HairPD, starts Play, moves her and films her from two sides.
 TAG = name of this film, CONF = settings file in HAIR_WORK (updo.json or loose.json). Started by ue_live.py; see README.md.
-Writes HAIR_WORK/shots/TAG: f_*.png, b_*.png (front, back, 30 a second), film.bin (simulated guides), report.json, finished."""
+Writes HAIR_WORK/shots/TAG: f_*.png, b_*.png (front, back, 30 a second), film.bin (simulated guides), report.json, and finished ("ok", or "failed" and why)."""
 import unreal,os,json,math,traceback
 H=os.environ["HAIR_WORK"].replace("\\","/").rstrip("/");TAG=os.environ["TAG"];OUT=f"{H}/shots/{TAG}";os.makedirs(OUT,exist_ok=True)
 C=json.load(open(f"{H}/{os.environ.get('CONF','motion.json')}"));R={"log":[]};V=unreal.Vector;EAL=unreal.EditorAssetLibrary;SL=unreal.SystemLibrary;MEL=unreal.MaterialEditingLibrary;MP=unreal.MaterialProperty;AL=unreal.AnimationLibrary
@@ -10,6 +10,10 @@ SH="/Game/PhysicsPainterShowcase/ModularFemale/";FACE="/Game/Tina/Unpacked/TinaA
 def cmd(c,w=None):SL.execute_console_command(w,c)
 def say(*a):unreal.log("[MOVE] "+" ".join(map(str,a)));R["log"].append(" ".join(map(str,a)))
 def dump():json.dump(R,open(OUT+"/report.json","w"),indent=1,default=str,allow_nan=False)
+def guides(gc,f):
+    n=unreal.HairProbe.dump_guides(gc,f)  # a missed frame would shift all later ones against report.json
+    if not n:raise RuntimeError("the guides could not be read for "+f)
+    return n
 def spawn(c,l=(0,0,0)):return ES.spawn_actor_from_class(c,V(*l),unreal.Rotator())
 def look(p,t):return unreal.MathLibrary.find_look_at_rotation(p,t)
 def const(m,v,p):
@@ -330,7 +334,7 @@ def main():
         for k_ in range(int((C.get("span",8.6)+2*HO["h"]-4)*60)):
             t_=.7+k_/60;pose(hold(t_));yield
             if k_%30==0:unreal.log(f"[MARK] {nm} {t_:.2f}")
-            if k_%C.get("dump",3)==0:fr.append((t_,unreal.HairProbe.dump_guides(gc,f_),tr(fc.get_socket_transform("head")),tr(bc.get_socket_transform("spine_05")),gc.get_editor_property("simulation_settings").get_editor_property("simulation_setup").get_editor_property("local_bone")))
+            if k_%C.get("dump",3)==0:fr.append((t_,guides(gc,f_),tr(fc.get_socket_transform("head")),tr(bc.get_socket_transform("spine_05")),gc.get_editor_property("simulation_settings").get_editor_property("simulation_setup").get_editor_property("local_bone")))
         R.setdefault("trials",{})[nm]=dict(frames=fr,used=fields(gc.get_editor_property("simulation_settings")),asset=[afields(x) for x in gc.get_editor_property("groom_asset").get_editor_property("hair_groups_physics")],cfg=tr_);say("trial",nm,len(fr),fr[0][1:2]);dump()
     HO["h"]=2
     if C.get("trials") and C["seconds"]<1:LL.editor_request_end_play();yield from (None for _ in range(60));return
@@ -371,7 +375,7 @@ def main():
     for i in range(N):
         pose(hold(i/C["fps"]) if C.get("holds") else i/C["fps"]);yield
         if i%30==0:unreal.log(f"[MARK] film {i/C['fps']:.2f}")
-        if i%C.get("filmdump",6)==0:R.setdefault("trials",{}).setdefault("film",dict(frames=[]))["frames"].append((i/C["fps"],unreal.HairProbe.dump_guides(gc,OUT+"/film.bin"),tr(fc.get_socket_transform("head")),tr(bc.get_socket_transform("spine_05")),"head"))
+        if i%C.get("filmdump",6)==0:R.setdefault("trials",{}).setdefault("film",dict(frames=[]))["frames"].append((i/C["fps"],guides(gc,OUT+"/film.bin"),tr(fc.get_socket_transform("head")),tr(bc.get_socket_transform("spine_05")),"head"))
         if i%C["every"]==0:
             for I,(rc,gg) in RG.items():R["rig_frames"][I].append([[tr(rc.get_socket_transform(b)) for b in R["rigs"][I]["bones"]],[tr(by[n].get_world_transform()) for n in R["rigs"][I]["gold"]]])
             for v,x in cams.items():x.capture_component2d.capture_scene();unreal.RenderingLibrary.export_render_target(w,RT[v],OUT,f"{v}_{k:04d}.png")
@@ -406,7 +410,8 @@ def tick(dt):
         if LL.is_in_play_in_editor():LL.editor_request_end_play()
         R["err"]=traceback.format_exc();unreal.log_error("[MOVE] "+R["err"])
     unreal.unregister_slate_post_tick_callback(h);dump()
-    open(OUT+"/finished","w").close()
+    with open(OUT+"/finished.tmp","w",encoding="utf-8") as f:f.write("failed\n"+R["err"] if "err" in R else "ok")
+    os.replace(OUT+"/finished.tmp",OUT+"/finished")
     if "LIVE" in globals():LIVE["busy"]=False
     else:SL.quit_editor()
 G=main();h=unreal.register_slate_post_tick_callback(tick)
