@@ -62,7 +62,11 @@ Written 2027-01-02 for whoever continues, person or agent.
 - *A look in a normal Unreal editor window.* The car was only photographed by scripts running Unreal without a window, and viewport pictures can't be saved that way.
 - *A packaged game.* Never tried. Unreal marks materials for Nanite while the editor runs, so save all materials after importing, then check a packaged build.
 - *The Unreal-side checks in `ue_import_prop.py` (Gate 2)*: texture types after import, wheel pivots that moved, leftover grey placeholder materials, and whether Unreal is really in SM6 with Nanite drawing. Each caught us once on this car, and nothing automatic looks for them yet.
-- *Front lip, tail pipes and diffuser* are still Tripo's and a little wavy up close. Draw them the way `endcaps.py` draws the rest.
+- *Small flaws seen in Unreal close-ups.* Only the front lip shows from normal distance.
+  - Front lip: still Tripo's, so its ornament is lumpy and its gold edge has a step on each side. Draw it the way `endcaps.py` draws the rest (`lip_and_plate` in `hybrid.py` lays the scrolls on it now). Tail pipes and diffuser are Tripo's too.
+  - Spoiler tips (`spoiler` in `hybrid.py`): each ends in a sharp folded point with a short dark slit at the body.
+  - Side seam ahead of the tail lamps, and across the hood front: a broken hairline where the body skin meets the end skins. Either close it or widen it into a proper shut line (`cut` in `endcaps.py`).
+  - Paint pattern on the last few centimetres of the spoiler is folded back, because the car is longer than the paint sheet.
 - *A reduced version* for anything without Nanite, and a rig, if it should ever drive.
 
 **Importing into Unreal (5.9)**
@@ -80,6 +84,8 @@ Written 2027-01-02 for whoever continues, person or agent.
 - Patching Tripo's own nose and tail on to the new body looked fine from a distance and torn up close. Redrawing them was quicker than patching.
 - Ornament projected flat smears where the body turns away. Lay it in unrolled coordinates.
 - A "no faces missing" test doesn't see torn gaps between parts. Look at close-ups of every joint.
+
+**Checked in Unreal 5.9, SM6, Nanite on everything but the glass:** no faces missing from one side in 35 views, no flicker in 7 joint close-ups, all lamps glow with the lights off, all four wheel pivots on their axles, calipers stay still. The scripted car was checked in an earlier version, before its calipers became separate.
 
 **Gate 1 on the finished car:** WARN, no failures. The warnings are open edges where separate parts meet, 33 cm² it calls unpainted above a rear wheel (nothing shows there in a close-up), mirrored glow sheets (no lettering on them), and dark paint and tyres.
 
