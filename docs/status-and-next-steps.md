@@ -41,7 +41,7 @@ Tatami is Apache-2.0. Its text-to-image step uses FLUX.3 Klein, whose licence ha
 
 ## Long hair by script
 
-[`scripts/code_props/long_hair`](../scripts/code_props/long_hair/README.md) makes four styles and gold jewelry. To fix: the cuff behind the left ear is tight, a bare patch above the ear has a hard edge, and the tied-up style shows no gold from the front. Cheaper versions for distance don't exist yet.
+[`scripts/code_props/long_hair`](../scripts/code_props/long_hair/README.md) makes four styles and gold jewelry. To fix: the cuff behind the left ear is tight, a bare patch above the ear has a hard edge, and the tied-up style shows no gold from the front. Cheaper versions for distance don't exist yet. The moving setup in Unreal, with its settings and traps, is in [`unreal/`](../scripts/code_props/long_hair/unreal/README.md).
 
 Two things that failed: letting physics drape the hair while styling (it crumpled at the shoulders), and tying the wave to strand length (it follows height now).
 

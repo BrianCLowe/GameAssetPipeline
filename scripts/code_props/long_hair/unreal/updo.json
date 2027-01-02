@@ -1,0 +1,192 @@
+{
+ "groups": {
+  "bun": {
+   "bend": 1000,
+   "curve": [
+    [0, 1],
+    [1, 1]
+   ],
+   "damp": 0.1,
+   "preload": 0.0,
+   "radius": 0.1,
+   "collide": false,
+   "visc": 0.0,
+   "drag": 0.1,
+   "project": true,
+   "size": 8
+  },
+  "braid": {
+   "bend": 0.01,
+   "curve": [
+    [0, 1],
+    [0.45, 0.6],
+    [0.6, 0.15],
+    [1, 0.15]
+   ],
+   "damp": 0.15,
+   "preload": 0.0,
+   "radius": 1.9,
+   "collide": true,
+   "visc": 0.0,
+   "drag": 0.25,
+   "project": true,
+   "size": 16,
+   "index": true
+  },
+  "waves": {
+   "bend": 0.0265,
+   "curve": [
+    [0, 1],
+    [0.22, 1],
+    [0.35, 0.04449],
+    [1, 0.04449]
+   ],
+   "damp": 0.05,
+   "preload": 0.0,
+   "radius": 2.1,
+   "collide": true,
+   "visc": 0.0,
+   "drag": 0.3,
+   "project": true,
+   "size": 8
+  },
+  "face": {
+   "bend": 0.0265,
+   "curve": [
+    [0, 1],
+    [0.22, 1],
+    [0.35, 0.00356],
+    [1, 0.00356]
+   ],
+   "damp": 0.05,
+   "preload": 0.0,
+   "radius": 0.5,
+   "collide": true,
+   "visc": 0.0,
+   "drag": 0.15,
+   "project": true,
+   "size": 8
+  }
+ },
+ "parts": [
+  "bun",
+  "waves",
+  "face"
+ ],
+ "substeps": 8,
+ "iters": 8,
+ "seconds": 13.5,
+ "fps": 60,
+ "every": 2,
+ "warm": 130,
+ "diag": [],
+ "dist": 190,
+ "z": 141,
+ "ev": -2.1,
+ "profile": false,
+ "unique": true,
+ "turn": 0.75,
+ "aim": -9,
+ "hair": [
+  0.013,
+  0.026,
+  0.056
+ ],
+ "back": [
+  0.2,
+  0.21,
+  0.235
+ ],
+ "abc": "gold4/rest.abc",
+ "keep_body": {
+  "spine_03": 2.75,
+  "spine_04": 0.25,
+  "spine_05": 2.75,
+  "clavicle_l": 0.0,
+  "clavicle_r": 0.0,
+  "upperarm_l": 0.35,
+  "upperarm_r": 0.35,
+  "pp_LeftBreast": 1.5,
+  "pp_RightBreast": 1.5,
+  "pp_muscle_DeltoidL": 0.5,
+  "pp_muscle_DeltoidR": 0.5,
+  "pp_UnderarmTricepL": 0.6,
+  "pp_UnderarmTricepR": 0.6,
+  "pp_muscle_LatissimusL": 1.5,
+  "pp_muscle_LatissimusR": 1.5,
+  "pp_muscle_SerratusL": 5.0,
+  "pp_muscle_SerratusR": 5.0
+ },
+ "rope": {
+  "extra": 0.35,
+  "mass": 0.05,
+  "lin": [0.6, 1.2],
+  "ang": 4,
+  "k": [3000, 300],
+  "d": [110, 35],
+  "swing": 22,
+  "twist": 8,
+  "chain_swing": 35,
+  "chain_k": 20,
+  "chain_d": 4,
+  "friction": 0.6,
+  "iters": 24,
+  "sub": 6,
+  "face_bodies": {
+   "neck_01": 0,
+   "neck_02": 0,
+   "clavicle_l": 0,
+   "clavicle_r": 0,
+   "spine_05": 0
+  },
+  "drive": true,
+  "hit": true,
+  "settle": 60,
+  "pin": true,
+  "relax_at": 60
+ },
+ "ropes": [
+  2,
+  3,
+  4
+ ],
+ "views": {
+  "f": 0,
+  "b": 165
+ },
+ "measure": 30,
+ "rope2": {
+  "fit": "body"
+ },
+ "rope3": {
+  "extra": 3.6,
+  "slack": 0.8
+ },
+ "rope4": {
+  "extra": 3.6,
+  "slack": 0.8
+ },
+ "braids_touch": false,
+ "holds": true,
+ "fix": {
+  "comp": {
+   "material_constraints.static_friction": 1.0,
+   "material_constraints.kinetic_friction": 1.0,
+   "material_constraints.collision_radius": 2.1
+  },
+  "asset": {
+   "material_constraints.collision_constraint.static_friction": 1.0,
+   "material_constraints.collision_constraint.kinetic_friction": 1.0
+  }
+ },
+ "span": 12.8,
+ "dump": 3,
+ "console": [
+  "PhysicsDirector.Hair.ClothContact 1",
+  "PhysicsDirector.Hair.ClothContact.Stats 1",
+  "PhysicsDirector.Hair.HoldTied 1",
+  "PhysicsDirector.Hair.HoldTied.Stats 1",
+  "PhysicsDirector.Hair.RestOnHair 1"
+ ],
+ "filmdump": 3
+}
