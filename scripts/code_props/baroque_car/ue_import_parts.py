@@ -1,6 +1,6 @@
 """Import a multi-part GLB into the open Unreal project with pivots kept and materials ready for Nanite.
 
-Editor command line: UnrealEditor.exe <project>.uproject -ExecutePythonScript="ue_import_parts.py <file.glb> </Game/Folder>"
+Editor command line: UnrealEditor.exe <project>.uproject -ExecutePythonScript="ue_import_parts.py <file.glb> </Game/EmptyFolder>"
 Needs SM6 in the project (D3D12TargetedShaderFormats=PCD3D_SM6), or Nanite does not run and thin detail disappears.
 Shortened from the script used for the baroque car's pictures (Unreal 5.9). This short version has not been run by itself.
 """
@@ -23,6 +23,9 @@ def node_positions(glb):
 
 
 def import_parts(glb, dest):
+    # everything in the folder is adjusted and saved below, so it must hold nothing else
+    if eal.does_directory_exist(dest) and eal.list_assets(dest):
+        raise RuntimeError(f"{dest} already holds assets; give an empty folder")
     # "Bake Meshes" is on by default and moves every pivot to the origin, so wheels swing instead of spinning
     base = "/Interchange/Pipelines/DefaultGLTF"
     pipeline = unreal.load_asset(base + "AssetsPipeline")
@@ -37,7 +40,7 @@ def import_parts(glb, dest):
 
     for tex in assets:
         # Unreal guesses a texture's type from its colours and can take a roughness/metal map for a normal map
-        if isinstance(tex, unreal.Texture2D) and tex.get_name().endswith("orm"):
+        if isinstance(tex, unreal.Texture2D) and tex.get_name().removesuffix("_png").endswith("orm"):
             tex.set_editor_property("compression_settings", unreal.TextureCompressionSettings.TC_MASKS)
             tex.set_editor_property("srgb", False)
             tex.set_editor_property("flip_green_channel", False)
