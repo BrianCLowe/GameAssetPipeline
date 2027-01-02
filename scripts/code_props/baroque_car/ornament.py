@@ -63,16 +63,16 @@ def rinceau(o, pts, w=.013, h=.013, end=1, start=0, curl=.055, leaves=6, size=.0
     """A running scroll: a moulding along the points, a volute at the end, leaves and small side curls springing off alternately."""
     rng = np.random.default_rng(seed); P = spline(pts, n or max(24, 8*len(pts))); Ltot = np.linalg.norm(np.diff(P, axis=0), axis=1).sum(); P = resample(P, max(24, int(Ltot/.009)))
     def volute(p, d, sg, w, r):
-        V = clothoid(p, np.arctan2(d[1], d[0]), r*5.2, sg*.55/r, sg*3.6/r, 1.3, 60); return V
+        V = clothoid(p, np.arctan2(d[1], d[0]), r*7.4, sg*.45/r, sg*4.3/r, 1.55, 60); return V
     d = P[-1]-P[-2]
     if end: V = volute(P[-1], d, end, w, curl); P = np.vstack([P, V[1:]]); dome(o, V[-1], w*.95, h*1.15)
     stem(o, P, w, w*.5, h, bulge=.15); k = len(P) if not end else len(P)-59; S = side(P); T = unit(np.gradient(P, axis=0))
     nb = max(2, int(round(leaves*.54)))
     for i, f in enumerate(np.linspace(.03, .90, nb)):      # each joint: a long leaf that wraps the stem, a curl that springs from under it, a husk opposite
         j = int(f*(k-1)); sg = 1 if (i+seed) % 2 == 0 else -1; z = size*(1.15-.30*f)*rng.uniform(.92, 1.1); a = np.arctan2(T[j, 1], T[j, 0]); p = P[j]
-        Q = clothoid(p, a+sg*.15, z*4.9, sg*3.0*.06/z, sg*70*.06/z, 1.7, 64); stem(o, Q, w*.78, w*.34, h*.85); dome(o, Q[-1], w*.62, h*.9)
-        leaf(o, clothoid(p+S[j]*sg*w*.2, a+sg*.30, z*2.3, sg*6*.06/z, sg*34*.06/z, 1.6, 44), z*.40, h*1.2, 4)
-        leaf(o, clothoid(p-S[j]*sg*w*.5, a-sg*.16, z*2.0, -sg*1*.06/z, -sg*44*.06/z, 1.6, 40), z*.34, h*1.05, 4)
+        Q = clothoid(p, a+sg*.15, z*5.0, sg*4.5*.06/z, sg*118*.06/z, 1.9, 72); stem(o, Q, w*.82, w*.34, h*.85); dome(o, Q[-1], w*.62, h*.9)
+        leaf(o, clothoid(p+S[j]*sg*w*.2, a+sg*.20, z*2.5, sg*5*.06/z, -sg*27*.06/z, 1.6, 48), z*.33, h*1.2, 5)
+        leaf(o, clothoid(p-S[j]*sg*w*.5, a-sg*.16, z*2.3, -sg*1*.06/z, -sg*40*.06/z, 1.9, 46), z*.30, h*1.1, 5)
     if tail and end: j = k+8; leaf(o, clothoid(P[min(j, len(P)-2)], np.arctan2(*(T[min(j, len(P)-2)][::-1]))-end*.5, size*.9, -end*5, -end*14, 1, 24), size*.24, h, 5)
 def spray(o, c, ang, size, h=.014, sg=1, seed=0):
     """A clump of acanthus: big leaves fanning out, with curls between them."""
